@@ -1354,14 +1354,22 @@ function Find-Inputs([string]$inputPath) {
         }
     } else {
         $inp.Dir = $full
-        # 結果ファイルが無いフォルダ（results\ など）は、結果ファイルのある最も新しいサブフォルダを使う
+        # レポートを保存するとフォルダの更新日時が変わる。実行日時を優先し、日時のない名前では結果ファイルの更新日時を使う。
         $has = Get-ChildItem -LiteralPath $full -File -ErrorAction SilentlyContinue |
             Where-Object { Test-ResultSampleFile $_ } | Select-Object -First 1
         if (-not $has) {
-            $sub = @(Get-ChildItem -LiteralPath $full -Directory -ErrorAction SilentlyContinue | Where-Object {
-                    $null -ne (Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue |
-                        Where-Object { Test-ResultSampleFile $_ } | Select-Object -First 1)
-                } | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+            $sub = @(Get-ChildItem -LiteralPath $full -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $sample = Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue |
+                        Where-Object { Test-ResultSampleFile $_ } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if ($sample) {
+                        $stamp = $sample.LastWriteTime
+                        if ($_.Name -match '_(\d{8}_\d{6})$') {
+                            $date = Try-ParseRunTimestamp $Matches[1]
+                            if ($date) { $stamp = $date }
+                        }
+                        [pscustomobject]@{ FullName = $_.FullName; Stamp = $stamp }
+                    }
+                } | Sort-Object Stamp, FullName -Descending | Select-Object -First 1)
             if ($sub.Count -gt 0) {
                 $inp.Dir = $sub[0].FullName
                 Write-Info ('結果ファイルのある最も新しいフォルダを使います: ' + $inp.Dir)
@@ -1544,7 +1552,7 @@ function Read-JMeterLog([string]$path) {
 # ============================================================================= 入力: 集計データ（JTL などから作る共通の形式）
 function New-Data {
     $D = @{
-        Source = ''; Format = ''; N = 0; Bad = 0; SourceCount = 1; UsedApiLog = $false
+        Source = ''; Format = ''; N = 0; Bad = 0; XmlIncomplete = $false; SourceCount = 1; UsedApiLog = $false
         Ts = New-Object 'System.Collections.Generic.List[long]'; El = New-Object 'System.Collections.Generic.List[int]'
         Ok = New-Object 'System.Collections.Generic.List[bool]'; Li = New-Object 'System.Collections.Generic.List[int]'
         At = New-Object 'System.Collections.Generic.List[int]'; By = New-Object 'System.Collections.Generic.List[long]'
@@ -1879,7 +1887,12 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
             }
             $lb = $f[$iLb]
             if ($iRc -ge 0) { $rc = $f[$iRc] } else { $rc = '' }
-            if ($iOk -ge 0) { $ok = ($f[$iOk] -eq 'true') } else { $ok = ($rc -cmatch '^[23][0-9][0-9]$') }
+            if ($iOk -ge 0) {
+                $ok = ($f[$iOk] -eq 'true')
+                if (-not $ok -and $f[$iOk] -ne 'false') { $bad++; continue }
+            } else {
+                $ok = ($rc -cmatch '^[23][0-9][0-9]$')
+            }
             if ($lb -cne $lastLb) {
                 $li0 = $lbH[$lb]
                 if ($null -eq $li0) {
@@ -2022,6 +2035,7 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                     # 属性の省略は認める。値がある場合の条件は CSV の数値列とそろえる。
                     $by = 0L; $sb = 0L; $lt = 0; $cn = 0; $ng = 0; $na = 0
                     $valid = ($hasElapsed -and $ts -ge 0 -and $el -ge 0 -and $ts -le ($script:MaxEpochMs - $el) -and
+                        ($null -eq $a.s -or $a.s -eq 'true' -or $a.s -eq 'false') -and
                         ($null -eq $a.by -or ([long]::TryParse($a.by, [ref]$by) -and $by -ge 0)) -and
                         ($null -eq $a.sby -or ([long]::TryParse($a.sby, [ref]$sb) -and $sb -ge 0)) -and
                         ($null -eq $a.lt -or ([int]::TryParse($a.lt, [ref]$lt) -and $lt -ge 0)) -and
@@ -2043,6 +2057,10 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                 if ($null -eq $a.by) { $hasBy = $false }
                 $res.Count++
                 $ok = ([string]$a.s -eq 'true')
+                if ($null -eq $a.s -and $null -ne $D) {
+                    $D.Has.Success = $false
+                    $ok = ([string]$a.rc -cmatch '^[23][0-9][0-9]$')
+                }
                 $want = ($res.Details.Count -lt $maxDetail) -or ($null -ne $D -and -not $ok)
                 if ($want) {
                     $doc = New-Object System.Xml.XmlDocument
@@ -2089,6 +2107,7 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
     } catch [System.Xml.XmlException] {
         # 強制終了などで </testResults> が無い場合は、読めたところまでを使う
         $res.Truncated = $true
+        if ($null -ne $D) { $D.XmlIncomplete = $true }
     } finally {
         $xr.Dispose()
     }
@@ -2108,8 +2127,7 @@ function Read-Statistics([string]$path) {
     $map = New-Object 'System.Collections.Generic.Dictionary[string,object]'
     foreach ($p in $json.PSObject.Properties) {
         $v = $p.Value
-        $map[$p.Name] = @{ N = [long]$v.sampleCount; Err = [long]$v.errorCount; Mean = [double]$v.meanResTime; Median = [double]$v.medianResTime
-            P1 = [double]$v.pct1ResTime; P2 = [double]$v.pct2ResTime; P3 = [double]$v.pct3ResTime; Max = [double]$v.maxResTime; Tps = [double]$v.throughput }
+        $map[$p.Name] = @{ N = $v.sampleCount; Err = $v.errorCount }
     }
     return $map
 }
@@ -2283,6 +2301,7 @@ function Get-Analysis($D, $opt) {
     $plan = $opt.Plan
     $labelMeans = New-Object double[] $L
     $labelM2 = New-Object double[] $L
+    $labelOnTime = New-Object long[] $L
     for ($k = 0; $k -lt $L; $k++) {
         $c = [int]$D.LN[$k]
         if ($L -gt 1 -and $c -gt 1) { [Array]::Sort($vals, $pos, $c) }
@@ -2388,6 +2407,8 @@ function Get-Analysis($D, $opt) {
         $zl = $ltA[$i]
         $bLt[$b] += $zl
         $zli = $liA[$i]
+        # 失敗は応答時間にかかわらず失敗だけに数え、遅い成功と重複させない。
+        if ($okA[$i] -and $e -le $limit) { $labelOnTime[$zli]++ }
         # 平均からの差を二乗し、桁の大きい応答時間で小さなばらつきが相殺されるのを防ぐ。
         $diff = $e - $labelMeans[$zli]
         $labelM2[$zli] += $diff * $diff
@@ -2414,9 +2435,12 @@ function Get-Analysis($D, $opt) {
         }
     }
     $totalM2 = 0.0
+    $T.OnTime = 0L
     for ($k = 0; $k -lt $L; $k++) {
         $s = $A.Labels[$k]
         if ($s.N -le 0) { continue }
+        $s.OnTime = $labelOnTime[$k]
+        $T.OnTime += $s.OnTime
         $s.Std = [Math]::Sqrt($labelM2[$k] / $s.N)
         $diff = $s.Avg - $T.Avg
         $totalM2 += $labelM2[$k] + $s.N * $diff * $diff
@@ -3162,7 +3186,7 @@ function Get-Findings($A, $D, $ctx) {
             }
         }
         # ---- 周期・スパイク（1 秒単位の遅延の集中。説明書の R26: スパイク・周期 / R27: 新規接続の遅延 / R28: JMeter 側の一時停止の兆候）
-        $spk = $A.Spike
+        $spk = $ctx.AReq.Spike
         if ($spk -and $spk.Available) {
             $nEv = $spk.Events.Count
             if ($nEv -ge 3) {
@@ -3212,8 +3236,17 @@ function Get-Findings($A, $D, $ctx) {
             Add-Finding $A '情報' 'データ量' '全体' (('件数が 30 件未満の' + $U + 'は、統計値（特にパーセンタイル）が参考値です: ') + $txt) '判定に使う場合は、実行時間を延ばすなどして件数を増やしてください。'
         }
         if ($D.Bad -gt 0) {
-            Add-Finding $A '注意' 'データ' 'JTL' ('JTL に読み込めない行が ' + (N0 $D.Bad) + ' 行ありました（途中で書き込みが止まった行など）。集計から除いています。') 'JMeter の強制終了・ディスク容量不足がないか確認してください。'
+            Add-Finding $A '警告' 'データ' $D.Source ('読み込めない行が ' + (N0 $D.Bad) + ' 行あり、集計から除外しました。') 'ファイルの列と値を確認し、書き込みが完了した結果で再集計してください。'
         }
+        if (-not $D.Has.Success) {
+            Add-Finding $A '警告' 'データ' $D.Source '成否の記録がないため、応答コードが 2xx または 3xx の行を成功と推定しました。画面検証の失敗は判別できません。' '成否（CSV の success 列、XML の s 属性）を保存して再試験してください。'
+        }
+        if ($ctx.Screen -and $T.Err -eq 0 -and $ctx.AReq.Total.Err -gt 0) {
+            Add-Finding $A '警告' 'データ' '画面操作とリクエスト' ('画面操作の失敗は 0 件ですが、リクエストは ' + (N0 $ctx.AReq.Total.Err) + ' 件失敗しました。') 'エラー分析で、画面操作の計測範囲外の失敗や、途中で中断された操作がないか確認してください。'
+        }
+    }
+    if ($D.XmlIncomplete) {
+        Add-Finding $A '警告' 'データ' $D.Source 'XML を最後まで読み取れませんでした。読み取れた範囲だけを集計しています。' 'JTL の書き込みが完了し、XML が正しい形式になっていることを確認してください。'
     }
     # ---- JMeter ログ
     $log = $ctx.Log
@@ -3251,7 +3284,9 @@ function Get-Findings($A, $D, $ctx) {
     }
     # ---- データの照合
     foreach ($c in $ctx.Checks) {
-        if ($c.Result -eq '差あり') { Add-Finding $A '注意' 'データ' $c.Item ($c.Item + 'が一致しません（' + $c.A + ' / ' + $c.B + '）。' + $c.Note) '集計に使ったファイル（試験情報シート）が同じ実行のものか確認してください。' }
+        if ($c.Result -eq '差あり') {
+            Add-Finding $A '警告' 'データ' $c.Item ('件数の照合で差が見つかりました。集計元は ' + $c.A + '、比較先は ' + $c.B + ' です。' + $c.Note) '試験情報シートで対象の実行日時と集計範囲を確認し、書き込み完了後のファイルで再集計してください。'
+        }
     }
     # 並べ替え: 重要度 → 元の順
     $i = 0
@@ -3301,7 +3336,7 @@ function Set-LabelKinds($D) {
 # 集計データのうち、指定した種類（tx / req / sub）のラベルの行だけを取り出した集計データを作る（ラベルの番号は振り直す）
 function Select-Data($D, [string[]]$kinds) {
     $N2 = New-Data
-    foreach ($k in @('Source', 'Format', 'Bad', 'SourceCount', 'UsedApiLog', 'ApdexT', 'ApdexF', 'MaxErrSamples')) { $N2[$k] = $D[$k] }
+    foreach ($k in @('Source', 'Format', 'Bad', 'XmlIncomplete', 'SourceCount', 'UsedApiLog', 'ApdexT', 'ApdexF', 'MaxErrSamples')) { $N2[$k] = $D[$k] }
     foreach ($k in @($D.Has.Keys)) { $N2.Has[$k] = $D.Has[$k] }
     $L = $D.Labels.Count
     $map = New-Object int[] ([Math]::Max(1, $L))
@@ -3588,11 +3623,13 @@ function Read-ScrnResultLog([string]$path, $D, [int]$maxDetail, [int]$srcId = 0)
             if ($line.StartsWith('    >> ')) { if ($last) { $p0 = $line.IndexOf(': '); if ($p0 -ge 0) { $last.Request = OneLine ($line.Substring($p0 + 2).Replace('\n', ' ')) 600 } }; continue }
             if ($line.StartsWith('    << ')) { if ($last) { $p0 = $line.IndexOf(': '); if ($p0 -ge 0) { $last.Response = OneLine ($line.Substring($p0 + 2).Replace('\n', ' ')) 600 } }; continue }
             $f = $line.Split([char]9)
-            if ($f.Length -lt 9) { continue }
+            $last = $null
+            if ($f.Length -lt 9 -or $f[1] -notin @('画面操作', 'リクエスト') -or $f[2] -notin @('OK', 'NG')) {
+                if ($null -ne $D) { $D.Bad++ }
+                continue
+            }
             $isTx = ($f[1] -eq '画面操作')
             $ok = ($f[2] -eq 'OK')
-            $last = $null
-            if ($isTx) { $res.TxTotal++; if (-not $ok) { $res.TxNg++ } }
             if ($null -ne $D -or (-not $ok -and -not $isTx -and $res.Details.Count -lt $maxDetail)) {
                 $dt = [DateTimeOffset]::MinValue
                 $ts = -1L
@@ -3621,9 +3658,14 @@ function Read-ScrnResultLog([string]$path, $D, [int]$maxDetail, [int]$srcId = 0)
                     $nonHttp = $null
                     if ($isTx) { $nonHttp = $true }
                     Add-Sample $D $ts $el $f[6] $ok $f[3] $rm $fm $f[8] 0 0 $by 0 0 0 $url $nonHttp $srcId
+                    # 結果ログには種別列があるため、メッセージの有無に依存しない。
+                    $D.LInfo[$D.LabelIx[$f[6]]].Tx = $isTx
                 }
             }
-            if (-not $isTx) {
+            if ($isTx) {
+                $res.TxTotal++
+                if (-not $ok) { $res.TxNg++ }
+            } else {
                 $res.Total++
                 if ($ok) { $res.Ok++ } else { $res.Ng++ }
             }
@@ -3801,6 +3843,12 @@ function Get-LabelJudge($s, $Rep) {
 }
 
 # ============================================================================= レポート: サマリー
+function Get-OutcomeText($Rep) {
+    $t = $Rep.A.Total
+    $slow = $t.N - $t.Err - $t.OnTime
+    return ($Rep.Unit + ' ' + (N0 $t.N) + ' 件のうち、基準内で成功したのは ' + (N0 $t.OnTime) + ' 件（' + (Pc ($t.OnTime / [double]$t.N)) +
+        '）です。' + (Format-Limit $Rep.Opt.RtLimit) + ' ms を超えて成功したのは ' + (N0 $slow) + ' 件、失敗は ' + (N0 $t.Err) + ' 件です。')
+}
 function Get-Points($Rep) {
     $U = [string]$Rep.Unit
     $A = $Rep.A; $D = $Rep.D; $T = $A.Total; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit
@@ -3823,9 +3871,8 @@ function Get-Points($Rep) {
     } else {
         $pts.Add((DtText $T.First) + ' ～ ' + (DtText $T.LastEnd) + '（' + (DurJa $T.DurSec) + '）に、' + $A.L + ' 種類のリクエストを合計 ' + (N0 $T.N) + ' 件実行しました（' + $thr + '平均 ' + (Tps $T.Tps) + '）。')
     }
-    if ($T.Err -eq 0) {
-        $pts.Add('エラーは 0 件で、すべての' + $U + 'が成功しました。')
-    } else {
+    $pts.Add((Get-OutcomeText $Rep))
+    if ($T.Err -gt 0 -or ($Rep.Screen -and $Rep.AReq.Total.Err -gt 0)) {
         # 画面操作の行はエラーの原因を持たないため、画面テストではリクエストのエラーから主な原因を挙げる
         $errD = $D; $errN = [double]$T.Err; $errWho = 'エラー'
         if ($Rep.Screen) { $errD = $Rep.DReq; $errN = [double]$Rep.AReq.Total.Err; $errWho = 'リクエストのエラー' }
@@ -3840,7 +3887,7 @@ function Get-Points($Rep) {
         }
         $pts.Add($txt)
     }
-    $pts.Add('全体の平均応答時間は ' + (Ms $T.Avg) + '、中央値は ' + (Ms $T.Med) + '、' + $P + '%tile は ' + (Ms $T.Pct) + '、99%tile は ' + (Ms $T.P99) + '、最大は ' + (Ms $T.Max) + ' です。')
+    $pts.Add('全体の平均応答時間は ' + (Ms $T.Avg) + '、中央値は ' + (Ms $T.Med) + '、最大は ' + (Ms $T.Max) + ' でした。判定に使う第 ' + $P + ' パーセンタイル（' + $P + '%tile）は全体で ' + (Ms $T.Pct) + ' です。合否は種類ごとに判定します。')
     $act = @($A.Labels | Where-Object { $_.N -gt 0 })
     if ($act.Count -ge 2) {
         $sorted = @($act | Sort-Object { $_.Pct })
@@ -3851,9 +3898,9 @@ function Get-Points($Rep) {
         $names = @($over | Select-Object -First 5 | ForEach-Object { $_.Label })
         $more = ''
         if ($over.Count -gt 5) { $more = ' ほか' }
-        $pts.Add($P.ToString() + '%tile の基準（' + ((Format-Limit $lim) + ' ms') + (' 以下）を超えた' + $U + 'は ') + $over.Count + ' 件です（' + ($names -join '、') + $more + '）。')
+        $pts.Add($P.ToString() + '%tile が基準の ' + (Format-Limit $lim) + ' ms を超えた' + $U + 'は、全 ' + $act.Count + ' 種類のうち ' + $over.Count + ' 種類です（' + ($names -join '、') + $more + '）。')
     } else {
-        $pts.Add(('すべての' + $U + 'が ') + $P + '%tile の基準（' + ((Format-Limit $lim) + ' ms') + ' 以下）を満たしています。')
+        $pts.Add(('すべての' + $U + 'で ') + $P + '%tile の基準（' + ((Format-Limit $lim) + ' ms') + ' 以下）を満たしています。')
     }
     # 応答時間の内訳は、接続・待ち・受信の記録のあるリクエストの値で書く（画面操作の行の Latency・Connect は合計のため）
     $TB = $T; $DB = $D
@@ -3864,13 +3911,12 @@ function Get-Points($Rep) {
         if ($DB.Has.Connect) {
             $con = [double]$T.AvgCon
             $wait = [Math]::Max(0.0, [double]$T.AvgLat - $con)
-            $dom = 'サーバの処理待ち'
+            $dom = '接続後の応答待ち'
             if ($con -ge $wait -and $con -ge $recv) { $dom = '接続の確立' } elseif ($recv -ge $wait) { $dom = '応答の受信' }
-            $pts.Add($(if ($Rep.Screen) { 'リクエストの' } else { '' }) + '応答時間の内訳（平均）は、接続 ' + (Ms $con) + '・サーバの処理待ち（最初の 1 バイトまで）' + (Ms $wait) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
+            $pts.Add('リクエストの平均応答時間の内訳は、接続 ' + (Ms $con) + '、接続後の応答待ち ' + (Ms $wait) + '、受信 ' + (Ms $recv) + ' です。最も長いのは' + $dom + 'です。')
         } else {
             $latM = [double]$T.AvgLat
-            $dom = if ($recv -ge $latM) { '応答の受信' } else { '最初の 1 バイトまで（接続＋サーバの処理待ち）' }
-            $pts.Add($(if ($Rep.Screen) { 'リクエストの' } else { '' }) + '応答時間の内訳（平均）は、最初の 1 バイトまで（Latency、Connect 列なしのため接続を含む）' + (Ms $latM) + '・受信 ' + (Ms $recv) + ' で、' + $dom + 'が大半を占めます。')
+            $pts.Add('リクエストの開始から最初の 1 バイトまで平均 ' + (Ms $latM) + '、その後の受信に平均 ' + (Ms $recv) + ' かかりました。接続時間は個別に記録されていません。')
         }
         $T = $A.Total
     }
@@ -3883,7 +3929,7 @@ function Get-Points($Rep) {
         if ($A.Thirds.Count -gt 3) { break }
     }
     # 周期・スパイク（1 秒単位の遅延の集中）: 3 回以上ある場合だけ
-    $spk = $A.Spike
+    $spk = $Rep.AReq.Spike
     if ($spk -and $spk.Available -and $spk.Events.Count -ge 3) {
         $t0 = 'スパイク（応答時間の遅いリクエストが 1 秒間に集中した時間）を ' + (N0 $spk.Events.Count) + ' 回検出しました'
         $par = New-Object System.Collections.Generic.List[string]
@@ -3898,18 +3944,12 @@ function Get-Points($Rep) {
     foreach ($f in $A.Findings) {
         if ($f.Sev -eq '情報' -and ($f.Area -eq 'データ量' -or $f.Area -eq 'ログイン' -or $f.Area -eq '実行')) { $pts.Add($f.Text) }
     }
-    $evalChecks = @($Rep.Checks | Where-Object { $_.Result -ne '参考' })
-    $okChecks = @($evalChecks | Where-Object { $_.Result -eq '一致' })
-    if ($evalChecks.Count -gt 0 -and $okChecks.Count -eq $evalChecks.Count) {
-        $cntOthers = @($okChecks | Where-Object { $_.Other -ne 'result_all.jtl' } | ForEach-Object { $_.Other } | Select-Object -Unique)
-        $hasSizeOk = (@($okChecks | Where-Object { $_.Other -eq 'result_all.jtl' }).Count -gt 0)
-        if ($cntOthers.Count -gt 0 -and $hasSizeOk) {
-            $pts.Add('集計に使った JTL の件数・エラー件数はほかの出力ファイル（' + ($cntOthers -join '・') + '）と一致し、result_all.jtl ともファイルサイズが一致しています。')
-        } elseif ($cntOthers.Count -gt 0) {
-            $pts.Add('集計に使った JTL の件数・エラー件数は、ほかの出力ファイル（' + ($cntOthers -join '・') + '）と一致しています。')
-        } elseif ($hasSizeOk) {
-            $pts.Add('集計に使った result.jtl は、result_all.jtl とファイルサイズが一致しています。')
-        }
+    $compared = @($Rep.Checks | Where-Object { $_.Result -ne '参考' })
+    $different = @($compared | Where-Object { $_.Result -eq '差あり' }).Count
+    if ($different -gt 0) {
+        $pts.Add('件数を照合した ' + $compared.Count + ' 項目のうち ' + $different + ' 項目に差があります。「試験情報」の「データの照合」で対象と件数を確認してください。')
+    } elseif ($compared.Count -gt 0) {
+        $pts.Add('「' + $D.Source + '」とほかのファイルを照合した ' + $compared.Count + ' 項目で、件数が一致しました。比較した範囲は「試験情報」で確認できます。')
     }
     return , $pts
 }
@@ -3925,6 +3965,15 @@ function Get-Criteria($Rep) {
         if ($T.ErrPct -gt $elim) { $j = 'NG' } elseif ($T.Err -gt 0) { $j = '注意' }
         $list.Add(@{ Item = 'エラー率（全体）'; Std = '≦ ' + $elim + '%'; Act = (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件）'; Judge = $j; Note = $(if ($U -eq '画面操作') { 'エラー = 失敗した画面操作（その画面操作のリクエストのどれかが失敗: HTTP エラー・画面検証の失敗・セッション切れ・タイムアウトなど）' } else { 'エラー = 失敗したリクエスト（HTTP エラー・検証の失敗・タイムアウトなど）' }) })
         $act = @($A.Labels | Where-Object { $_.N -gt 0 })
+        $errOver = @($act | Where-Object { $_.ErrPct -gt $elim })
+        $j = if ($errOver.Count -gt 0) { 'NG' } elseif ($T.Err -gt 0) { '注意' } else { 'OK' }
+        $errNote = '種類ごとにエラー率を判定します。'
+        if ($errOver.Count -gt 0) {
+            $highest = $errOver | Sort-Object ErrPct -Descending | Select-Object -First 1
+            $errNote = '最も高いのは「' + $highest.Label + '」の ' + (Pc $highest.ErrRate) + ' です。'
+        }
+        $list.Add(@{ Item = 'エラー率（' + $U + '別）'; Key = 'エラー率（種類別）'; Std = '各 ' + $elim + '% 以下'
+            Act = '超過 ' + $errOver.Count + ' / ' + $act.Count + ' 種類'; Judge = $j; Note = $errNote })
         $worst = $null
         foreach ($s in $act) { if ($null -eq $worst -or $s.Pct -gt $worst.Pct) { $worst = $s } }
         $over = @($act | Where-Object { $_.Pct -gt $lim }).Count
@@ -3933,7 +3982,7 @@ function Get-Criteria($Rep) {
         $list.Add(@{ Item = '応答時間 ' + $P + ('%tile（' + $U + ' 別の最大）'); Key = ('応答時間のパーセンタイル（' + $U + ' 別の最大）'); Std = '≦ ' + (Format-Limit $lim) + ' ms'; Act = (Ms $worst.Pct); Judge = $j; Note = ('最も遅い' + $U + ': ') + $worst.Label })
         $j = 'OK'
         if ($over -gt 0) { $j = 'NG' }
-        $list.Add(@{ Item = ('応答時間の基準を超えた' + $U); Std = '0 件'; Act = [string]$over + ' 件 / ' + $act.Count + (' ' + $U); Judge = $j; Note = $P.ToString() + '%tile が ' + (Format-Limit $lim) + (' ms を超えた' + $U + 'の数') })
+        $list.Add(@{ Item = ('応答時間の基準を超えた' + $U); Std = '0 種類'; Act = [string]$over + ' / ' + $act.Count + ' 種類'; Judge = $j; Note = $P.ToString() + '%tile が ' + (Format-Limit $lim) + ' ms を超えた種類の数です。' })
     }
     if ($Rep.Log) {
         $e = [int]$Rep.Log.Levels['ERROR']
@@ -3953,7 +4002,7 @@ function Get-Criteria($Rep) {
             $act2 = (SgnPc (($r.RtRatio - 1) * 100)) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）'
             $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = $act2; Judge = $j; Note = $r.Name + ('の前半 1/3 と後半 1/3 の平均応答時間の比較（全' + $U + '）') })
         } else {
-            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = '－'; Judge = '－'; Note = '定常状態が 60 秒未満のため評価していません' })
+            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = '－'; Judge = '－'; Note = '定常状態が 60 秒未満、または比較に必要なデータが不足しています。' })
         }
         $j = 'OK'
         if ($A.Total.Apdex -lt 0.85) { $j = '注意' }
@@ -3983,15 +4032,24 @@ function Build-Summary($book, $Rep) {
     Add-Item $sh '判定' '総合判定' '' $r 2
     Add-Item $sh '文章' '判定の理由' '' $r 5
     $reason = New-Object System.Collections.Generic.List[string]
-    if ($v.Level -eq '合格') { $reason.Add('すべての判定項目が基準を満たしており、重大・警告の問題点はありません。') }
-    elseif ($v.Level -eq '要確認') { $reason.Add('基準を満たしていない項目はありませんが、確認が必要な事項（警告）が ' + $v.Warn + ' 件あります。') }
+    if ($v.Level -eq '合格') {
+        $message = '集計した' + $U + 'のエラー率と応答時間は基準内です。'
+        if ($Rep.Log -and [int]$Rep.Log.Levels['WARN'] -gt 0) {
+            $message += 'JMeter のログに WARN が ' + (N0 $Rep.Log.Levels['WARN']) + ' 件あります。内容は「ログ分析」で確認できます。'
+        }
+        $reason.Add($message)
+    }
+    elseif ($v.Level -eq '要確認') {
+        $firstWarn = $A.Findings | Where-Object { $_.Sev -eq '警告' } | Select-Object -First 1
+        $reason.Add('確認が必要な点があります。' + (OneLine $firstWarn.Text 65))
+    }
     else {
         $ngItems = @($Rep.Criteria | Where-Object { $_.Judge -eq 'NG' } | ForEach-Object { $_.Item })
         $ngText = '基準を満たしていない項目があります'
         if ($ngItems.Count -gt 0) { $ngText += '（' + ($ngItems -join '・') + '）' }
         $reason.Add($ngText + '。')
     }
-    $reason.Add('問題点: 重大 ' + $v.Crit + ' 件・警告 ' + $v.Warn + ' 件・注意 ' + $v.Caut + ' 件（下の「問題点・リスクと推奨対応」を参照）。')
+    $reason.Add('レポートの判定結果は、重大 ' + $v.Crit + ' 件、警告 ' + $v.Warn + ' 件、注意 ' + $v.Caut + ' 件です。')
     if (-not $A.Empty) {
         if ($Rep.Screen) { $reason.Add('画面操作 ' + (N0 $T.N) + ' 件・エラー率 ' + (Pc $T.ErrRate) + '・' + $P + '%tile ' + (Ms $T.Pct) + '・スループット ' + (N1 ($T.Tps * 60)) + ' 件/分（' + (DurJa $T.DurSec) + '）') }
         else { $reason.Add('総リクエスト ' + (N0 $T.N) + ' 件・エラー率 ' + (Pc $T.ErrRate) + '・' + $P + '%tile ' + (Ms $T.Pct) + '・スループット ' + (Tps $T.Tps) + '（' + (DurJa $T.DurSec) + '）') }
@@ -4846,10 +4904,11 @@ function Build-Distribution($book, $Rep) {
     $sh = New-Sheet $book '応答時間分布'
     $A = $Rep.A; $D = $Rep.D; $lim = [double]$Rep.Opt.RtLimit
     $last = 15
-    $r = Sheet-Header $sh '応答時間の分布（パーセンタイル・度数分布・Apdex）' $Rep.TitleLine ('応答時間がどの範囲に、どれだけの割合で分布しているかを示します。平均だけでは分からない「一部の遅いリクエスト」を、パーセンタイル（X%tile = 全体の X% がこの値以下）と度数分布で確認してください。基準（' + (Format-Limit $lim) + ' ms）以内の割合は、基準を満たしたリクエストの割合です。') $last
+    $r = Sheet-Header $sh '応答時間の分布（パーセンタイル・度数分布・Apdex）' $Rep.TitleLine ('集計単位は' + $U + 'です。最初の表は成功と失敗の両方を含みます。基準（' + (Format-Limit $lim) + ' ms）以内に成功した件数は、次の表で確認できます。') $last
     SetWs $sh 2 @(5, 34, 9, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 9.5, 10, 9, 9)
     if ($A.Empty) { [void](Note $sh $r 'データがありません。' $last); Add-Toc $sh 'リクエストの記録が無いため、データはありません'; return }
     Add-Toc $sh ($U + ' 別のパーセンタイル・ばらつき・基準以内の割合')
+    Add-Toc $sh '基準内で成功した割合と件数'
     Add-Toc $sh '応答時間の度数分布（グラフ）'
     Add-Toc $sh 'Apdex の内訳'
     $labels = Sort-Labels $A
@@ -4862,7 +4921,7 @@ function Build-Distribution($book, $Rep) {
         $tail = $s.Tail
         if ($null -ne $s.Tail -and $s.Tail -ge 5 -and $s.N -ge 30) { $tail = Cv $s.Tail 'w' }
         $within = $s.Within
-        if ($null -ne $s.Within -and $s.Within -lt 0.9) { $within = Cv $s.Within 'w' }
+        if ($null -ne $s.Within -and $s.Within -lt ($Rep.Opt.Pct / 100.0)) { $within = Cv $s.Within 'w' }
         $rows.Add(@($no, $s.Label, $s.N, $s.Min, $s.Med, $s.P75, $s.P90, $s.P95, $s.P99, $s.P999, $s.Max, $tail, $within))
         $no++
     }
@@ -4871,6 +4930,18 @@ function Build-Distribution($book, $Rep) {
     $tb = Write-Table $sh $r 2 @((Col 'No' 'int' 'c'), (Col ($U + '（ラベル）') '' '' 1 $true), (Col '件数' 'int'), (Col '最小(ms)' 'int'), (Col '中央値(ms)' 'd1'), (Col '75%tile(ms)' 'd1'),
         (Col '90%tile(ms)' 'd1'), (Col '95%tile(ms)' 'd1'), (Col '99%tile(ms)' 'd1'), (Col '99.9%tile(ms)' 'd1'), (Col '最大(ms)' 'int'), (Col 'ばらつき(99%tile÷中央値)' 'x2'), (Col ('基準(' + (Format-Limit $lim) + 'ms)以内の割合') 'pct' '' 1 $false '基準以内の割合')) $rows
     $r = $tb.NextRow
+    # 失敗した応答が速い場合も、利用者が時間内に完了できた割合を区別できるようにする。
+    $r = H2 $sh $r ('成否と応答時間の内訳（基準 ' + (Format-Limit $lim) + ' ms 以下）') $last '成否と応答時間の内訳'
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $labels) {
+        if ($s.N -le 0) { continue }
+        $rows.Add(@($s.Label, $s.N, $s.OnTime, ($s.N - $s.Err - $s.OnTime), $s.Err, ($s.OnTime / [double]$s.N)))
+    }
+    $rows.Add(@{ Style = 'tot'; Values = @('全体', $T.N, $T.OnTime, ($T.N - $T.Err - $T.OnTime), $T.Err, ($T.OnTime / [double]$T.N)) })
+    $tb = Write-Table $sh $r 2 @((Col ($U + '（ラベル）') '' '' 3 $true), (Col '件数' 'int' '' 2), (Col '基準内で成功' 'int' '' 2),
+        (Col '基準超過で成功' 'int' '' 2), (Col '失敗' 'int' '' 2), (Col '基準内で成功した割合' 'pct' '' 3)) $rows
+    $r = Note $sh ($tb.NextRow - 1) '割合の分母は失敗を含む全件です。失敗は応答時間にかかわらず「失敗」にだけ数えます。この割合は参考値で、合否の判定には使いません。' $last
+    $r++
     # ---- 度数分布（全体）
     $r = H2 $sh $r '度数分布（全体）' $last
     $names = Get-DistLabels
@@ -5228,13 +5299,14 @@ function Build-InfoSheet($book, $Rep) {
     $r = $tb.NextRow
     $r = Note $sh ($r - 1) ('結果フォルダ: ' + $Rep.Inp.Dir) $last
     $r++
-    $r = H2 $sh $r 'データの照合（JTL とほかの出力ファイルの件数）' $last
+    $r = H2 $sh $r 'データの照合（総件数と失敗件数）' $last
+    $sourceLabel = if ($Rep.D.UsedApiLog) { '結果ログ' } else { 'JTL' }
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($c in $Rep.Checks) { $rows.Add(@($c.Item, $c.A, $c.B, (JudgeCv $c.Result), $c.Note)) }
     if ($rows.Count -eq 0) {
         $rows.Add(@('照合できるファイルがありません', '-', '-', '－', '結果ログ（scrn_result.log）・実行情報（run_info.txt）・HTML レポートの statistics.json があると件数を照合します。'))
     }
-    $tb = Write-Table $sh $r 2 @((Col '確認項目' '' '' 4 $true), (Col 'JTL' '' 'r' 2), (Col 'ほかのファイル' '' 'r' 2), (Col '結果' '' 'c'), (Col '説明' '' '' 7 $true)) $rows
+    $tb = Write-Table $sh $r 2 @((Col '確認項目' '' '' 4 $true), (Col $sourceLabel '' 'r' 2 $false '集計元'), (Col 'ほかのファイル' '' 'r' 2), (Col '結果' '' 'c'), (Col '説明' '' '' 7 $true)) $rows
     $r = $tb.NextRow
     $r = H2 $sh $r 'このレポートの判定基準' $last
     $o = $Rep.Opt
@@ -5390,6 +5462,28 @@ function Get-HashValue($h, [string]$key, [string]$default = '') {
     return $default
 }
 
+# 「総件数 / 失敗件数」の順で、比較した値だけを左右に表示する。旧形式で片方の項目しかない場合も扱う。
+function Add-CountCheck($checks, [string]$other, [string]$unit, $actual, $expected, $expectedErr, [string]$note) {
+    if ($null -eq $expected -and $null -eq $expectedErr) { return }
+    $left = @(); $right = @(); $fields = @()
+    $result = '一致'
+    foreach ($pair in @(@('総件数', $actual.N, $expected), @('失敗件数', $actual.Err, $expectedErr))) {
+        if ($null -eq $pair[2]) { continue }
+        $fields += $pair[0]
+        $left += N0 $pair[1]
+        $value = 0L
+        if ([long]::TryParse([string]$pair[2], [ref]$value) -and $value -ge 0) {
+            $right += N0 $value
+            if ($value -ne $pair[1]) { $result = '差あり' }
+        } else {
+            $right += '不正な値'
+            $result = '差あり'
+        }
+    }
+    $checks.Add(@{ Item = $other + 'の' + $unit + '（' + ($fields -join ' / ') + '）'; Other = $other
+        A = ($left -join ' / '); B = ($right -join ' / '); Result = $result; Note = $note })
+}
+
 # レポート分析・照合・シート作成・出力の本体
 function Complete-ReportBook($ctx) {
     $sw = $ctx.Stopwatch
@@ -5417,27 +5511,32 @@ function Complete-ReportBook($ctx) {
     # ---- データの照合
     $checks = New-Object System.Collections.Generic.List[object]
     $DAll = $ctx.DAll
-    if ($stats -and $stats.ContainsKey('Total') -and $DAll.N -gt 0) {
+    $tx = if ($screen) { $A.Total } else { New-Stat }
+    $req = $AReq.Total
+    if ($stats -and $stats.ContainsKey('Total') -and -not $D.UsedApiLog) {
+        # JMeter 5.6.3 の statistics.json は画面操作を個別に掲載するが、Total には含めない。
+        $htmlRows = @{ N = $req.N; Err = $req.Err }
+        if ($ASub) { $htmlRows.N += $ASub.Total.N; $htmlRows.Err += $ASub.Total.Err }
         $st = $stats['Total']
-        $res = '一致'
-        if ($st.N -ne $DAll.N) { $res = '差あり' }
-        $checks.Add(@{ Item = 'JTL と HTML レポート（statistics.json）の件数'; A = (N0 $DAll.N); B = (N0 $st.N); Result = $res; Note = 'HTML レポートが同じ JTL から作られていれば一致します（画面操作・リクエスト・サブリクエストのすべての行）。'; Other = 'HTML レポート' })
+        Add-CountCheck $checks 'HTML レポート（statistics.json）' 'Total' $htmlRows $st.N $st.Err '画面操作を除き、リクエストとサブリクエストを合算します。HTML 側に抽出条件があると差が出ます。'
     }
-    if ($apiLog -and -not $D.UsedApiLog -and $ctx.DReq.N -gt 0) {
-        $res = '一致'
-        if ($apiLog.Total -ne $ctx.DReq.N -or ($screen -and $apiLog.TxTotal -ne $ctx.D.N)) { $res = '差あり' }
-        $reqErr = 0L
-        foreach ($k in $ctx.DReq.LErr) { $reqErr += $k }
-        if ($apiLog.Ng -ne $reqErr) { $res = '差あり' }
-        $checks.Add(@{ Item = 'JTL と結果ログ（scrn_result.log）の件数・失敗件数'; A = ((N0 $ctx.DReq.N) + ' / ' + (N0 $reqErr)); B = ((N0 $apiLog.Total) + ' / ' + (N0 $apiLog.Ng)); Result = $res; Note = '結果ログ出力（JSR223 Listener）が記録したリクエストの件数・失敗件数。'; Other = '結果ログ' })
+    if ($apiLog -and -not $D.UsedApiLog) {
+        Add-CountCheck $checks '結果ログ' 'リクエスト' $req $apiLog.Total $apiLog.Ng 'scrn_result.log のリクエスト行を数えます。サブリクエストは含みません。'
+        if ($screen -or $apiLog.TxTotal -gt 0) {
+            Add-CountCheck $checks '結果ログ' '画面操作' $tx $apiLog.TxTotal $apiLog.TxNg 'scrn_result.log の画面操作行を数えます。'
+        }
     }
-    if ($runInfo -and $runInfo.Contains('req_total') -and $ctx.DReq.N -gt 0) {
-        $ri = 0L
-        [void][long]::TryParse([string]$runInfo['req_total'], [ref]$ri)
-        if ($ri -gt 0) {
-            $res = '一致'
-            if ($ri -ne $ctx.DReq.N) { $res = '差あり' }
-            $checks.Add(@{ Item = 'JTL と実行情報（run_info.txt）のリクエストの件数'; A = (N0 $ctx.DReq.N); B = (N0 $ri); Result = $res; Note = 'テスト終了処理が記録した件数（結果ログ出力が数えた件数）。'; Other = '実行情報' })
+    if ($runInfo) {
+        # 結果ログ出力が無効な JMX も終了処理で 0 を書く。未計測をゼロ件の一致・不一致とみなさない。
+        if (-not $apiLog -and $runInfo['req_total'] -eq '0' -and $runInfo['tx_total'] -eq '0' -and
+            $runInfo['req_ng'] -eq '0' -and $runInfo['tx_ng'] -eq '0') {
+            $checks.Add(@{ Item = '実行情報の件数'; A = '-'; B = '-'; Result = '参考'; Other = '実行情報'
+                Note = '結果ログがなく、終了処理の件数がすべて 0 のため、未計測の可能性があります。' })
+        } else {
+            Add-CountCheck $checks '実行情報' 'リクエスト' $req $runInfo['req_total'] $runInfo['req_ng'] 'run_info.txt の req_total と req_ng を使います。'
+            if ($screen -or $runInfo['tx_total'] -gt 0 -or $runInfo['tx_ng'] -gt 0) {
+                Add-CountCheck $checks '実行情報' '画面操作' $tx $runInfo['tx_total'] $runInfo['tx_ng'] 'run_info.txt の tx_total と tx_ng を使います。'
+            }
         }
     }
     # ---- 問題点・総合判定
@@ -5601,10 +5700,20 @@ function Complete-ReportBook($ctx) {
     Write-Host ('==== 総合判定: ' + $verdict.Level + '（重大 ' + $verdict.Crit + '・警告 ' + $verdict.Warn + '・注意 ' + $verdict.Caut + '）====') -ForegroundColor $color
     if (-not $A.Empty) {
         $unitName = $(if ($screen) { '画面操作' } else { 'リクエスト' })
-        Write-Host ('  ' + $unitName + ' ' + (N0 $A.Total.N) + ' 件 / エラー率 ' + (Pc $A.Total.ErrRate) + ' / ' + $Percentile + '%tile ' + (Ms $A.Total.Pct) + ' / スループット ' + (N1 ($A.Total.Tps * 60)) + ' 件/分')
+        $speed = if ($screen) { (N1 ($A.Total.Tps * 60)) + ' 件/分' } else { Tps $A.Total.Tps }
+        Write-Host ('  ' + $unitName + ' ' + (N0 $A.Total.N) + ' 件 / エラー率 ' + (Pc $A.Total.ErrRate) + ' / ' + $Percentile + '%tile ' + (Ms $A.Total.Pct) + ' / スループット ' + $speed)
+        Write-Host ('  ' + (Get-OutcomeText $Rep))
         if ($screen) { Write-Host ('  リクエスト ' + (N0 $AReq.Total.N) + ' 件 / エラー率 ' + (Pc $AReq.Total.ErrRate) + ' / ' + $Percentile + '%tile ' + (Ms $AReq.Total.Pct)) }
     }
-    foreach ($f in @($A.Findings | Where-Object { $_.Sev -eq '重大' } | Select-Object -First 5)) { Write-Host ('  [重大] ' + $f.Target + ': ' + (OneLine $f.Text 110)) }
+    if ($log -and [int]$log.Levels['WARN'] -gt 0) {
+        Write-Host ('  JMeter のログに WARN が ' + (N0 $log.Levels['WARN']) + ' 件あります。内容は「ログ分析」で確認できます。')
+    }
+    foreach ($f in @($A.Findings | Where-Object { $_.Sev -eq '重大' -or $_.Sev -eq '警告' } | Select-Object -First 5)) {
+        $text = if ($f.Target -eq 'JMeter') { '詳細は「ログ分析」で確認してください。' } else { OneLine $f.Text 110 }
+        Write-Host ('  [' + $f.Sev + '] ' + $f.Target + ' ' + $text)
+    }
+    $diffCount = @($checks | Where-Object { $_.Result -eq '差あり' }).Count
+    if ($diffCount -gt 0) { Write-Warn ('件数の照合で ' + $diffCount + ' 項目に差があります。「試験情報」シートを確認してください。') }
     Write-Host ('レポート : ' + (FullPath $out))
     Write-Host ('項目一覧 : ' + (FullPath $itemsOut) + '（' + $items.Count + ' 項目）')
     if ($Base64) {
@@ -5677,22 +5786,23 @@ $script:ItemDescs = @(
     @('サマリー', '*', '集計データ', '－', '集計に使用したファイル名と形式です。JTL が無い場合は結果ログ（scrn_result.log）を示します。', '', '結果ログから集計した場合は、Latency・Connect・スレッド数・サブリクエストがありません。'),
     @('サマリー', '*', '結果フォルダ', '－', '読み込んだ結果フォルダのパスです。', '', ''),
     @('サマリー', '*', 'スループット（平均）', '件/分・件/秒', '件数 ÷ 実行時間（最初の開始から最後の終了まで）です。画面操作の計測がある場合は画面操作の件/分、無い場合はリクエストの件/秒で表示します。', '', 'Ramp-Up・終了時の減少を含む平均です。定常状態の値は時系列シートで確認します。'),
-    @('サマリー', '*', '平均応答時間', 'ms', '全リクエストの応答時間の平均です。', '', ''),
-    @('サマリー', '*', '判定のパーセンタイル応答時間', 'ms', '全リクエストの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えると太字の警告色で表示します。', '判定（ラベル別の結果・判定基準と結果）は ラベルごとの {P}%tile で行います。このタイルは全ラベル をまとめた値です。'),
-    @('サマリー', '*', '比較のパーセンタイル応答時間', 'ms', '全リクエストの {P2}%tile です。遅い側の傾向をつかむための参考値です。', '', ''),
-    @('サマリー', '*', '最大応答時間', 'ms', '全リクエストの応答時間の最大値です。', '', '1 件だけの突出でも大きくなります。'),
+    @('サマリー', '*', '平均応答時間', 'ms', 'すべての{UNIT}の応答時間の平均です。', '', ''),
+    @('サマリー', '*', '判定のパーセンタイル応答時間', 'ms', 'すべての{UNIT}の {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えると太字の警告色で表示します。', '判定（ラベル別の結果・判定基準と結果）は ラベルごとの {P}%tile で行います。このタイルは全ラベル をまとめた値です。'),
+    @('サマリー', '*', '比較のパーセンタイル応答時間', 'ms', 'すべての{UNIT}の {P2}%tile です。遅い側の傾向をつかむための参考値です。', '', ''),
+    @('サマリー', '*', '最大応答時間', 'ms', 'すべての{UNIT}の応答時間の最大値です。', '', '1 件だけの突出でも大きくなります。'),
     @('サマリー', '判定基準と結果', '判定項目', '－', '判定の対象です（判定項目の各行を参照）。', '', ''),
     @('サマリー', '判定基準と結果', '基準', '－', 'その判定項目の基準の値です（このレポートの作成時のパラメータ）。', '', ''),
     @('サマリー', '判定基準と結果', '実績', '－', 'この結果の値です。', '', ''),
     @('サマリー', '判定基準と結果', '判定', 'OK / 注意 / NG / －', 'OK = 基準を満たす、注意 = 確認を推奨、NG = 基準を満たさない、－ = 評価なし（データ不足など）。', 'NG・注意の項目は、補足と「問題点・リスクと推奨対応」で内容を確認します。', ''),
     @('サマリー', '判定基準と結果', '補足', '－', '判定の根拠・算出の範囲（最も遅い ラベル など）です。', '', ''),
     @('サマリー', '判定基準と結果', 'リクエストの記録', '件', 'JTL にリクエストの記録があるかです（1 件も無い場合だけ表示）。', '', 'テストが実行されていない、または JTL が出力されていません。'),
-    @('サマリー', '判定基準と結果', 'エラー率（全体）', '%', '全リクエストのエラー率です。基準 ≦ {ERR}%。', '超えると NG、エラーが 1 件以上あれば注意です。', ''),
+    @('サマリー', '判定基準と結果', 'エラー率（全体）', '%', 'すべての{UNIT}のエラー率です。基準は {ERR}% 以下です。', '超えると NG、エラーが 1 件以上あれば注意です。', ''),
+    @('サマリー', '判定基準と結果', 'エラー率（種類別）', '種類', 'エラー率が {ERR}% を超えた{UNIT}の種類数です。', '1 種類でも超えると、全体のエラー率が基準内でも不合格です。', ''),
     @('サマリー', '判定基準と結果', @('応答時間のパーセンタイル（画面操作 別の最大）', '応答時間のパーセンタイル（リクエスト 別の最大）'), 'ms', '画面操作（画面操作の計測が無い場合はリクエスト）ごとの {P}%tile のうち最も大きい値です。基準 ≦ {RT} ms。', '超えると NG、基準の 80%（{RT80} ms）を超えると注意です。補足に最も遅い ラベル を表示します。', ''),
-    @('サマリー', '判定基準と結果', @('応答時間の基準を超えた画面操作', '応答時間の基準を超えたリクエスト'), '件', '{P}%tile が {RT} ms を超えた画面操作（またはリクエスト）の数です。', '1 件以上で NG です。', ''),
+    @('サマリー', '判定基準と結果', @('応答時間の基準を超えた画面操作', '応答時間の基準を超えたリクエスト'), '種類', '{P}%tile が {RT} ms を超えた{UNIT}の種類数です。', '1 種類以上で NG です。', ''),
     @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の FATAL・ERROR・WARN の行数です。', 'FATAL やメモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG、ERROR があれば注意です。', ''),
     @('サマリー', '判定基準と結果', '応答時間の安定性（前半→後半）', '%', '定常状態（スレッド数が最大の 90% 以上の区間）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間を比べた変化率です。', '20% 以上（かつ 30 ms 以上）増えると注意です。', '定常状態が 60 秒未満の場合は評価しません（－）。'),
-    @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', '全リクエストの Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.85（良い）未満で注意です。', ''),
+    @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', 'すべての{UNIT}の Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.85（良い）未満で注意です。', ''),
     @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（セッション切れ・エラー画面の検出など）、応答時間の要約、最も遅い・速い 画面操作、基準を超えた 画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', '画面操作の行が無い結果では、画面操作をリクエストと読み替えます。'),
     @('サマリー', '*', '重要度', '重大 / 警告 / 注意', '重大 = 基準を満たしていない（不合格の要因）、警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）、注意 = 傾向として確認を推奨。', '重大・警告から順に対応します。', ''),
     @('サマリー', '*', '観点', '－', '問題点の分野（エラー・応答時間・ばらつき・突出・安定性・接続・Apdex・送信量・送信量の安定性・スレッド数・キャパシティ・スパイク・周期・実行・実行環境・データなど）です。', '', ''),
@@ -5753,7 +5863,11 @@ $script:ItemDescs = @(
     @('時系列', '*', @('画面操作ごとの列', 'リクエストごとの列'), 'ms', '区間ごとの画面操作（画面操作の計測が無い場合はリクエスト）別の平均応答時間です（ラベルの順に先頭の 20 件）。', 'どの ラベルが、いつ遅くなったかを確認します。', '空欄は、その区間にその ラベルのリクエストが無いことを示します。'),
     # ---- 応答時間分布
     @('応答時間分布', '*', 'ばらつき(99%tile÷中央値)', '倍', '99%tile ÷ 中央値です（遅い側のリクエストが典型的な値の何倍か）。', '5 倍以上（かつ件数 30 件以上）は警告色です。さらに 99%tile が 500 ms 以上の ラベルは、判定で「ばらつき大」（注意）になります。', 'GC の停止・ロック待ち・遅いクエリなど、一部だけが遅くなる要因で大きくなります。'),
-    @('応答時間分布', '*', '基準以内の割合', '%', '応答時間が基準（{RT} ms）以下のリクエストの件数 ÷ 件数です。', '90% 未満は警告色です。', ''),
+    @('応答時間分布', '*', '基準以内の割合', '%', '応答時間が {RT} ms 以下の件数を全件で割った割合です。失敗も含みます。', '種類別の割合が {P}% 未満の場合は警告色です。', 'パーセンタイルは補間するため、割合だけでは合否は決まりません。'),
+    @('応答時間分布', '*', '基準内で成功', '件', '成功した{UNIT}のうち、応答時間が {RT} ms 以下の件数です。', '', ''),
+    @('応答時間分布', '*', '基準超過で成功', '件', '成功した{UNIT}のうち、応答時間が {RT} ms を超えた件数です。', '遅い成功が多い種類を確認します。', ''),
+    @('応答時間分布', '*', '失敗', '件', '応答時間にかかわらず、失敗した{UNIT}の件数です。', 'エラー分析で原因を確認します。', ''),
+    @('応答時間分布', '*', '基準内で成功した割合', '%', '基準内で成功した件数を失敗も含む全件で割った割合です。', '成功と速度の両方を満たした割合です。', 'この割合は参考値で、総合判定には使いません。'),
     @('応答時間分布', '*', '応答時間の範囲', 'ms', '応答時間の区分です（0～100・101～200・201～300・301～500・501～1,000・1,001～2,000・2,001～3,000・3,001～5,000・5,001～10,000・10,000 ms 超の 10 区分）。応答時間は 1 ms 単位の整数で、各区分は上限の値を含み、次の区分は上限 + 1 ms から始まります（例: 100 ms は「0 ～ 100 ms」、101 ms は「101 ～ 200 ms」）。', '', ''),
     @('応答時間分布', '度数分布（全体）', '件数', '件', 'その範囲に入るリクエストの件数です。', '', ''),
     @('応答時間分布', '*', '割合', '%', 'その範囲の件数 ÷ 全体の件数です。', '', ''),
@@ -5829,7 +5943,7 @@ $script:ItemDescs = @(
     @('試験情報', '*', '使い方', '－', 'このレポートでの使い方です（使用 / 参考 / 未使用とその理由）。', '未使用のファイルは、理由（別のファイルを使用など）を確認します。', ''),
     @('試験情報', '*', '件数・行数', '－', '読み込んだ件数・行数です。', '', ''),
     @('試験情報', '*', '確認項目', '－', '照合の内容（どのファイルの何を比べたか）です。', '', ''),
-    @('試験情報', '*', 'JTL', '－', '集計に使った JTL の値です。', '', ''),
+    @('試験情報', '*', '集計元', '件', '集計元のファイルで数えた件数です。比較する値の順序は確認項目に示しています。', '', ''),
     @('試験情報', '*', 'ほかのファイル', '－', '比べたファイル（HTML レポートの statistics.json・結果ログ scrn_result.log・実行情報 run_info.txt）の値です。', '', ''),
     @('試験情報', '*', '結果', '一致 / 差あり / 参考', '照合の結果です。', '', '差ありの場合は、同じ実行の結果か・ファイルが途中で切れていないかを確認します。'),
     @('試験情報', '*', '項目', '－', '判定の基準・算出方法の項目です。', '', ''),
@@ -5958,7 +6072,7 @@ function Get-ItemVars($Rep) {
     $P = [int]$Rep.Opt.Pct
     $p2 = 99
     if ($P -eq 99) { $p2 = 95 }
-    return @{ '{P}' = [string]$P; '{P2}' = [string]$p2; '{RT}' = (Format-Limit $Rep.Opt.RtLimit); '{RT80}' = (Format-Limit ([double]$Rep.Opt.RtLimit * 0.8)); '{ERR}' = ([double]$Rep.Opt.ErrLimit).ToString($script:Inv)
+    return @{ '{UNIT}' = [string]$Rep.Unit; '{P}' = [string]$P; '{P2}' = [string]$p2; '{RT}' = (Format-Limit $Rep.Opt.RtLimit); '{RT80}' = (Format-Limit ([double]$Rep.Opt.RtLimit * 0.8)); '{ERR}' = ([double]$Rep.Opt.ErrLimit).ToString($script:Inv)
         '{T}' = (N0 $Rep.D.ApdexT); '{F}' = (N0 $Rep.D.ApdexF); '{TOL}' = ([double]$Rep.Tol).ToString($script:Inv); '{SEC}' = [string]$Rep.A.BucketSec }
 }
 function Expand-ItemText([string]$s, $vars) {
@@ -6028,7 +6142,7 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
     SetW $sh 1 1.6
     SetWs $sh 2 @(18, 12, 10, 14, 58)
     $last = 6
-    SetC $sh 1 2 'JMeter 性能試験結果レポート　出力項目一覧' 'cover'
+    SetC $sh 1 2 'JMeter 画面テスト結果レポート　出力項目一覧' 'cover'
     SetH $sh 1 36
     SetM $sh 2 2 2 $last $sub 'n.s9.wrap'
     $r = 4
@@ -6036,7 +6150,7 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
     foreach ($t0 in @(
             ('レポート「' + $reportName + '」の各シートに実際に出力した表・グラフ・項目（表の列・項目名・主要指標・判定項目など）の一覧と、その意味・算出方法・見方です。'),
             'レポートの作成時に、レポートへ書き込んだ内容から作っています。この結果に無い表・列（画面操作の行が無い結果の画面別統計、サブリクエストが無い結果の埋め込みリソース、エラーが無い場合の表、JTL に無い列など）は載りません。',
-            '説明・見方の数値（判定の基準・パーセンタイル・Apdex のしきい値・送信量の許容誤差など）は、このレポートの作成に使った値です。',
+            '説明・見方の数値（判定の基準・パーセンタイル・Apdex のしきい値など）は、このレポートの作成に使った値です。',
             ('判定ロジック（問題点の判定条件）・用語・よくある問題と対策は、説明書「' + $script:GuideName + '.xlsx」（jmeter_report.bat -Guide で出力）を参照してください。'))) {
         SetM $sh $r 2 $r $last $t0 'n.wrap.top'
         $r++
@@ -6227,7 +6341,7 @@ function Build-Guide {
         @('埋め込みリソース', 'サブリクエストがある場合', '埋め込みリソース（画像・CSS・JavaScript・フォント）とリダイレクトの各段の、種類別の集計と URL 別の集計（応答時間の合計が大きい順・上位 50 件）。', 'result.jtl（サブ結果の行）', '404 などのエラーのリソース、時間の合計が大きいリソース（キャッシュ・圧縮・画像の最適化の候補）、外部のサイトのリソース。'),
         @('時系列', '常に', '一定間隔（自動: 300 区間以内になる 1 秒～1 時間）ごとの件数・スループット・エラー・応答時間（平均・90/95%tile・最大）・スレッド数・通信量とグラフ、画面操作別の平均応答時間の推移。', 'result.jtl', '応答時間の増加・エラーの集中・スループットの低下が起きた時刻。ランプアップ中と定常状態の違い。'),
         @('周期・スパイク分析', '常に（リクエストの単位）', '1 秒単位の遅延の集中（スパイク）の検出と、その周期・時刻（毎分の何秒目か）、遅延の内訳、新規接続と遅延の関係、スレッドごとの再接続の間隔、JMeter 側の一時停止の兆候、リクエスト別の遅延サンプル、スパイクの一覧とグラフ。', 'result.jtl・jmeter.log', '応答時間が一定の間隔で悪化して見える場合の原因の切り分け（サーバ側の定期処理・接続の作り直し・JMeter 側の停止）。'),
-        @('応答時間分布', '常に', '画面操作別のパーセンタイル（中央値～99.9%tile）・ばらつき（99%tile ÷ 中央値）・基準以内の割合、全体と画面操作別の度数分布（10 区分）とグラフ、Apdex（満足・許容・不満の件数）。', 'result.jtl', '分布の偏り（一部だけ遅い）と、基準を満たす操作の割合。'),
+        @('応答時間分布', '常に', '画面操作別のパーセンタイル（中央値～99.9%tile）・ばらつき（99%tile ÷ 中央値）・基準以内の割合、基準内で成功した割合と成否の内訳、全体と画面操作別の度数分布（10 区分）とグラフ、Apdex（満足・許容・不満の件数）。', 'result.jtl', '分布の偏り（一部だけ遅い）と、基準を満たす操作の割合。'),
         @('エラー分析', '常に', 'エラーの種類別（分類・応答コード・メッセージ・件数・発生したリクエスト・最初と最後の時刻）、リクエスト別・分類別のエラー件数、応答コードの内訳、エラーの例、エラーの詳細（リクエスト・応答本文・検証の結果）。', 'result.jtl・error_detail.xml・scrn_result.log', 'エラーの分類から原因を切り分けます（セッション切れ・エラー画面・画面検証エラー・HTTP 4xx / 5xx・タイムアウト）。エラーの詳細の応答本文で、実際に返った画面を確認します。'),
         @('ログ分析', 'jmeter.log がある場合', 'jmeter.log の実行環境、ログレベル別の件数、WARN / ERROR の種類別の件数と説明・影響、定期サマリー（summariser）の推移、テスト終了のログ。', 'jmeter.log（結果フォルダの写し）', 'ERROR・FATAL の有無、[セッション切れ検出]・[ログイン失敗] の警告、スクリプトのエラー。'),
         @('試験情報', '常に', '実行情報（run_info.txt: 実行方法・開始と終了・スレッド数・ループ回数・ログイン方式・接続先・件数・セッション切れ・ログインの成否）、入力ファイルの一覧、データの照合、このレポートの判定基準、実行時のプロパティ。', 'run_info.txt・各ファイル', 'レポートが正しいファイルから作られているか（データの照合が「一致」か）と、試験の条件。'))
@@ -6249,7 +6363,7 @@ function Build-Guide {
         @(8, '75%tile', '-', 'ms', 'No.7 と同じ方法（X = 75）。', '分布の形をつかむ補助。中央値～90%tile の間の広がり。', '', ''),
         @(9, '標準偏差', 'Std. Dev.', 'ms', '√（応答時間の 2 乗の平均 − 平均の 2 乗）（母標準偏差）。', '応答時間のばらつきの大きさ。', '平均と同じ程度以上なら、ばらつきが大きい状態です。', '外れ値の影響を強く受けるため、ばらつきは No.10 と合わせて判断します。'),
         @(10, 'ばらつき（99%tile ÷ 中央値）', '-', '倍', '99%tile ÷ 中央値。', '遅い側の操作が典型的な値の何倍か（分布の裾の重さ）。', '5 倍以上（かつ 99%tile ≧ 500 ms・件数 30 件以上）で「ばらつき大」として注意。', 'GC の停止・ロック待ち・DB の遅いクエリ・外部連携の遅延・キャッシュの有無など、一部だけが遅くなる要因で大きくなります。'),
-        @(11, '基準以内の割合', '-', '%', '応答時間が基準（-ResponseTimeLimit）以下の件数 ÷ 件数。', '基準を満たした操作の割合。', '90%tile で判定する場合は 90% 以上が目安（90% 未満は警告色）。', ''),
+        @(11, '基準以内の割合', '-', '%', '応答時間が基準（-ResponseTimeLimit）以下の件数 ÷ 件数。失敗も含みます。', '応答時間だけを見た割合です。', '種類別の割合が -Percentile の指定値（%）未満なら警告色です。', 'パーセンタイルは補間するため、割合だけでは合否は決まりません。'),
         @(12, 'スループット', 'Throughput', '件/秒・件/分', '件数 ÷（最後の終了時刻 − 最初の開始時刻）。ラベルごとは、そのラベルの最初と最後の時刻で計算（HTML レポートと同じ）。画面操作は 1 分あたりの件数（件/分）で表示します。時系列は区間内の件数 ÷ 区間の秒数（最初と最後の区間は実行していた秒数）。', 'システムが単位時間あたりに処理した件数。', '目標の業務量（1 時間あたりの操作件数など）と比べます。画面テストのスループットは、主にスレッド数と思考時間で決まります（1 スレッドの 1 回の操作 ≒ 応答時間 + 思考時間）。', 'ランプアップ・停止の前後を含むため、定常状態のスループットより小さくなります。定常状態の値は時系列シートで確認します。'),
         @(13, '受信 / 送信（KB/秒）', 'Received / Sent KB/sec（bytes / sentBytes 列）', 'KB/秒', 'bytes（受信）・sentBytes（送信）の合計 ÷ 1,024 ÷ 秒（No.12 と同じ秒数）。', 'ネットワークの使用量。', '回線・LB の帯域に近い場合は、ネットワークが制約になっている可能性があります。', '受信はヘッダと本文の合計です。リクエストの受信は、埋め込みリソースの受信を含みます。'),
         @(14, '平均受信サイズ', 'Avg. Bytes', 'バイト', 'bytes の合計 ÷ 件数。', '1 回の応答の大きさ。', 'エラーの応答（エラー画面・ログイン画面に戻された応答）では大きさが変わるなど、異常の手掛かりになります。', ''),
@@ -6329,8 +6443,8 @@ function Build-Guide {
         @('R20', '実行環境', 'jmeter.log に ERROR がある', (Cv '警告' 'w'), '-', 'ログ分析シートでメッセージと説明を確認します。'),
         @('R21', '実行環境', 'jmeter.log の WARN のうち、影響があり得る種類（スクリプトエラー・ファイルなし・セッション切れの検出・ログインの失敗など）', (Cv '注意' 'w'), '-', 'ログ分析シートの「説明・影響」を確認します。'),
         @('R22', '実行', '停止操作・停止条件による終了（GUI の停止・シャットダウン、stoptest / shutdown のコマンドなど）。ループ回数が無限（-1）なら情報、それ以外は注意', '情報 / 注意', '-', '無限ループで GUI から停止した場合は予定どおりの終了です。「停止」は実行中のリクエストを中断するため、停止した時刻のエラーは停止によるものか確認します。有限のループ回数で途中で止めた場合は、停止後の結果を判定に使いません。'),
-        @('R23', 'データ', 'JTL と HTML レポート（statistics.json）・結果ログ（scrn_result.log）・実行情報（run_info.txt）の件数が一致しない', (Cv '注意' 'w'), '-', '集計に使ったファイルが同じ実行のものか確認します。'),
-        @('R24', 'データ', 'JTL に読み込めない行がある', (Cv '注意' 'w'), '-', 'JMeter の強制終了・ディスク容量不足を確認します。'),
+        @('R23', 'データ', '集計元と比較先の総件数・失敗件数が一致しない、または画面操作で失敗がないのにリクエストで失敗がある', (Cv '警告' 'w'), '-', '同じ実行か、抽出条件や中断の影響がないかを確認します。'),
+        @('R24', 'データ', '集計元に読み込めない行がある、XML が不完全、または成否の記録がなく応答コードから推定した', (Cv '警告' 'w'), '-', '書き込みの完了と成否の記録（CSV の success 列、XML の s 属性）を確認します。'),
         @('R25', 'データ', 'リクエストの記録が 0 件', (Cv '重大' 'wb'), '-', 'テストが実行されていないか、開始前に停止しています。ログ分析シートを確認します。'),
         @('R26', 'スパイク・周期', 'スパイク（1 秒単位の遅延の集中。基本指標 No.26）が 3 回以上ある（周期・毎分の秒・遅延の主な内訳を表示）', (Cv '注意' 'w'), '-SlowThreshold', 'JMeter 側の一時停止の兆候がある → JMeter の GC・CPU を先に確認。内訳が接続 → JMeter の接続の作り直し（httpclient4.time_to_live）・TLS・名前解決・ロードバランサ。内訳が処理待ち → 同じ時刻のサーバ側の定期処理（AP サーバの GC・コネクションプールの検査や取得待ち・DB のイベントやロック待ち・オートスケール・監視の収集）。'),
         @('R27', '接続', '遅延サンプルの 50% 以上が新規接続（Connect > 0）で、全体の新規接続の割合の 2 倍以上（遅延サンプル 20 件以上）', (Cv '注意' 'w'), '-SlowThreshold', '接続の確立が遅い原因（TLS・名前解決・ロードバランサ・送信元のポート）を確認します。スレッドごとの再接続の間隔が httpclient4.time_to_live と一致する場合は、JMeter の設定による定期的な作り直しです。'),
@@ -6349,7 +6463,7 @@ function Build-Guide {
         @('サマリー', '試験の概要', '同時に動いた最大スレッド数・画面操作 / リクエスト / サブリクエストの件数', '基本指標 No.19・No.1（allThreads 列が無い場合は「-」）。種類はラベルの種類の数。'),
         @('サマリー', '試験の概要', 'JMeter / Java・実行したホスト・接続先・集計データ・結果フォルダ', 'jmeter.log（無ければ run_info.txt）の JMeter のバージョン・java.version・ホスト・OS、接続先（run_info.txt の hosts）、集計に使用したファイルと形式、結果フォルダ。'),
         @('サマリー', '主要指標', '8 つのタイル', '画面操作の総数・エラー率・スループット（件/分）・Apdex・平均応答時間・判定のパーセンタイル・99%tile（判定が 99%tile の場合は 95%tile）・最大応答時間（いずれも画面操作の単位）。基準を超えた値はバーガンディで表示します。'),
-        @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体）、応答時間のパーセンタイル（画面操作別の最大）、基準を超えた画面操作の数、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 注意 / NG / －（評価なし）。'),
+        @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体・種類別）、応答時間のパーセンタイル（画面操作別の最大）、基準を超えた画面操作の数、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 注意 / NG / －（評価なし）。'),
         @('サマリー', 'ポイント', '番号付きの文', '実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（失敗したリクエストの件数と、最も多いエラー）、応答時間の要約、最も遅い・速い画面操作、基準を超えた画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果を、数値とともに文章にしたもの。'),
         @('サマリー', '問題点・リスクと推奨対応', '重要度・観点・対象・内容・推奨される対応', '判定ロジックの条件に該当した問題点（重大・警告・注意・情報）。内容に根拠の数値を、推奨される対応に確認すべきこと・対策を示します。'),
         @('サマリー', '画面操作 別の結果（概要）', '画面操作・件数・エラー率・平均・パーセンタイル・最大・件/秒・Apdex・判定', '画面別統計シートの要約（先頭の 40 件）。'),
@@ -6390,6 +6504,7 @@ function Build-Guide {
         @('周期・スパイク分析', '1 秒ごとの推移', '時刻・件数・平均・最大・遅延件数・新規接続・スパイク', 'スパイクの山が最も多い 10 分間の 1 秒ごとの値と、応答時間・遅延件数のグラフ。'),
         @('応答時間分布', 'パーセンタイル', '最小・中央値・75/90/95/99/99.9%tile・最大', '基本指標 No.5～8（画面操作の単位）。'),
         @('応答時間分布', 'パーセンタイル', 'ばらつき・基準以内の割合', '基本指標 No.10・11。'),
+        @('応答時間分布', '成否と応答時間の内訳', '件数と成功の割合', '「基準内で成功」「基準超過で成功」「失敗」の件数を種類別と全体で示します。「基準内で成功した割合」は基準内で成功した件数を失敗も含む全件で割った参考値です。合否には使いません。'),
         @('応答時間分布', '度数分布（全体・画面操作別）', '応答時間の範囲・件数・割合・累積の割合', '0～100・101～200・201～300・301～500・501～1,000・1,001～2,000・2,001～3,000・3,001～5,000・5,001～10,000・10,000 ms 超の 10 区分（応答時間は 1 ms 単位。各区分は上限の値を含み、次の区分は上限 + 1 ms から）。'),
         @('応答時間分布', 'Apdex', '満足・許容・不満・満足の割合・Apdex・評価', '基本指標 No.20。'),
         @('エラー分析', 'エラーの種類別', '分類', 'セッション切れ（ログイン画面に戻された）・HTTP 5xx（サーバエラー）・HTTP 4xx（リクエストエラー）・HTTP 3xx（リダイレクト）・エラー画面・エラー文字列の検出・画面検証エラー（期待した画面・文字列でない）・応答時間超過（検証）・タイムアウト・接続エラー・名前解決・TLS エラー・その他。応答コードとメッセージ・検証のメッセージから判定します（画面テストの指標シート）。'),
@@ -6405,7 +6520,7 @@ function Build-Guide {
         @('ログ分析', 'テスト終了のログ', '-', 'JMX のテスト終了処理がログに出力した行（画面操作・リクエストの件数と失敗、セッション切れの検出、ログインの成否、経過秒）。'),
         @('試験情報', '実行情報（run_info.txt）', '項目・値', 'テスト開始処理・終了処理（差し込み要素 setup_teardown）が記録した、実行方法・JMX・RUN ID・開始と終了・スレッド数・ランプアップ・ループ回数・実行時間・思考時間の倍率・ログイン方式・接続先・件数・セッション切れ・ログインの成否・JMeter / Java / OS・実行したホスト。'),
         @('試験情報', '入力ファイル', '種類・ファイル・サイズ・更新日時・使い方・件数', '結果フォルダのファイルと、レポートでの使い方（使用 / 未使用の理由）。'),
-        @('試験情報', 'データの照合', 'JTL・ほかのファイル・結果・説明', 'JTL の件数・エラー件数と、HTML レポート（statistics.json）・結果ログ（scrn_result.log）・実行情報（run_info.txt）の件数の比較。差あり は問題点 R23。'),
+        @('試験情報', 'データの照合', '集計元・ほかのファイル・結果・説明', '結果ログ・実行情報とは画面操作とリクエストを別々に照合します。HTML レポートの Total とはリクエストとサブリクエストの合計を比較します。総件数と失敗件数のうち、記録のある項目を照合します（R23）。'),
         @('試験情報', 'このレポートの判定基準', '項目・値・変更方法', 'このレポートで使った基準の値と、変更するパラメータ。'),
         @('試験情報', '実行時のプロパティ・プロパティファイル', '名前・値', 'jmeter.log の「Setting JMeter property」（-J で指定した値）と「Loading additional properties from」（-q のファイル）。'))
     # ---------------------------------------------------------------- 入力ファイル
@@ -7834,7 +7949,7 @@ jmeter_report.ps1 - JMeter の画面テストの結果から Excel レポート�
   -i, -InputPath <パス>      結果フォルダ（output\results\JMX名_日時）または JTL ファイル。
                              省略時は選択ダイアログを表示します。
                              結果ファイルの無いフォルダ（output\results など）を指定すると、その中の最も新しい
-                             結果フォルダを使います。
+                             結果フォルダを使います（名前末尾の日時、なければ結果ファイルの更新日時で判定）。
   -o, -OutFile <パス>        出力先の xlsx またはフォルダ。
                              既定: ダイアログ選択時は同階層の reports フォルダ、-i 直接指定時は結果フォルダ。
                              同じフォルダに出力項目一覧（<レポート名>_Items.xlsx: このレポートに出力した

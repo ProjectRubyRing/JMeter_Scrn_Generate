@@ -5622,6 +5622,11 @@ namespace JmCsvEditor
 
     public static class CsvAnalyzer
     {
+        // Excel、グラフ、JSON、注意文が共有する集計結果に認証情報の値を残さない。
+        static readonly Regex CredentialColumn = new Regex(
+            @"password|passwd|passphrase|secret|token|(?:api|private|access)[\s_-]*key|cookie|authorization|(?:^|[^a-z0-9])(?:pwd|pass|pin)(?:$|[^a-z0-9])|パスワード|暗証番号|トークン|秘密鍵",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         static readonly string[] DateFormats = new string[]
         {
             "yyyy-MM-dd", "yyyy/MM/dd",
@@ -5978,6 +5983,7 @@ namespace JmCsvEditor
                 ColDist cd = new ColDist();
                 cd.ColIndex = c;
                 cd.ColName = (c < varNames.Length && !string.IsNullOrEmpty(varNames[c])) ? varNames[c] : ("列" + (c + 1));
+                bool hideValues = CredentialColumn.IsMatch(cd.ColName);
                 cd.TotalRows = dataRows;
 
                 Dictionary<string, int> freq = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -6027,6 +6033,7 @@ namespace JmCsvEditor
                     if (char.IsWhiteSpace(v[0]) || char.IsWhiteSpace(v[len - 1])) trimCnt++;
                     if (v.IndexOf('\n') >= 0 || v.IndexOf('\r') >= 0 || v.IndexOf('\t') >= 0) multiTabCnt++;
 
+                    if (hideValues) continue;
                     if (Json.LooksLike(v))
                     {
                         if (v.IndexOf("${", StringComparison.Ordinal) >= 0 || Json.Check(v) < 0) jsonValid++; else jsonInvalid++;
@@ -6098,7 +6105,12 @@ namespace JmCsvEditor
                     uniqueRateCols++;
 
                     // 型判定
-                    if (jsonValid + jsonInvalid >= nonEmpty * 0.8)
+                    if (hideValues)
+                    {
+                        cd.InferredType = "非表示";
+                        cd.Notes.Add("認証情報を含む可能性があるため値を非表示");
+                    }
+                    else if (jsonValid + jsonInvalid >= nonEmpty * 0.8)
                     {
                         cd.InferredType = "JSON";
                         cd.IsJson = true;
@@ -6189,7 +6201,7 @@ namespace JmCsvEditor
                         cd.NormEntropy = norm;
                     }
 
-                    cd.ModeValue = PreviewValue(pairs[0].Key, 120);
+                    cd.ModeValue = hideValues ? "（非表示）" : PreviewValue(pairs[0].Key, 120);
                     cd.ModeCount = pairs[0].Value;
                     cd.Top1Rate = (double)pairs[0].Value / nonEmpty;
                     int s3 = 0, s5 = 0;
@@ -6206,8 +6218,8 @@ namespace JmCsvEditor
                     for (int k = 0; k < take; k++)
                     {
                         ValFreq vf = new ValFreq();
-                        vf.Value = pairs[k].Key;
-                        vf.DisplayValue = PreviewValue(pairs[k].Key, 200);
+                        vf.Value = hideValues ? "（非表示）" : pairs[k].Key;
+                        vf.DisplayValue = PreviewValue(vf.Value, 200);
                         vf.Count = pairs[k].Value;
                         vf.Ratio = (double)vf.Count / nonEmpty;
                         cumCnt += vf.Count;
@@ -8064,7 +8076,7 @@ namespace JmCsvEditor
             int topN = fd.Options != null ? fd.Options.TopN : 10;
             sh.SetWs(2, 28, 7, 22, 13, 8, 42, 11, 11, 11);
             string sub = "対象フォルダ: " + fd.TargetDir + "  ／  各列の出現頻度 上位 " + topN + " 値（残りは「その他」として集約）";
-            string desc = "全 CSV の全列について、出現回数の多い値から順に構成比・累積構成比を一覧表示します。値は文字列書式（@）で出力しているため、0埋めコード等もそのまま確認できます。";
+            string desc = "出現回数の多い順に構成比・累積構成比を表示します。先頭の 0 はそのまま表示します。列名から認証情報と判断した列は値を伏せます。共有前にほかの列も確認してください。";
             int r = SheetHeader(sh, "頻度分布（上位 " + topN + " 値一覧）", sub, desc, lastCol);
 
             string[] hdr = new string[] { "CSV ファイル", "列番号", "列名（変数名）", "推定型", "順位", "値（出現頻度順）", "件数", "構成比", "累積構成比" };

@@ -46,6 +46,8 @@ class GenerateTest(unittest.TestCase):
         for name in ['scrn_test_gui.bat', 'scrn_test_gui_guide.txt', 'data/users.csv', 'warmup/warmup.bat',
                      'warmup/warmup.ps1', 'warmup/scrn_test_targets.txt']:
             self.assertTrue(self.ws.path('out_x', name).is_file(), name)
+        for name in ['scrn_test_gui.bat', 'warmup/warmup.bat']:
+            self.assertIn(b'set "ERRORLEVEL="', self.ws.path('out_x', name).read_bytes())
 
     def test_generated_structure(self):
         code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_s')

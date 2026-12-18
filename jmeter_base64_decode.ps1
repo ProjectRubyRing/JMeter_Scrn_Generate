@@ -183,16 +183,38 @@ function Restore-One([string]$text, [string]$source, [string]$outPath, [string]$
         Write-Err ($source + ': ' + ((T '\u5185\u5bb9\u304c xlsx \u306e\u5f62\u3067\u306f\u3042\u308a\u307e\u305b\u3093\uff08\u5224\u5b9a: {0}\uff09\u3002\u30b3\u30d4\u30fc\u3057\u305f\u6587\u5b57\u5217\u304c\u6b63\u3057\u3044\u304b\u78ba\u304b\u3081\u3066\u304f\u3060\u3055\u3044') -f $kind.Name))
         return 'error'
     }
+    if ([IO.Directory]::Exists($outPath) -or $outPath -eq $source) {
+        Write-Err ((T '\u5fa9\u5143\u5148\u306b\u306f\u5165\u529b\u30d5\u30a1\u30a4\u30eb\u3084\u30d5\u30a9\u30eb\u30c0\u3068\u7570\u306a\u308b\u30d5\u30a1\u30a4\u30eb\u540d\u3092\u6307\u5b9a\u3057\u3066\u304f\u3060\u3055\u3044\u3002') + ' ' + $outPath)
+        return 'error'
+    }
     if ((Test-Path -LiteralPath $outPath) -and -not $Force) {
         Write-Skip ((T '{0} \u306f\u65e2\u306b\u3042\u308b\u305f\u3081\u5fa9\u5143\u3057\u307e\u305b\u3093\uff08\u4e0a\u66f8\u304d\u3059\u308b\u5834\u5408\u306f -Force\uff09') -f $outPath)
         return 'skip'
     }
     $parent = [System.IO.Path]::GetDirectoryName($outPath)
     if ($parent -and -not (Test-Path -LiteralPath $parent)) { [void](New-Item -ItemType Directory -Path $parent -Force) }
-    $tmp = $outPath + '.tmp' + [System.Diagnostics.Process]::GetCurrentProcess().Id
-    [System.IO.File]::WriteAllBytes($tmp, $bytes)
-    if (Test-Path -LiteralPath $outPath) { Remove-Item -LiteralPath $outPath -Force }
-    Move-Item -LiteralPath $tmp -Destination $outPath
+    # Keep the original until the replacement is ready. Move never overwrites a concurrent writer.
+    $tmp = Join-Path $parent ([IO.Path]::GetRandomFileName())
+    $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        if ($Force -and [IO.File]::Exists($outPath)) {
+            try {
+                [IO.File]::Replace($tmp, $outPath, [NullString]::Value)
+            } catch [System.UnauthorizedAccessException] {
+                # As in jmeter_report, retry a metadata-copy failure only for matching ACLs.
+                if ($env:OS -ne 'Windows_NT' -or ([IO.File]::GetAttributes($outPath) -band
+                    ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Encrypted))) { throw }
+                $acl = (Get-Acl -LiteralPath $outPath).Sddl
+                if (-not $acl -or $acl -cne (Get-Acl -LiteralPath $tmp).Sddl) { throw }
+                [IO.File]::Replace($tmp, $outPath, [NullString]::Value, $true)
+            }
+        } else {
+            [IO.File]::Move($tmp, $outPath)
+        }
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
     $written = [System.IO.File]::ReadAllBytes($outPath)
     if ($written.Length -ne $bytes.Length) {
         Write-Err ((T '{0} \u306e\u66f8\u304d\u8fbc\u307f\u30b5\u30a4\u30ba\u304c\u4e00\u81f4\u3057\u307e\u305b\u3093') -f $outPath)

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Syntax and encoding checks of the scripts (Windows PowerShell 5.1 / cmd.exe)."""
 import json
+import os
+import subprocess
 import unittest
 
 from support import ROOT, run_ps_command
@@ -12,6 +14,15 @@ BAT = ['jmeter_scrn_tool.bat', 'jmeter_report.bat', 'jmeter_base64_decode.bat', 
 
 
 class SyntaxTest(unittest.TestCase):
+    def test_batch_exit_code_ignores_inherited_errorlevel(self):
+        # Invalid attempts exit before warmup reads local request files or contacts any target.
+        for args, expected in [(['jmeter_csv_editor.bat', '-Help'], 0),
+                               ([r'warmup\warmup.bat', '-MaxAttempts', '0'], 2)]:
+            with self.subTest(launcher=args[0]):
+                p = subprocess.run(['cmd', '/d', '/c', *args], cwd=ROOT, capture_output=True,
+                                   timeout=60, env=dict(os.environ, ERRORLEVEL='71'))
+                self.assertEqual(p.returncode, expected, p.stderr)
+
     def test_ps1_parse_with_powershell_51(self):
         paths = [str(ROOT / p) for p in PS1 if (ROOT / p).is_file()]
         self.assertGreaterEqual(len(paths), 4)

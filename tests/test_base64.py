@@ -55,6 +55,24 @@ class Base64Test(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('[SKIP]', out)
 
+    def test_force_only_replaces_an_output_file(self):
+        work = self.ws.path('force')
+        work.mkdir()
+        src = work / self.b64.name
+        src.write_bytes(self.b64.read_bytes())
+        folder = work / 'empty'
+        folder.mkdir()
+        for invalid in (folder, src):
+            code, out = run_ps(DECODE, src, '-OutFile', invalid, '-Force')
+            self.assertEqual(code, 1, out)
+            self.assertTrue(folder.is_dir())
+            self.assertEqual(src.read_bytes(), self.b64.read_bytes())
+        target = work / 'restored.xlsx'
+        target.write_bytes(b'old')
+        code, out = run_ps(DECODE, src, '-OutFile', target, '-Force')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(target.read_bytes(), self.xlsx.read_bytes())
+
     def test_decode_default_folders_next_to_script(self):
         work = self.ws.path('dec_default')
         (work / 'docs').mkdir(parents=True)

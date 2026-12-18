@@ -19,7 +19,8 @@ rem  jmeter.bat on PATH, or the usual folders (C:\apache-jmeter-5.6.3 ...).
 rem  JMeter options can be added: scrn_test_gui.bat -JTHREADS=10 -JLOOPS=1
 rem  The JMeter log of this GUI session: results\jmeter_gui.log
 rem ===========================================================================
-setlocal
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
 set "SCRN_JMX=%~dp0scrn_test.jmx"
 set "SCRN_JMETER_HOME="
 set "SCRN_JAVA_HOME="
