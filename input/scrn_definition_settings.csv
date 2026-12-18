@@ -1,0 +1,75 @@
+﻿設定キー,設定項目,設定値,既定値,説明
+#■ 基本,,,,
+test_plan_name,テストプラン名,画面テスト,画面テスト,JMeter の GUI に表示されるテストプラン名
+output_file,出力JMXファイル名,scrn_test.jmx,scrn_test.jmx,生成する JMX のファイル名（英数字・_・-・. 以外の文字は _ に置き換えます）。GUI 起動用の「JMX名_gui.bat」・手順書「JMX名_gui_guide.txt」もこの名前で作ります
+base_url,ベースURL,http://localhost:8080,（空欄）,画面一覧の URL が「/」で始まる場合に先頭に付ける URL（例: https://app.example.com/myapp）。接続先は共通変数 PROTOCOL / HOST / PORT になり、GUI の「共通変数」または -JHOST=… で切り替えられます
+content_encoding,文字コード,UTF-8,UTF-8,送信データ（フォーム・本文）の文字コード。Shift_JIS の画面は Shift_JIS（Windows-31J）にします
+#■ 負荷,,,,
+threads,スレッド数（同時ユーザー数）,5,5,同時に画面を操作する仮想ユーザー数。共通変数 THREADS（GUI で変更可。-JTHREADS）
+ramp_up,ランプアップ(秒),10,10,全スレッドが動き始めるまでの秒数（この秒数をかけて少しずつ開始）。共通変数 RAMP_UP（-JRAMP_UP）
+loops,ループ回数,-1,-1,各スレッドが画面一覧を繰り返す回数。-1 = 無限（GUI の停止ボタンで止めるまで繰り返す）。1 にすると 1 回だけ通して動作確認できます。共通変数 LOOPS（-JLOOPS）
+duration,実行時間(秒),,（空欄）,指定するとスケジューラを有効にし、この秒数で自動的に終了します（空欄 = 停止ボタンで止めるまで）。共通変数 DURATION（-JDURATION）
+on_sample_error,エラー時の動作,continue,continue,リクエストが失敗したときの動作。continue = 続行 / startnextloop = 次のループへ / stopthread = スレッド停止 / stoptest = テスト停止 / stoptestnow = 即時停止（ログイン失敗・セッション切れは下の login_failure_action / session_expired_action で別に指定します）
+throughput_per_min,目標スループット(件/分),60,60,差し込み要素 throughput_timer（スループット制御）の目標値（全スレッドのリクエストの合計。-JTHROUGHPUT）
+#■ ログイン・セッション,,,,
+login_mode,ログイン方式,each,each,each = 毎回ログイン（1 回の反復 = ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して新しいセッションにする）/ once = 初回のみログイン（スレッドごとに最初の 1 回だけログインし、業務の画面を繰り返す。セッション切れを検出したら次の反復でログインし直す。ログアウトの行は無効で生成）
+login_failure_action,ログイン失敗時の動作,next_iteration,next_iteration,処理区分「ログイン」の最後のリクエストが失敗したとき。next_iteration = 業務の画面を飛ばして次の反復へ（次の反復でログインし直す）/ continue = そのまま業務の画面へ / stop_thread = スレッドを停止
+session_login_url,ログイン画面のURL,,（空欄）,業務の画面の応答の最終 URL（リダイレクト後）がこの画面ならセッション切れとします。「/」で始めるとパスの一致（例: /login）、それ以外は URL に対する正規表現（例: /login\?.*timeout）。空欄 = 処理区分「ログイン」の最初の GET の行のパス
+session_expired_texts,セッション切れの文言,"セッションがタイムアウト,セッションの有効期限が切れ","セッションがタイムアウト,セッションの有効期限が切れ","業務の画面の応答にこの文言のどれかが含まれていればセッション切れとします（カンマ区切り。文字としてのカンマは \,）。空欄 = 文言では判定しない"
+session_expired_action,セッション切れ時の動作,next_iteration,next_iteration,next_iteration = 失敗として記録し、この反復の残りの画面を飛ばして次の反復へ（初回のみログインはログインし直す）/ fail = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止
+cookie_clear_each_iteration,反復ごとにクッキーを消す,auto,auto,auto = ログイン方式 each は消す（毎回新しいセッション）・once は消さない（セッションを続ける）/ true = 消す / false = 消さない。キャッシュ管理も同じ
+cookies,事前設定クッキー,,（空欄）,最初から送信するクッキー（言語設定など）。「名前=値」を改行区切り
+cookie_domain,クッキーのドメイン,,（空欄）,事前設定クッキーのドメイン。空欄 = 1 つ目の接続先（${HOST}）
+#■ CSRF・トークン,,,,
+token_names,引き継ぐ hidden 項目,"_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","差し込み要素 token_carry（トークン自動引継ぎ）が、画面の HTML の <input type=""hidden""> / <meta> から取り出してフォーム送信に付ける項目の名前（カンマ区切り）。Spring・Rails・Django・Laravel・ASP.NET・Struts・JSF の標準の名前を既定にしています。業務で使う hidden 項目（例: screenId）を足すこともできます"
+token_header_name,Ajax で送る CSRF ヘッダ,,（空欄）,種別「Ajax」の POST / PUT / PATCH / DELETE に付けるヘッダの名前（例: X-CSRF-TOKEN）。値は取り出した CSRF トークン（${CSRF_TOKEN}）。空欄 = 付けない
+#■ 画面検証,,,,
+error_texts,共通エラー文字列,"システムエラー,Internal Server Error,Exception","システムエラー,Internal Server Error,Exception","差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \,）"
+#■ ブラウザ,,,,
+user_agent,User-Agent,"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",ブラウザ共通ヘッダの User-Agent（サーバがブラウザを判定する画面では、実際に使うブラウザの値にします）
+accept_language,Accept-Language,"ja,en-US;q=0.9,en;q=0.8","ja,en-US;q=0.9,en;q=0.8",ブラウザ共通ヘッダの Accept-Language
+common_headers,追加の共通ヘッダ,,（空欄）,すべてのリクエストに付けるヘッダ（「名前: 値」を改行区切り）。ブラウザ共通ヘッダと同じ名前はこちらの値を使います
+#■ HTTP,,,,
+connect_timeout,接続タイムアウト(ms),10000,10000,-JCONNECT_TIMEOUT
+response_timeout,応答タイムアウト(ms),60000,60000,-JRESPONSE_TIMEOUT
+follow_redirects,リダイレクト追従,true,true,true = 3xx 応答の転送先を自動で取得（ブラウザと同じ。1 つの画面操作として計測）
+keep_alive,KeepAlive,true,true,true = 接続を再利用する（ブラウザと同じ）
+#■ 埋め込みリソース,,,,
+embedded_parallel,並列ダウンロード数,6,6,差し込み要素 embedded_resources（埋め込みリソースの取得）で、画像・CSS・JavaScript を同時に取得する数（ブラウザは 6 程度）
+embedded_include,取得するURL（正規表現）,,（空欄）,取得する埋め込みリソースの URL の正規表現（URL 全体に一致）。空欄 = 接続先と同じホストのものだけ（外部の CDN・解析タグは取得しない）。* = すべて
+embedded_exclude,取得しないURL（正規表現）,,（空欄）,取得しない埋め込みリソースの URL の正規表現（例: .*\.(woff2?|ico)）。空欄 = 除外なし
+#■ 思考時間,,,,
+think_time_ms,既定の思考時間(ms),3000,3000,画面一覧の「思考時間(ms)」が空欄の画面操作の後に待つ時間（ユーザーが画面を見て次の操作をするまでの時間）
+think_time_random_ms,思考時間のばらつき(ms),2000,2000,思考時間に 0～この値のランダムな時間を足します（範囲 2000-5000 で書いた行は除く）。0 = ばらつきなし
+think_time_rate,思考時間の倍率(%),100,100,すべての思考時間に掛ける倍率。0 = 思考時間なし（動作確認用）/ 50 = 半分。共通変数 THINK_TIME_RATE（GUI で変更可。-JTHINK_TIME_RATE）
+#■ テストデータ,,,,
+csv_file,CSVファイル,data/users.csv,data/users.csv,差し込み要素 csv_data（テストデータ読込）が読む CSV（ログインユーザーなど。1 行目 = 変数名）。JMX からの相対パスまたは絶対パス。-JCSV_FILE
+csv_variables,CSVの変数名,,（空欄）,カンマ区切り。空欄 = 生成時に CSV ファイルの 1 行目を読み取って設定
+csv_encoding,CSVの文字コード,UTF-8,UTF-8,
+csv_delimiter,CSVの区切り文字,",",",",
+csv_recycle,終端で先頭に戻る,true,true,true = 最終行の次は先頭行に戻る（無限ループで使う場合は true）
+csv_stop_thread,終端でスレッド停止,false,false,true = 最終行まで読んだらスレッドを停止（csv_recycle=false と併用）
+csv_share_mode,CSVの共有範囲,all,all,all = 全スレッドで 1 行ずつ分け合う（ユーザーが重ならない）/ group = スレッドグループ単位 / thread = スレッドごとに先頭から
+#■ 変数,,,,
+user_variables,共通変数,,（空欄）,「名前=値」を改行区切り。${名前} で参照でき、GUI の「共通変数」で変更、または -J名前=値 で変更できます
+counter_name,連番の変数名,SEQ,SEQ,差し込み要素 counter（連番）の変数名
+counter_start,連番の開始値,1,1,
+counter_increment,連番の増分,1,1,
+counter_format,連番の書式,000000,000000,0 埋めの桁数など（Java の DecimalFormat 形式）。空欄 = 書式なし
+counter_per_thread,スレッドごとの連番,false,false,true = スレッドごとに開始値から採番 / false = 全スレッドで一意
+random_name,乱数の変数名,RANDOM_NO,RANDOM_NO,差し込み要素 random_variable（乱数）の変数名
+random_min,乱数の最小値,1,1,
+random_max,乱数の最大値,99999,99999,
+#■ 認証（Basic 認証）,,,,
+auth_url,Basic認証のURL,,（空欄）,差し込み要素 auth_manager（認証管理）を使う場合: 認証をかける URL の先頭（空欄 = すべての接続先）
+auth_user,Basic認証のユーザー,,（空欄）,-JAUTH_USER
+auth_password,Basic認証のパスワード,,（空欄）,-JAUTH_PASSWORD
+#■ 結果出力,,,,
+result_dir,結果出力フォルダ,~/results,~/results,結果ファイル（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し）を、この下の「JMX名_日時」のフォルダに出力します（開始ボタンを押すたびに新しいフォルダ）。~/ = JMX のフォルダ。-JRESULT_DIR
+view_tree_errors_only,結果ツリーはエラーのみ,true,true,true = 結果ツリーに失敗したリクエストだけを表示（負荷をかける間の GUI の負担を抑える）/ false = すべて表示（動作確認用）
+log_response,結果ログの本文出力,error,error,scrn_result.log に本文を書くか。none = 書かない / error = 失敗時のみ / all = すべて。-JLOG_RESPONSE
+log_max_chars,本文の最大文字数,1000,1000,-JLOG_MAX_CHARS
+#■ 環境（GUI の起動）,,,,
+jmeter_home,JMETER_HOME,,（空欄）,JMeter のインストールフォルダ（例: C:\apache-jmeter-5.6.3）。gui コマンドと「JMX名_gui.bat」が使います。空欄 = 環境変数 JMETER_HOME → PATH → よく使うフォルダの順に探します
+java_home,JAVA_HOME,,（空欄）,Java（17 以上）のフォルダ（例: C:\Program Files\Eclipse Adoptium\jdk-17）。空欄 = 既存の環境変数 JAVA_HOME / PATH
+heap,HEAP,-Xms1g -Xmx1g -XX:MaxMetaspaceSize=256m,-Xms1g -Xmx1g -XX:MaxMetaspaceSize=256m,JMeter（JVM）のヒープ。サイズ（例: 2g）または JVM 引数（例: -Xms2g -Xmx2g）。GUI で多くのスレッドを動かす場合は増やします

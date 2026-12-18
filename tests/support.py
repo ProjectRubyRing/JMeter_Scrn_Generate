@@ -1,0 +1,241 @@
+# -*- coding: utf-8 -*-
+"""Helpers for the tests of jmeter_scrn_tool / jmeter_report / jmeter_base64_decode (Windows 11)."""
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TESTS = Path(__file__).resolve().parent
+TOOL = ROOT / 'jmeter_scrn_tool.ps1'
+REPORT = ROOT / 'jmeter_report.ps1'
+DECODE = ROOT / 'jmeter_base64_decode.ps1'
+POWERSHELL = shutil.which('powershell.exe') or 'powershell.exe'
+
+
+def decode_output(data):
+    """Windows PowerShell 5.1 writes redirected console output in the OEM code page (CP932 on Japanese Windows)."""
+    if not data:
+        return ''
+    for enc in ('utf-8', 'cp932'):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return data.decode('cp932', errors='replace')
+
+
+def run_ps(script, *args, cwd=None, timeout=600, sta=False):
+    """Runs a .ps1 with Windows PowerShell 5.1. Returns (exit code, stdout + stderr)."""
+    cmd = [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
+    if sta:
+        cmd.append('-STA')
+    cmd += ['-File', str(script)] + [str(a) for a in args]
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, timeout=timeout)
+    return p.returncode, decode_output(p.stdout) + decode_output(p.stderr)
+
+
+def run_ps_command(command, timeout=300):
+    p = subprocess.run([POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+                       capture_output=True, timeout=timeout)
+    return p.returncode, decode_output(p.stdout) + decode_output(p.stderr)
+
+
+def find_jmeter():
+    """bin\\jmeter.bat of JMeter 5.6.3, or None."""
+    cands = []
+    if os.environ.get('JMETER_HOME'):
+        cands.append(Path(os.environ['JMETER_HOME']))
+    for d in (r'C:\tools\apache-jmeter-5.6.3', r'C:\apache-jmeter-5.6.3', r'C:\jmeter\apache-jmeter-5.6.3',
+              r'D:\apache-jmeter-5.6.3', str(Path.home() / 'apache-jmeter-5.6.3')):
+        cands.append(Path(d))
+    for c in cands:
+        if (c / 'bin' / 'jmeter.bat').is_file():
+            return c / 'bin' / 'jmeter.bat'
+    return None
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class MockWebApp:
+    """tests/mock_webapp.py in a child process (context manager)."""
+
+    def __init__(self, max_req=0):
+        self.port = free_port()
+        self.max_req = max_req
+        self.proc = None
+
+    def __enter__(self):
+        args = [sys.executable, '-X', 'utf8', str(TESTS / 'mock_webapp.py'), str(self.port)]
+        if self.max_req:
+            args.append(str(self.max_req))
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(self.url('/login'), timeout=2) as r:
+                    if r.status == 200:
+                        return self
+            except OSError:
+                time.sleep(0.2)
+        self.__exit__(None, None, None)
+        raise RuntimeError('mock web app did not start')
+
+    def __exit__(self, *exc):
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            self.proc = None
+
+    def url(self, path=''):
+        return 'http://127.0.0.1:%d%s' % (self.port, path)
+
+    def stats(self):
+        with urllib.request.urlopen(self.url('/__stats'), timeout=5) as r:
+            return json.loads(r.read().decode('utf-8'))
+
+
+def read_csv(path):
+    return list(csv.reader(io.StringIO(Path(path).read_text(encoding='utf-8-sig'))))
+
+
+def write_csv(path, rows):
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator='\r\n').writerows(rows)
+    Path(path).write_text(buf.getvalue(), encoding='utf-8-sig', newline='')
+
+
+def set_settings(path, values):
+    """Sets values of the settings CSV (column 3 = 設定値) by key."""
+    rows = read_csv(path)
+    seen = set()
+    for r in rows:
+        if r and r[0] in values:
+            r[2] = values[r[0]]
+            seen.add(r[0])
+    missing = set(values) - seen
+    if missing:
+        raise KeyError('settings not found: %s' % ', '.join(sorted(missing)))
+    write_csv(path, rows)
+
+
+def set_elements(path, values):
+    """values: key -> (区分, 差し込み) for the elements CSV."""
+    rows = read_csv(path)
+    head = rows[0]
+    i_key = next(i for i, h in enumerate(head) if h == '要素キー')
+    i_cls = next(i for i, h in enumerate(head) if h == '区分')
+    i_mode = next(i for i, h in enumerate(head) if h == '差し込み')
+    seen = set()
+    for r in rows[1:]:
+        if len(r) > i_key and r[i_key] in values:
+            cls, mode = values[r[i_key]]
+            if cls:
+                r[i_cls] = cls
+            if mode:
+                r[i_mode] = mode
+            seen.add(r[i_key])
+    missing = set(values) - seen
+    if missing:
+        raise KeyError('elements not found: %s' % ', '.join(sorted(missing)))
+    write_csv(path, rows)
+
+
+def add_rows_before(path, url_before, new_rows):
+    """Inserts rows (dict: column header -> value) into the screen list CSV before the row whose URL is url_before."""
+    rows = read_csv(path)
+    head = rows[0]
+    idx = {h: i for i, h in enumerate(head)}
+    pos = next(i for i, r in enumerate(rows) if len(r) > idx['URL'] and r[idx['URL']] == url_before)
+    made = []
+    for d in new_rows:
+        r = [''] * len(head)
+        for k, v in d.items():
+            r[idx[k]] = v
+        made.append(r)
+    rows[pos:pos] = made
+    write_csv(path, rows)
+
+
+def jmx_elements(path):
+    """[(tag, testname, enabled)] of the JMX in document order."""
+    root = ET.parse(str(path)).getroot()
+    out = []
+    for el in root.iter():
+        if el.get('testname') is not None:
+            out.append((el.tag, el.get('testname'), el.get('enabled', 'true')))
+    return out
+
+
+def xlsx_sheets(path):
+    with zipfile.ZipFile(str(path)) as z:
+        wb = z.read('xl/workbook.xml').decode('utf-8')
+    return re.findall(r'<(?:\w+:)?sheet [^>]*name="([^"]+)"', wb)
+
+
+def xlsx_text(path):
+    """All cell strings of an xlsx (shared strings and inline strings)."""
+    with zipfile.ZipFile(str(path)) as z:
+        parts = []
+        for n in z.namelist():
+            if n == 'xl/sharedStrings.xml' or n.startswith('xl/worksheets/sheet'):
+                parts.append(z.read(n).decode('utf-8', errors='replace'))
+    text = '\n'.join(re.findall(r'<(?:\w+:)?t[^>]*>([^<]*)</(?:\w+:)?t>', '\n'.join(parts)))
+    return re.sub(r'&#(\d+);', lambda m: chr(int(m.group(1))), text).replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+
+
+def newest_result_dir(output_dir, prefix=''):
+    """The newest results\\<JMX name>_<yyyyMMdd_HHmmss> folder (optionally of one JMX: prefix = 'scrn_test_')."""
+    base = Path(output_dir) / 'results'
+    if not base.is_dir():
+        return None
+    dirs = sorted((p for p in base.iterdir() if p.is_dir() and p.name.startswith(prefix)), key=lambda p: p.name[-15:])
+    return dirs[-1] if dirs else None
+
+
+def read_run_info(result_dir):
+    info = {}
+    for line in (Path(result_dir) / 'run_info.txt').read_text(encoding='utf-8-sig').splitlines():
+        if '=' in line and not line.startswith('#'):
+            k, _, v = line.partition('=')
+            info[k.strip()] = v.strip()
+    return info
+
+
+def run_jmeter(jmeter_bat, jmx, *props, timeout=300):
+    """Runs the JMX with JMeter in CLI mode (-n) in the folder of the JMX. Returns (exit code, output)."""
+    jmx = Path(jmx)
+    args = ['cmd', '/c', str(jmeter_bat), '-n', '-t', jmx.name, '-j', 'test_run.log'] + ['-J' + p for p in props]
+    p = subprocess.run(args, cwd=str(jmx.parent), capture_output=True, timeout=timeout)
+    return p.returncode, decode_output(p.stdout) + decode_output(p.stderr)
+
+
+class Workspace:
+    """A temporary folder where the tool runs (input / output are created there)."""
+
+    def __init__(self, name):
+        self.dir = Path(tempfile.mkdtemp(prefix='scrn_' + name + '_'))
+
+    def tool(self, *args, timeout=600):
+        return run_ps(TOOL, *args, cwd=self.dir, timeout=timeout)
+
+    def path(self, *parts):
+        return self.dir.joinpath(*parts)
+
+    def cleanup(self):
+        shutil.rmtree(str(self.dir), ignore_errors=True)

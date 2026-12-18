@@ -1,0 +1,91 @@
+# -*- coding: utf-8 -*-
+"""Usage guide (manual) and its Base64 text, and jmeter_base64_decode.ps1."""
+import base64
+import shutil
+import unittest
+
+from support import DECODE, ROOT, Workspace, run_ps, xlsx_sheets
+
+
+class Base64Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ws = Workspace('b64')
+        code, out = cls.ws.tool('manual', '-OutDir', 'docs')
+        assert code == 0, out
+        cls.xlsx = cls.ws.path('docs', 'JMeter_Scrn_Usage_Guide.xlsx')
+        cls.b64 = cls.ws.path('docs', 'JMeter_Scrn_Usage_Guide_base64.txt')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ws.cleanup()
+
+    def test_manual_sheets(self):
+        sheets = xlsx_sheets(self.xlsx)
+        self.assertEqual(sheets[0], '表紙')
+        self.assertEqual(len(sheets), 17)
+        self.assertIn('8.GUIでの実行', sheets)
+        self.assertIn('16.Base64からの復元', sheets)
+
+    def test_manual_base64_is_identical_one_line(self):
+        data = self.b64.read_bytes()
+        self.assertNotIn(b'\n', data)
+        self.assertEqual(base64.b64decode(data), self.xlsx.read_bytes())
+
+    def test_committed_docs_base64_are_identical(self):
+        for stem in ['docs/JMeter_Scrn_Usage_Guide', 'docs/JMeter_Report_Metrics_Guide', 'input/scrn_definition']:
+            x = ROOT / (stem + '.xlsx')
+            b = ROOT / (stem + '_base64.txt')
+            self.assertTrue(x.is_file() and b.is_file(), stem)
+            self.assertEqual(base64.b64decode(b.read_bytes().strip()), x.read_bytes(), stem)
+
+    def test_decode_file_and_folder(self):
+        work = self.ws.path('dec')
+        (work / 'docs').mkdir(parents=True)
+        shutil.copy(str(self.b64), str(work / 'docs'))
+        code, out = run_ps(DECODE, str(work / 'docs' / self.b64.name), '-OutFile', str(work / 'one.xlsx'))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((work / 'one.xlsx').read_bytes(), self.xlsx.read_bytes())
+        # folder: the name comes from "<name>_base64.txt" and the extension from the content
+        code, out = run_ps(DECODE, str(work / 'docs'), '-OutDir', str(work / 'restored'))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((work / 'restored' / 'JMeter_Scrn_Usage_Guide.xlsx').read_bytes(), self.xlsx.read_bytes())
+        # existing files are kept without -Force
+        code, out = run_ps(DECODE, str(work / 'docs'), '-OutDir', str(work / 'restored'))
+        self.assertEqual(code, 0, out)
+        self.assertIn('[SKIP]', out)
+
+    def test_decode_default_folders_next_to_script(self):
+        work = self.ws.path('dec_default')
+        (work / 'docs').mkdir(parents=True)
+        shutil.copy(str(DECODE), str(work))
+        shutil.copy(str(self.b64), str(work / 'docs'))
+        code, out = run_ps(work / DECODE.name)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((work / 'docs' / 'JMeter_Scrn_Usage_Guide.xlsx').read_bytes(), self.xlsx.read_bytes())
+
+    def test_decode_rejects_broken_text(self):
+        work = self.ws.path('dec_bad')
+        work.mkdir()
+        text = self.b64.read_text(encoding='ascii')
+        (work / 'cut_base64.txt').write_text(text[:4000], encoding='ascii')       # length is a multiple of 4: broken ZIP
+        (work / 'odd_base64.txt').write_text(text[:4001], encoding='ascii')       # impossible length
+        (work / 'bad_base64.txt').write_text('UEsDBBQ*AAgI', encoding='ascii')    # invalid character
+        for name in ['cut_base64.txt', 'odd_base64.txt', 'bad_base64.txt']:
+            code, out = run_ps(DECODE, str(work / name), '-OutFile', str(work / (name + '.xlsx')))
+            self.assertEqual(code, 1, name + ': ' + out)
+            self.assertFalse((work / (name + '.xlsx')).exists(), name)
+
+    def test_decode_accepts_line_breaks_and_bom(self):
+        work = self.ws.path('dec_wrap')
+        work.mkdir()
+        text = self.b64.read_text(encoding='ascii')
+        wrapped = '\r\n'.join(text[i:i + 76] for i in range(0, len(text), 76))
+        (work / 'wrapped_base64.txt').write_bytes(b'\xef\xbb\xbf' + wrapped.encode('ascii') + b'\r\n')
+        code, out = run_ps(DECODE, str(work / 'wrapped_base64.txt'))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((work / 'wrapped.xlsx').read_bytes(), self.xlsx.read_bytes())
+
+
+if __name__ == '__main__':
+    unittest.main()
