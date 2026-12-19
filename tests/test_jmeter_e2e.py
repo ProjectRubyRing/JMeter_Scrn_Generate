@@ -4,13 +4,15 @@
 The JMX is meant for the JMeter GUI; the tests run the same JMX with "jmeter -n" so that they can run unattended.
 Skipped when JMeter 5.6.3 is not found (JMETER_HOME or the usual folders).
 """
+import os
 import subprocess
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from support import (REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter, newest_result_dir,
-                     read_csv, read_run_info, run_jmeter, run_ps, set_settings, xlsx_sheets, xlsx_text)
+                     read_csv, read_run_info, run_jmeter, run_ps, set_settings, write_csv, xlsx_sheets, xlsx_text)
 
 JMETER = find_jmeter()
 FAST = ['THINK_TIME_RATE=0', 'RAMP_UP=1']
@@ -106,6 +108,65 @@ class JMeterE2ETest(unittest.TestCase):
         self.assertIn('毎回ログイン（each）', text)
         self.assertRegex(text, r'5\.6\.3 / \d+')        # JMeter / Java versions in the overview
         self.assertIn('ログインは 4 回すべて成功しました。', text)
+
+    def test_bad_login_is_not_cancelled_by_notice_and_once_retries(self):
+        users = self.out / 'data' / 'users.csv'
+        original = users.read_bytes()
+        self.addCleanup(users.write_bytes, original)
+        rows = read_csv(users)
+        rows[1][rows[0].index('PASSWORD')] += '_invalid'
+        write_csv(users, rows)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.once_jmx, 'THREADS=1', 'LOOPS=2', 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        info = read_run_info(d)
+        self.assertEqual((info['login_ng'], info['login_ok']), ('1', '1'))
+        self.assertEqual(stats.get('req POST /login'), 2)
+        self.assertEqual(stats.get('req GET /api/notice'), 2)
+        self.assertEqual(stats.get('req GET /search'), 1)
+        self.assertEqual(stats.get('csrf_ng', 0), 0)
+        log = (d / 'jmeter.log').read_text(encoding='utf-8')
+        self.assertIn('[ログイン失敗] S02-1_ログイン認証', log)
+
+    def test_token_extraction_with_and_without_jsoup(self):
+        """Exercise the generated Groovy with the JMeter jars, including the fallback parser."""
+        root = ET.parse(self.jmx)
+        extractor = next(e for e in root.iter('JSR223PostProcessor') if 'トークン取得' in e.get('testname'))
+        script = self.ws.path('tokens.groovy')
+        script.write_text(extractor.findtext("stringProp[@name='script']"), encoding='utf-8')
+        check = self.ws.path('check.groovy')
+        check.write_text("""
+import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult
+def res = new HTTPSampleResult()
+res.setContentType('text/html')
+res.setSampleLabel('test')
+def values = [:]
+def shell = new GroovyShell(new Binding(prev: res, vars: values, Parameters: '__VIEWSTATE, _csrf, other'))
+def extract = shell.parse(new File('tokens.groovy'))
+def readPage = { html -> res.setResponseData(html, 'UTF-8'); extract.run() }
+readPage('<input type="text" name="_csrf" value="typed"><input type="HIDDEN" name=" _csrf " value="hidden-token">')
+assert values.SCRN_TOKEN__csrf == 'hidden-token'
+readPage('<input type="submit" name="_csrf" value="submit"><input type="text" name="_csrf" value="typed">')
+assert values.SCRN_TOKEN__csrf == 'hidden-token'
+readPage('<input type="hidden" name="_csrf" value="first"><input type="hidden" name="_csrf" value="second">' +
+         '<input type="hidden" name="_CSRF" value="wrong"><input name="__VIEWSTATE" value="state">' +
+         '<meta name="other" content="x&amp;&#43;">')
+assert values.SCRN_TOKEN__csrf == 'second'
+assert values.CSRF_TOKEN == 'second'
+assert values.SCRN_TOKEN___VIEWSTATE == 'state'
+assert values.SCRN_TOKEN_other == 'x&+'
+readPage('<meta name="_csrf" content="new">')
+assert values.CSRF_TOKEN == 'new'
+""", encoding='utf-8')
+        lib = JMETER.parent.parent / 'lib'
+        for jsoup in (True, False):
+            jars = [str(p) for p in lib.glob('*.jar') if jsoup or not p.name.startswith('jsoup-')]
+            jars.append(str(lib / 'ext' / '*'))
+            with self.subTest(jsoup=jsoup):
+                p = subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', os.pathsep.join(jars),
+                                    'groovy.ui.GroovyMain', check.name], cwd=self.ws.dir,
+                                   capture_output=True, timeout=60)
+                self.assertEqual(p.returncode, 0, decode_output(p.stderr))
 
     def test_2_session_expiry_is_detected(self):
         with MockWebApp(max_req=4) as m:

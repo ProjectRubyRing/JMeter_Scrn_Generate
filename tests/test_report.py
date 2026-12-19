@@ -67,10 +67,90 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(html[1:4], ['5 / 2', '5 / 2', '一致'])
         self.assertIn(['4 / 2', '4 / 1', '差あり'], [row[1:4] for row in checks])
         dist = sheet_rows(self.book, '応答時間分布')
+        self.assertIn('基準以内の割合（失敗を含む）', next(r for r in dist if '99.9%tile(ms)' in r))
+        self.assertEqual(next(r for r in dist if 'S01_検索' in r and len(r) == 13)[-1], 0.5)
+        self.assertIn('基準以内の割合（失敗を含む）', xlsx_text(self.ws.path('report_Items.xlsx')))
         self.assertIn(['S01_検索', 4, 1, 1, 2, 0.25], dist)
         self.assertIn(['全体', 4, 1, 1, 2, 0.25], dist)
         self.assertIn('基準内で成功', out)
         self.assertIn('照合', out)
+
+    def test_screen_throughput_and_apdex(self):
+        rows = [HEADER] + [[START + 1000 * i, 800, 'S01_検索', 200, TX + '0', 'true'] for i in range(4)]
+        write_csv(self.result / 'result.jtl', rows)
+        self.assertIn('総合判定: 合格', self.report('-ResponseTimeLimit', '3000'))
+        summary = sheet_rows(self.book, 'サマリー')
+        self.assertIn('件/分', next(r for r in summary if '画面操作（ラベル）' in r))
+        detail = next(r for r in summary if r[0] == 'S01_検索')
+        self.assertAlmostEqual(detail[6], 4 * 60 / 3.8)
+        self.assertEqual(detail[7], 1)
+        tile = next(i for i, r in enumerate(summary) if 'スループット（平均）' in r)
+        self.assertEqual(summary[tile + 1][2], detail[6])
+        self.assertIn('画面操作の基準', summary[tile + 2][-1])
+        total = next(r for r in sheet_rows(self.book, '画面別統計') if r[0] == '全体（合計）')
+        self.assertEqual(detail[6], total[-2])
+        self.assertIn('満足 1000 ms 以下・許容 3000 ms 以下', str(sheet_rows(self.book, '試験情報')))
+
+        self.assertIn('総合判定: 要確認', self.report('-ApdexSatisfied', 500, '-ApdexTolerated', 1500))
+        summary = sheet_rows(self.book, 'サマリー')
+        self.assertEqual(next(r for r in summary if r[0] == 'S01_検索')[7], 0.5)
+        self.assertIn('警告', next(r for r in summary if str(r[0]).startswith('Apdex（T=')))
+        self.assertIn('パラメータ', str(sheet_rows(self.book, '試験情報')))
+
+    def test_apdex_by_unit_and_source(self):
+        path = self.result / 'result.jtl'
+        rows = [HEADER] + [[START + i, elapsed, 'S01-1_検索', 200, 'OK', 'true']
+                           for i, elapsed in enumerate([500, 1500])]
+        write_csv(path, rows)
+        self.assertIn('総合判定: 合格', self.report())
+        summary = sheet_rows(self.book, 'サマリー')
+        self.assertIn('件/秒', next(r for r in summary if 'リクエスト（ラベル）' in r))
+        request = next(r for r in summary if r[0] == 'S01-1_検索')
+        self.assertAlmostEqual(request[6], 2 / 1.501)
+        self.assertEqual(request[7], 0.75)
+        self.assertIn('注意', next(r for r in summary if str(r[0]).startswith('Apdex（T=')))
+        self.assertIn('満足 500 ms 以下・許容 1500 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        (self.result / 'jmeter.log').write_text(
+            '2026-01-01 12:00:00,000 INFO o.a.j.JMeter: Setting JMeter property: '
+            'jmeter.reportgenerator.apdex_satisfied_threshold=1600\n', encoding='utf-8')
+        self.report()
+        self.assertIn('満足 1600 ms 以下・許容 4800 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        write_csv(path, rows + [[START, 800, 'S01_検索', 200, TX + '0', 'true']])
+        self.report('-ResponseTimeLimit', 2401)
+        self.assertIn('満足 800 ms 以下・許容 2401 ms 以下', str(sheet_rows(self.book, '試験情報')))
+
+    def test_cookie_warnings_are_counted_by_severity(self):
+        write_csv(self.result / 'result.jtl', [HEADER, [START, 10, '検索', 200, 'OK', 'true']])
+        log = self.result / 'jmeter.log'
+        prefix = '2026-01-01 12:00:00,000 WARN o.a.j.p.h.s.HTTPSamplerBase: Existing CookieManager '
+        lines = (prefix + 'manager1 superseded by manager1\n') * 2
+        log.write_text(lines, encoding='utf-8')
+        out = self.report()
+        self.assertIn('総合判定: 合格', out)
+        self.assertIn('セッションには影響しません', out)
+        self.assertIn('HTTPSamplerBase.setCookieManager', str(sheet_rows(self.book, 'ログ分析')))
+        # Different names can normalize to the same message when digits are removed.
+        log.write_text(lines + prefix + 'manager1 superseded by manager2\n', encoding='utf-8')
+        out = self.report()
+        self.assertIn('総合判定: 合格', out)
+        for text in (out, str(sheet_rows(self.book, 'サマリー'))):
+            self.assertIn('情報 2 件', text)
+            self.assertIn('要確認 1 件', text)
+
+    def test_quoted_jtl_and_time_boundaries(self):
+        label = 'S01_検索,"詳細"'
+        rows = [HEADER]
+        for offset, elapsed in [(500, 10), (999, 20), (1000, 30), (1499, 40)]:
+            rows.append([START + offset, elapsed, label, 200, TX + '0\n続き', 'true'])
+        write_csv(self.result / 'result.jtl', rows)
+        self.report('-Interval', 1)
+        summary = next(r for r in sheet_rows(self.book, 'サマリー') if r[0] == label)
+        self.assertEqual(summary[1:4], [4, 0, 25])
+        total = next(r for r in sheet_rows(self.book, '画面別統計') if r[0] == '全体（合計）')
+        self.assertAlmostEqual(total[-3], 125 ** 0.5)
+        series = sheet_rows(self.book, '時系列')
+        self.assertTrue(any(15 in r and 4 in r and 2 in r for r in series), series[:12])
+        self.assertTrue(any(35 in r and 4 in r and 2 in r for r in series), series[:12])
 
     def test_latest_run_and_label_failure_below_global_limit(self):
         old = self.result / 'old_20250101_000000'

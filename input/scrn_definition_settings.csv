@@ -13,7 +13,7 @@ on_sample_error,エラー時の動作,continue,continue,リクエストが失敗
 throughput_per_min,目標スループット(件/分),60,60,差し込み要素 throughput_timer（スループット制御）の目標値（全スレッドのリクエストの合計。-JTHROUGHPUT）
 #■ ログイン・セッション,,,,
 login_mode,ログイン方式,each,each,each = 毎回ログイン（1 回の反復 = ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して新しいセッションにする）/ once = 初回のみログイン（スレッドごとに最初の 1 回だけログインし、業務の画面を繰り返す。セッション切れを検出したら次の反復でログインし直す。ログアウトの行は無効で生成）
-login_failure_action,ログイン失敗時の動作,next_iteration,next_iteration,処理区分「ログイン」の最後のリクエストが失敗したとき。next_iteration = 業務の画面を飛ばして次の反復へ（次の反復でログインし直す）/ continue = そのまま業務の画面へ / stop_thread = スレッドを停止
+login_failure_action,ログイン失敗時の動作,next_iteration,next_iteration,処理区分「ログイン」のリクエストが 1 件でも失敗したとき。next_iteration = 業務の画面を飛ばして次の反復へ（次の反復でログインし直す）/ continue = そのまま業務の画面へ / stop_thread = スレッドを停止
 session_login_url,ログイン画面のURL,,（空欄）,業務の画面の応答の最終 URL（リダイレクト後）がこの画面ならセッション切れとします。「/」で始めるとパスの一致（例: /login）、それ以外は URL に対する正規表現（例: /login\?.*timeout）。空欄 = 処理区分「ログイン」の最初の GET の行のパス
 session_expired_texts,セッション切れの文言,"セッションがタイムアウト,セッションの有効期限が切れ","セッションがタイムアウト,セッションの有効期限が切れ","業務の画面の応答にこの文言のどれかが含まれていればセッション切れとします（カンマ区切り。文字としてのカンマは \,）。空欄 = 文言では判定しない"
 session_expired_action,セッション切れ時の動作,next_iteration,next_iteration,next_iteration = 失敗として記録し、この反復の残りの画面を飛ばして次の反復へ（初回のみログインはログインし直す）/ fail = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止
@@ -21,10 +21,10 @@ cookie_clear_each_iteration,反復ごとにクッキーを消す,auto,auto,auto 
 cookies,事前設定クッキー,,（空欄）,最初から送信するクッキー（言語設定など）。「名前=値」を改行区切り
 cookie_domain,クッキーのドメイン,,（空欄）,事前設定クッキーのドメイン。空欄 = 1 つ目の接続先（${HOST}）
 #■ CSRF・トークン,,,,
-token_names,引き継ぐ hidden 項目,"_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","差し込み要素 token_carry（トークン自動引継ぎ）が、画面の HTML の <input type=""hidden""> / <meta> から取り出してフォーム送信に付ける項目の名前（カンマ区切り）。Spring・Rails・Django・Laravel・ASP.NET・Struts・JSF の標準の名前を既定にしています。業務で使う hidden 項目（例: screenId）を足すこともできます"
+token_names,引き継ぐ hidden 項目,"_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","差し込み要素 token_carry（トークン自動引継ぎ）が、画面の HTML の <input type=""hidden"">（type の省略も可） / <meta> から取り出してフォーム送信に付ける項目の名前（カンマ区切り。同名は最後の値）。Spring・Rails・Django・Laravel・ASP.NET・Struts・JSF の標準の名前を既定にしています。業務で使う hidden 項目（例: screenId）を足すこともできます"
 token_header_name,Ajax で送る CSRF ヘッダ,,（空欄）,種別「Ajax」の POST / PUT / PATCH / DELETE に付けるヘッダの名前（例: X-CSRF-TOKEN）。値は取り出した CSRF トークン（${CSRF_TOKEN}）。空欄 = 付けない
 #■ 画面検証,,,,
-error_texts,共通エラー文字列,"システムエラー,Internal Server Error,Exception","システムエラー,Internal Server Error,Exception","差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \,）"
+error_texts,共通エラー文字列,"システムエラー,Internal Server Error","システムエラー,Internal Server Error","差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \,）"
 #■ ブラウザ,,,,
 user_agent,User-Agent,"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",ブラウザ共通ヘッダの User-Agent（サーバがブラウザを判定する画面では、実際に使うブラウザの値にします）
 accept_language,Accept-Language,"ja,en-US;q=0.9,en;q=0.8","ja,en-US;q=0.9,en;q=0.8",ブラウザ共通ヘッダの Accept-Language
@@ -66,6 +66,7 @@ auth_user,Basic認証のユーザー,,（空欄）,-JAUTH_USER
 auth_password,Basic認証のパスワード,,（空欄）,-JAUTH_PASSWORD
 #■ 結果出力,,,,
 result_dir,結果出力フォルダ,~/results,~/results,結果ファイル（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し）を、この下の「JMX名_日時」のフォルダに出力します（開始ボタンを押すたびに新しいフォルダ）。~/ = JMX のフォルダ。-JRESULT_DIR
+gui_live_graphs,統計レポートと応答時間グラフ,true,true,true = 差し込み要素の設定に従う / false = 長時間の GUI 実行でメモリ使用量を抑えるため、統計レポートと応答時間グラフの ON を DISABLE に変更。90% Line は終了後の Excel レポートで確認します
 view_tree_errors_only,結果ツリーはエラーのみ,true,true,true = 結果ツリーに失敗したリクエストだけを表示（負荷をかける間の GUI の負担を抑える）/ false = すべて表示（動作確認用）
 log_response,結果ログの本文出力,error,error,scrn_result.log に本文を書くか。none = 書かない / error = 失敗時のみ / all = すべて。-JLOG_RESPONSE
 log_max_chars,本文の最大文字数,1000,1000,-JLOG_MAX_CHARS

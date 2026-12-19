@@ -20,8 +20,8 @@
 19,throughput_timer,スループット制御,任意,DISABLE,Constant Throughput Timer,throughput_per_min,全スレッドのリクエストを 1 分あたり一定の件数に抑えます（無効で生成するため、使う場合は GUI で有効にします）
 20,setup_teardown,開始・終了処理,任意,ON,setUp / tearDown Thread Group,result_dir,開始時に実行条件を run_info.txt に記録し、終了時（停止ボタンで止めた場合も）に件数を記録して jmeter.log の写しを結果フォルダに作ります（jmeter_report が読み込みます）
 21,summary_report,集計レポート（GUI 監視）,必須,ON,Summary Report,,実行中の画面操作・リクエストごとの件数・平均・最小・最大・エラー率・スループットを GUI に表示します（実行中の監視の中心） ／ 外した場合: GUI で件数・エラー率を確かめる画面が無くなります
-22,aggregate_report,統計レポート（GUI 監視）,任意,ON,Aggregate Report,,実行中の中央値・90% / 95% / 99% の応答時間（パーセンタイル）を GUI に表示します
-23,response_time_graph,応答時間グラフ（GUI 監視）,任意,ON,Response Time Graph,,画面操作ごとの応答時間の推移をグラフで表示します（［Display Graph］で表示）
+22,aggregate_report,統計レポート（GUI 監視）,任意,ON,Aggregate Report,gui_live_graphs,実行中の中央値・90% / 95% / 99% の応答時間（パーセンタイル）を GUI に表示します
+23,response_time_graph,応答時間グラフ（GUI 監視）,任意,ON,Response Time Graph,gui_live_graphs,画面操作ごとの応答時間の推移をグラフで表示します（［Display Graph］で表示）
 24,view_results_tree,結果ツリー（GUI 監視）,任意,ON,View Results Tree,view_tree_errors_only,失敗したリクエストの送信内容・応答（画面の HTML）を GUI で確かめます（既定はエラーのみ）
 25,jtl_writer,結果ファイル出力（result.jtl）,必須,ON,Simple Data Writer,result_dir,すべての画面操作・リクエストの結果を result.jtl（CSV）に書きます。jmeter_report の Excel レポートの元データです ／ 外した場合: result.jtl が作られないため、jmeter_report で Excel レポートを作れません
 26,error_writer,エラー詳細出力（error_detail.xml）,任意,ON,Simple Data Writer,result_dir,失敗したリクエストだけを、送信内容・応答の全文付きで error_detail.xml に書きます（結果ツリーで読み込めます）

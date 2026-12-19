@@ -2,9 +2,9 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-19 02:49:07 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-19 14:23:17 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
-実行中は「集計レポート」「統計レポート」「応答時間グラフ」「結果ツリー」で監視し、ループ回数が -1（無限）の場合は
+実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
 結果は ~/results の下の「scrn_test_日時」のフォルダに出力され、jmeter_report.bat で Excel レポートにできます。
 名前が [必須] の要素は画面テストの動作に必要です。[任意] の要素は不要であれば削除・無効化できます（各要素のコメント参照）。
@@ -282,20 +282,20 @@ log.info(&apos;==== 画面テスト開始: RUN_ID=&apos; + at(1) + &apos; スレ
         <hashTree/>
         <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="[必須] トークン取得・CSRF/ViewState (JSR223 PostProcessor)" enabled="true">
           <stringProp name="TestPlan.comments">[必須] 画面（HTML）の応答から CSRF トークン・ViewState などの hidden 項目を取り出して保存します（パラメータ欄の名前。設定 token_names）。
-最初に見つかった CSRF 系トークンは ${CSRF_TOKEN} でも参照できます。「トークン送信」と組で使います。</stringProp>
+同名は最後の値を使い、設定順で最初に見つかった CSRF 系トークンは ${CSRF_TOKEN} でも参照できます。「トークン送信」と組で使います。</stringProp>
           <stringProp name="scriptLanguage">groovy</stringProp>
           <stringProp name="parameters">_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION</stringProp>
           <stringProp name="filename"></stringProp>
           <stringProp name="cacheKey">true</stringProp>
           <stringProp name="script">// ============================================================
 // トークン取得（JSR223 PostProcessor。スレッドグループ直下 = すべてのリクエストの直後に実行）
-//  画面（HTML）の応答から、CSRF トークン・ViewState などの hidden 項目（&lt;input type=&quot;hidden&quot;&gt;）と
+//  画面（HTML）の応答から、CSRF トークン・ViewState などの hidden 項目（type が hidden または省略の input。同名は最後の値）と
 //  &lt;meta name=&quot;...&quot; content=&quot;...&quot;&gt; の値を取り出して変数に保存します。
 //  保存した値は「トークン送信」が次のフォーム送信（POST など）に自動で付けます
 //  （ブラウザがフォームの hidden 項目を一緒に送るのと同じ動きです）。
 //  パラメータ欄: 取り出す項目の名前（カンマ区切り。設定 token_names で変更できます）
 //  変数: SCRN_TOKEN_&lt;名前&gt; = 値（見つかった項目だけ更新し、見つからない画面では前の値のまま）
-//        CSRF_TOKEN = 最初に見つかった CSRF 系トークン（ViewState 系以外）の値。ヘッダ・送信データで参照できます
+//        CSRF_TOKEN = 設定順で最初に見つかった CSRF 系トークン（ViewState 系以外）の値。ヘッダ・送信データで参照できます
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult
@@ -308,6 +308,9 @@ String ct = (res.getContentType() ?: &apos;&apos;).toLowerCase(Locale.ROOT)
 if (ct &amp;&amp; !(ct.contains(&apos;html&apos;) || ct.contains(&apos;xml&apos;))) {
     return    // JSON・画像などは対象外
 }
+if (res.getResponseData().length &gt; 20000000) {
+    return
+}
 String body = res.getResponseDataAsString()
 if (!body || body.length() &gt; 20000000) {
     return
@@ -316,52 +319,71 @@ List&lt;String&gt; names = (Parameters ?: &apos;&apos;).split(&apos;,&apos;).col
 if (names.isEmpty()) {
     return
 }
-// HTML の文字参照（&amp;amp; &amp;quot; &amp;#43; &amp;#x2F; など）を文字に戻す
-def unescape = { String s -&gt;
-    if (s == null || s.indexOf(&apos;&amp;&apos;) &lt; 0) {
-        return s
-    }
-    def m = (s =~ /&amp;(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);/)
-    StringBuffer sb = new StringBuffer()
-    while (m.find()) {
-        String e = m.group(1)
-        String r
-        if (e == &apos;amp&apos;) { r = &apos;&amp;&apos; }
-        else if (e == &apos;lt&apos;) { r = &apos;&lt;&apos; }
-        else if (e == &apos;gt&apos;) { r = &apos;&gt;&apos; }
-        else if (e == &apos;quot&apos;) { r = &apos;&quot;&apos; }
-        else if (e == &apos;apos&apos;) { r = &quot;&apos;&quot; }
-        else {
-            int code = (e.charAt(1) == (&apos;x&apos; as char) || e.charAt(1) == (&apos;X&apos; as char)) ? Integer.parseInt(e.substring(2), 16) : Integer.parseInt(e.substring(1))
-            r = new String(Character.toChars(code))
-        }
-        m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(r))
-    }
-    m.appendTail(sb)
-    return sb.toString()
-}
-def attrRe = java.util.regex.Pattern.compile(&apos;([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:&quot;([^&quot;]*)&quot;|\&apos;([^\&apos;]*)\&apos;|([^\\s&quot;\&apos;&gt;]+))&apos;)
-def tagRe = java.util.regex.Pattern.compile(&apos;&lt;(input|meta)\\b[^&gt;]*&gt;&apos;, java.util.regex.Pattern.CASE_INSENSITIVE)
 Map&lt;String, String&gt; found = [:]
-def tags = tagRe.matcher(body)
-while (tags.find()) {
-    String tag = tags.group(0)
-    String kind = tags.group(1).toLowerCase(Locale.ROOT)
-    Map&lt;String, String&gt; a = [:]
-    def m = attrRe.matcher(tag)
-    while (m.find()) {
-        String k = m.group(1).toLowerCase(Locale.ROOT)
-        if (!a.containsKey(k)) {
-            a[k] = m.group(2) != null ? m.group(2) : (m.group(3) != null ? m.group(3) : m.group(4))
+def collectToken = { String name, String type, String value -&gt;
+    String n = name?.trim()
+    if (n &amp;&amp; names.contains(n) &amp;&amp; value != null &amp;&amp; (type == null || type.equalsIgnoreCase(&apos;hidden&apos;))) {
+        found[n] = value
+    }
+}
+// Jsoup は属性値の文字参照を復元する。静的 import すると未同梱の環境ではコンパイルできない。
+Class jsoup = null
+try {
+    jsoup = Class.forName(&apos;org.jsoup.Jsoup&apos;)
+} catch (ClassNotFoundException missing) {
+    // Jsoup がない場合だけ下の簡易解析を使う。
+}
+if (jsoup != null) {
+    for (def tag : jsoup.parse(body).select(&apos;input[name][value], meta[name][content]&apos;)) {
+        boolean input = tag.normalName() == &apos;input&apos;
+        collectToken(tag.attr(&apos;name&apos;), input &amp;&amp; tag.hasAttr(&apos;type&apos;) ? tag.attr(&apos;type&apos;) : null,
+                tag.attr(input ? &apos;value&apos; : &apos;content&apos;))
+    }
+} else {
+    // HTML の文字参照（&amp;amp; &amp;quot; &amp;#43; &amp;#x2F; など）を文字に戻す
+    def unescape = { String s -&gt;
+        if (s == null || s.indexOf(&apos;&amp;&apos;) &lt; 0) {
+            return s
         }
+        def m = (s =~ /&amp;(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);/)
+        StringBuffer sb = new StringBuffer()
+        while (m.find()) {
+            String e = m.group(1)
+            String r
+            if (e == &apos;amp&apos;) { r = &apos;&amp;&apos; }
+            else if (e == &apos;lt&apos;) { r = &apos;&lt;&apos; }
+            else if (e == &apos;gt&apos;) { r = &apos;&gt;&apos; }
+            else if (e == &apos;quot&apos;) { r = &apos;&quot;&apos; }
+            else if (e == &apos;apos&apos;) { r = &quot;&apos;&quot; }
+            else {
+                int code
+                try {
+                    code = (e.charAt(1) == (&apos;x&apos; as char) || e.charAt(1) == (&apos;X&apos; as char)) ? Integer.parseInt(e.substring(2), 16) : Integer.parseInt(e.substring(1))
+                    r = new String(Character.toChars(code))
+                } catch (IllegalArgumentException invalidReference) {
+                    r = m.group(0)
+                }
+            }
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(r))
+        }
+        m.appendTail(sb)
+        return sb.toString()
     }
-    String n = a[&apos;name&apos;]
-    if (n == null || !names.contains(n) || found.containsKey(n)) {
-        continue
-    }
-    String v = (kind == &apos;meta&apos;) ? a[&apos;content&apos;] : a[&apos;value&apos;]
-    if (v != null) {
-        found[n] = unescape(v)
+    def attrRe = java.util.regex.Pattern.compile(&apos;([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:&quot;([^&quot;]*)&quot;|\&apos;([^\&apos;]*)\&apos;|([^\\s&quot;\&apos;&gt;]+))&apos;)
+    def tagRe = java.util.regex.Pattern.compile(&apos;&lt;(input|meta)\\b[^&gt;]*&gt;&apos;, java.util.regex.Pattern.CASE_INSENSITIVE)
+    def tags = tagRe.matcher(body)
+    while (tags.find()) {
+        String tag = tags.group(0)
+        String kind = tags.group(1).toLowerCase(Locale.ROOT)
+        Map&lt;String, String&gt; a = [:]
+        def m = attrRe.matcher(tag)
+        while (m.find()) {
+            String k = m.group(1).toLowerCase(Locale.ROOT)
+            if (!a.containsKey(k)) {
+                a[k] = unescape(m.group(2) != null ? m.group(2) : (m.group(3) != null ? m.group(3) : m.group(4)))
+            }
+        }
+        collectToken(a[&apos;name&apos;], kind == &apos;input&apos; ? a[&apos;type&apos;] : null, kind == &apos;meta&apos; ? a[&apos;content&apos;] : a[&apos;value&apos;])
     }
 }
 if (found.isEmpty()) {
@@ -549,11 +571,10 @@ if (action == &apos;next_iteration&apos;) {
         </JSR223Assertion>
         <hashTree/>
         <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="[任意] 共通エラー画面検出 (Response Assertion)" enabled="true">
-          <stringProp name="TestPlan.comments">[任意] すべての画面の応答に、共通のエラー文字列（システムエラー, Internal Server Error, Exception）のどれかが含まれていれば失敗にします（設定 error_texts）。</stringProp>
+          <stringProp name="TestPlan.comments">[任意] すべての画面の応答に、共通のエラー文字列（システムエラー, Internal Server Error）のどれかが含まれていれば失敗にします（設定 error_texts）。</stringProp>
           <collectionProp name="Asserion.test_strings">
             <stringProp name="-431903969">システムエラー</stringProp>
             <stringProp name="-27349170">Internal Server Error</stringProp>
-            <stringProp name="-809373649">Exception</stringProp>
           </collectionProp>
           <stringProp name="Assertion.custom_message"></stringProp>
           <stringProp name="Assertion.test_field">Assertion.response_data</stringProp>
@@ -620,6 +641,69 @@ if (action == &apos;next_iteration&apos;) {
               <boolProp name="Assertion.assume_success">false</boolProp>
               <intProp name="Assertion.test_type">16</intProp>
             </ResponseAssertion>
+            <hashTree/>
+            <JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="[必須] S01-1 ログイン結果の判定 (JSR223 Assertion)" enabled="true">
+              <stringProp name="TestPlan.comments">[必須] 各 HTTP リクエストの成否を記録し、区間の最後ですべて成功ならログイン成功（${SCRN_LOGGED_IN} = true）。失敗の場合の動作: next_iteration（設定 login_failure_action）。
+ログインの行の「画面検証文字列」に、ログイン後の画面にだけある文字列を書いてください。</stringProp>
+              <stringProp name="scriptLanguage">groovy</stringProp>
+              <stringProp name="parameters">next_iteration|first|continue</stringProp>
+              <stringProp name="filename"></stringProp>
+              <stringProp name="cacheKey">true</stringProp>
+              <stringProp name="script">// ============================================================
+// ログイン結果の判定（JSR223 Assertion。ログイン区間の各 HTTP リクエストの検証後に実行）
+//  ここまでの検証（期待ステータス・画面検証文字列・エラー検出文字列など）がすべて成功していれば
+//  ログイン成功とし、変数 SCRN_LOGGED_IN を true にします（初回のみログインの場合、次の反復からログインを飛ばします）。
+//  失敗している場合の動作（設定 login_failure_action）:
+//   next_iteration = この反復の業務の画面を飛ばして次の反復へ（次の反復でログインし直す）
+//   continue       = そのまま業務の画面へ進む / stop_thread = スレッドを停止
+//  ログイン後の画面にだけある文字列（例: &lt;title&gt;メニュー&lt;/title&gt;・ログアウト）を、ログインの行の「画面検証文字列」に書いてください。
+//  パラメータ欄: ログイン失敗時の動作|区間内の位置|エラー時の動作
+//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
+// ============================================================
+import java.util.concurrent.atomic.AtomicLong
+import java.util.function.Function
+import org.apache.jmeter.threads.JMeterContext.TestLogicalAction
+
+def res = SampleResult
+String[] p = (Parameters ?: &apos;&apos;).split(&apos;\\|&apos;, -1)
+String action = (p.length &gt; 0 &amp;&amp; p[0].trim()) ? p[0].trim() : &apos;next_iteration&apos;
+// スレッドごとに最初の失敗だけを保持。途中で反復が打ち切られた場合も次回に持ち越さない。
+String key = &apos;SCRN_LOGIN_FAILURE&apos;
+if (p[1] == &apos;first&apos; || p[1] == &apos;only&apos;) {
+    vars.remove(key)
+}
+if (!res.isSuccessful() &amp;&amp; vars.get(key) == null) {
+    String why = res.getAssertionResults().findAll { it.isFailure() || it.isError() }.collect { it.getFailureMessage() }.join(&apos; / &apos;)
+    if (!why) {
+        why = &apos;HTTP &apos; + res.getResponseCode() + &apos; &apos; + (res.getResponseMessage() ?: &apos;&apos;)
+    }
+    vars.put(key, res.getSampleLabel() + &apos;（スレッド &apos; + ctx.getThread().getThreadName() + &apos;）: &apos; + why)
+}
+// on_sample_error で区間の途中で止まる場合は、その失敗をここで数える。
+if (p[1] != &apos;last&apos; &amp;&amp; p[1] != &apos;only&apos; &amp;&amp; (res.isSuccessful() || p[2] == &apos;continue&apos;)) {
+    return
+}
+String failure = vars.get(key)
+vars.remove(key)
+def count = { String name -&gt; props.computeIfAbsent(name, { k -&gt; new AtomicLong(0) } as Function).incrementAndGet() }
+if (failure == null) {
+    vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;true&apos;)
+    count(&apos;SCRN_LOGIN_OK&apos;)
+    return
+}
+vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;false&apos;)
+count(&apos;SCRN_LOGIN_NG&apos;)
+if (action == &apos;next_iteration&apos;) {
+    res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → 次の反復へ進みます&apos;)
+} else if (action == &apos;stop_thread&apos;) {
+    res.setStopThread(true)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → スレッドを停止します&apos;)
+} else {
+    log.warn(&apos;[ログイン失敗] &apos; + failure)
+}
+</stringProp>
+            </JSR223Assertion>
             <hashTree/>
           </hashTree>
         </hashTree>
@@ -721,6 +805,69 @@ Flow Control Action はサンプルを記録しないため、レポートの件
               <stringProp name="DurationAssertion.duration">5000</stringProp>
             </DurationAssertion>
             <hashTree/>
+            <JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="[必須] S02-1 ログイン結果の判定 (JSR223 Assertion)" enabled="true">
+              <stringProp name="TestPlan.comments">[必須] 各 HTTP リクエストの成否を記録し、区間の最後ですべて成功ならログイン成功（${SCRN_LOGGED_IN} = true）。失敗の場合の動作: next_iteration（設定 login_failure_action）。
+ログインの行の「画面検証文字列」に、ログイン後の画面にだけある文字列を書いてください。</stringProp>
+              <stringProp name="scriptLanguage">groovy</stringProp>
+              <stringProp name="parameters">next_iteration|middle|continue</stringProp>
+              <stringProp name="filename"></stringProp>
+              <stringProp name="cacheKey">true</stringProp>
+              <stringProp name="script">// ============================================================
+// ログイン結果の判定（JSR223 Assertion。ログイン区間の各 HTTP リクエストの検証後に実行）
+//  ここまでの検証（期待ステータス・画面検証文字列・エラー検出文字列など）がすべて成功していれば
+//  ログイン成功とし、変数 SCRN_LOGGED_IN を true にします（初回のみログインの場合、次の反復からログインを飛ばします）。
+//  失敗している場合の動作（設定 login_failure_action）:
+//   next_iteration = この反復の業務の画面を飛ばして次の反復へ（次の反復でログインし直す）
+//   continue       = そのまま業務の画面へ進む / stop_thread = スレッドを停止
+//  ログイン後の画面にだけある文字列（例: &lt;title&gt;メニュー&lt;/title&gt;・ログアウト）を、ログインの行の「画面検証文字列」に書いてください。
+//  パラメータ欄: ログイン失敗時の動作|区間内の位置|エラー時の動作
+//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
+// ============================================================
+import java.util.concurrent.atomic.AtomicLong
+import java.util.function.Function
+import org.apache.jmeter.threads.JMeterContext.TestLogicalAction
+
+def res = SampleResult
+String[] p = (Parameters ?: &apos;&apos;).split(&apos;\\|&apos;, -1)
+String action = (p.length &gt; 0 &amp;&amp; p[0].trim()) ? p[0].trim() : &apos;next_iteration&apos;
+// スレッドごとに最初の失敗だけを保持。途中で反復が打ち切られた場合も次回に持ち越さない。
+String key = &apos;SCRN_LOGIN_FAILURE&apos;
+if (p[1] == &apos;first&apos; || p[1] == &apos;only&apos;) {
+    vars.remove(key)
+}
+if (!res.isSuccessful() &amp;&amp; vars.get(key) == null) {
+    String why = res.getAssertionResults().findAll { it.isFailure() || it.isError() }.collect { it.getFailureMessage() }.join(&apos; / &apos;)
+    if (!why) {
+        why = &apos;HTTP &apos; + res.getResponseCode() + &apos; &apos; + (res.getResponseMessage() ?: &apos;&apos;)
+    }
+    vars.put(key, res.getSampleLabel() + &apos;（スレッド &apos; + ctx.getThread().getThreadName() + &apos;）: &apos; + why)
+}
+// on_sample_error で区間の途中で止まる場合は、その失敗をここで数える。
+if (p[1] != &apos;last&apos; &amp;&amp; p[1] != &apos;only&apos; &amp;&amp; (res.isSuccessful() || p[2] == &apos;continue&apos;)) {
+    return
+}
+String failure = vars.get(key)
+vars.remove(key)
+def count = { String name -&gt; props.computeIfAbsent(name, { k -&gt; new AtomicLong(0) } as Function).incrementAndGet() }
+if (failure == null) {
+    vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;true&apos;)
+    count(&apos;SCRN_LOGIN_OK&apos;)
+    return
+}
+vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;false&apos;)
+count(&apos;SCRN_LOGIN_NG&apos;)
+if (action == &apos;next_iteration&apos;) {
+    res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → 次の反復へ進みます&apos;)
+} else if (action == &apos;stop_thread&apos;) {
+    res.setStopThread(true)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → スレッドを停止します&apos;)
+} else {
+    log.warn(&apos;[ログイン失敗] &apos; + failure)
+}
+</stringProp>
+            </JSR223Assertion>
+            <hashTree/>
           </hashTree>
           <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="S02-2_お知らせ件数" enabled="true">
             <stringProp name="TestPlan.comments">S02-2: GET http://localhost:8080/api/notice（画面一覧 7 行目・No 3・処理区分 ログイン・種別 Ajax）
@@ -777,21 +924,21 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             </ResponseAssertion>
             <hashTree/>
             <JSR223Assertion guiclass="TestBeanGUI" testclass="JSR223Assertion" testname="[必須] S02-2 ログイン結果の判定 (JSR223 Assertion)" enabled="true">
-              <stringProp name="TestPlan.comments">[必須] ここまでの検証がすべて成功ならログイン成功（${SCRN_LOGGED_IN} = true）。失敗の場合の動作: next_iteration（設定 login_failure_action）。
+              <stringProp name="TestPlan.comments">[必須] 各 HTTP リクエストの成否を記録し、区間の最後ですべて成功ならログイン成功（${SCRN_LOGGED_IN} = true）。失敗の場合の動作: next_iteration（設定 login_failure_action）。
 ログインの行の「画面検証文字列」に、ログイン後の画面にだけある文字列を書いてください。</stringProp>
               <stringProp name="scriptLanguage">groovy</stringProp>
-              <stringProp name="parameters">next_iteration|each</stringProp>
+              <stringProp name="parameters">next_iteration|last|continue</stringProp>
               <stringProp name="filename"></stringProp>
               <stringProp name="cacheKey">true</stringProp>
               <stringProp name="script">// ============================================================
-// ログイン結果の判定（JSR223 Assertion。処理区分が「ログイン」の最後のリクエストの最後の検証として実行）
+// ログイン結果の判定（JSR223 Assertion。ログイン区間の各 HTTP リクエストの検証後に実行）
 //  ここまでの検証（期待ステータス・画面検証文字列・エラー検出文字列など）がすべて成功していれば
 //  ログイン成功とし、変数 SCRN_LOGGED_IN を true にします（初回のみログインの場合、次の反復からログインを飛ばします）。
 //  失敗している場合の動作（設定 login_failure_action）:
 //   next_iteration = この反復の業務の画面を飛ばして次の反復へ（次の反復でログインし直す）
 //   continue       = そのまま業務の画面へ進む / stop_thread = スレッドを停止
 //  ログイン後の画面にだけある文字列（例: &lt;title&gt;メニュー&lt;/title&gt;・ログアウト）を、ログインの行の「画面検証文字列」に書いてください。
-//  パラメータ欄: 動作|ログイン方式
+//  パラメータ欄: ログイン失敗時の動作|区間内の位置|エラー時の動作
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
 import java.util.concurrent.atomic.AtomicLong
@@ -801,27 +948,40 @@ import org.apache.jmeter.threads.JMeterContext.TestLogicalAction
 def res = SampleResult
 String[] p = (Parameters ?: &apos;&apos;).split(&apos;\\|&apos;, -1)
 String action = (p.length &gt; 0 &amp;&amp; p[0].trim()) ? p[0].trim() : &apos;next_iteration&apos;
-def count = { String key -&gt; props.computeIfAbsent(key, { k -&gt; new AtomicLong(0) } as Function).incrementAndGet() }
-if (res.isSuccessful()) {
+// スレッドごとに最初の失敗だけを保持。途中で反復が打ち切られた場合も次回に持ち越さない。
+String key = &apos;SCRN_LOGIN_FAILURE&apos;
+if (p[1] == &apos;first&apos; || p[1] == &apos;only&apos;) {
+    vars.remove(key)
+}
+if (!res.isSuccessful() &amp;&amp; vars.get(key) == null) {
+    String why = res.getAssertionResults().findAll { it.isFailure() || it.isError() }.collect { it.getFailureMessage() }.join(&apos; / &apos;)
+    if (!why) {
+        why = &apos;HTTP &apos; + res.getResponseCode() + &apos; &apos; + (res.getResponseMessage() ?: &apos;&apos;)
+    }
+    vars.put(key, res.getSampleLabel() + &apos;（スレッド &apos; + ctx.getThread().getThreadName() + &apos;）: &apos; + why)
+}
+// on_sample_error で区間の途中で止まる場合は、その失敗をここで数える。
+if (p[1] != &apos;last&apos; &amp;&amp; p[1] != &apos;only&apos; &amp;&amp; (res.isSuccessful() || p[2] == &apos;continue&apos;)) {
+    return
+}
+String failure = vars.get(key)
+vars.remove(key)
+def count = { String name -&gt; props.computeIfAbsent(name, { k -&gt; new AtomicLong(0) } as Function).incrementAndGet() }
+if (failure == null) {
     vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;true&apos;)
     count(&apos;SCRN_LOGIN_OK&apos;)
     return
 }
 vars.put(&apos;SCRN_LOGGED_IN&apos;, &apos;false&apos;)
 count(&apos;SCRN_LOGIN_NG&apos;)
-String why = res.getAssertionResults().findAll { it.isFailure() || it.isError() }.collect { it.getFailureMessage() }.join(&apos; / &apos;)
-if (!why) {
-    why = &apos;HTTP &apos; + res.getResponseCode() + &apos; &apos; + (res.getResponseMessage() ?: &apos;&apos;)
-}
-String where = res.getSampleLabel() + &apos;（スレッド &apos; + ctx.getThread().getThreadName() + &apos;）&apos;
 if (action == &apos;next_iteration&apos;) {
     res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)
-    log.warn(&apos;[ログイン失敗] &apos; + where + &apos;: &apos; + why + &apos; → 次の反復へ進みます&apos;)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → 次の反復へ進みます&apos;)
 } else if (action == &apos;stop_thread&apos;) {
     res.setStopThread(true)
-    log.warn(&apos;[ログイン失敗] &apos; + where + &apos;: &apos; + why + &apos; → スレッドを停止します&apos;)
+    log.warn(&apos;[ログイン失敗] &apos; + failure + &apos; → スレッドを停止します&apos;)
 } else {
-    log.warn(&apos;[ログイン失敗] &apos; + where + &apos;: &apos; + why)
+    log.warn(&apos;[ログイン失敗] &apos; + failure)
 }
 </stringProp>
             </JSR223Assertion>

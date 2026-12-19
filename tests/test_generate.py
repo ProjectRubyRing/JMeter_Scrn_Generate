@@ -4,7 +4,8 @@ import base64
 import unittest
 import xml.etree.ElementTree as ET
 
-from support import Workspace, add_rows_before, jmx_elements, set_elements, set_settings, xlsx_sheets
+from support import (Workspace, add_rows_before, jmx_elements, read_csv, set_elements, set_settings,
+                     write_csv, xlsx_sheets, xlsx_text)
 
 
 class GenerateTest(unittest.TestCase):
@@ -72,6 +73,61 @@ class GenerateTest(unittest.TestCase):
                and e.find("stringProp[@name='Argument.name']") is not None}
         self.assertEqual(udv.get('LOOPS'), '${__P(LOOPS,-1)}')
         self.assertIn('THINK_TIME_RATE', udv)
+        self.check_monitoring(root, 'out_s', True)
+        self.assertEqual(self.common_errors(root), ['システムエラー', 'Internal Server Error'])
+        requests = {}
+        for tree in root.iter('hashTree'):
+            for sampler, children in zip(tree, list(tree)[1:]):
+                if sampler.tag == 'HTTPSamplerProxy':
+                    requests[sampler.get('testname')] = children
+        self.assertIn('<title>メニュー</title>', list(requests['S02-1_ログイン認証'].itertext()))
+        judged = [name for name, tree in requests.items() if tree.find('JSR223Assertion') is not None]
+        self.assertEqual(judged, ['S01-1_ログイン画面', 'S02-1_ログイン認証', 'S02-2_お知らせ件数'])
+        for script in root.findall(".//stringProp[@name='script']"):
+            self.assertNotIn('${', script.text or '')
+
+    def common_errors(self, root):
+        check = next(e for e in root.iter('ResponseAssertion') if '共通エラー' in e.get('testname'))
+        return [v.text for v in check.findall('collectionProp/stringProp')]
+
+    def check_monitoring(self, root, folder, enabled):
+        graphs = {'StatVisualizer', 'RespTimeGraphVisualizer'}
+        collectors = {e.get('guiclass'): e.get('enabled') for e in root.iter('ResultCollector')}
+        for key in graphs | {'SummaryReport', 'SimpleDataWriter', 'ViewResultsFullVisualizer'}:
+            self.assertEqual(collectors[key], 'true' if enabled or key not in graphs else 'false')
+        self.assertEqual(root.find('.//JSR223Listener').get('enabled'), 'true')
+        guide = self.ws.path(folder, 'scrn_test_gui_guide.txt').read_text(encoding='utf-8-sig')
+        self.assertIn('長時間', guide)
+        self.assertIn('gui_live_graphs', guide)
+        self.assertIn('Excel レポート', guide)
+        if not enabled:
+            self.assertIn('統計レポート（GUI 監視） = DISABLE', guide)
+
+    def test_long_run_and_custom_error(self):
+        settings = self.ws.path('input', 'long_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(settings, {'gui_live_graphs': 'false', 'error_texts': 'Exception'})
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-o', 'long')
+        self.assertEqual(code, 0, out)
+        self.assertIn('gui_live_graphs', out)
+        root = ET.parse(self.ws.path('long', 'scrn_test.jmx')).getroot()
+        self.check_monitoring(root, 'long', False)
+        self.assertEqual(self.common_errors(root), ['Exception'])
+        self.assertIn('gui_live_graphs', xlsx_text(self.ws.path('input', 'scrn_definition.xlsx')))
+
+    def test_single_enabled_login_request(self):
+        rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
+        for row in rows[2:]:
+            if row[rows[0].index('処理区分')] == 'ログイン' and row[rows[0].index('メソッド')] != 'POST':
+                row[rows[0].index('有効')] = 'N'
+        path = self.ws.path('input', 'single.csv')
+        write_csv(path, rows)
+        code, out = self.ws.tool('generate', '-i', path, '-s', 'input/scrn_definition_settings.csv', '-o', 'single')
+        self.assertEqual(code, 0, out)
+        checks = [n for t, n, e in jmx_elements(self.ws.path('single', 'scrn_test.jmx'))
+                  if t == 'JSR223Assertion' and 'ログイン結果' in n]
+        self.assertEqual(len(checks), 1)
+        self.assertIn('S02-1', checks[0])
 
     def test_required_element_off_warns_and_is_removed(self):
         elements = self.ws.path('input', 'el_off.csv')
