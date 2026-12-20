@@ -17,8 +17,10 @@ class SyntaxTest(unittest.TestCase):
     def test_batch_exit_code_ignores_inherited_errorlevel(self):
         # Invalid attempts exit before warmup reads local request files or contacts any target.
         for args, expected in [(['jmeter_csv_editor.bat', '-Help'], 0),
-                               ([r'warmup\warmup.bat', '-MaxAttempts', '0'], 2)]:
-            with self.subTest(launcher=args[0]):
+                               ([r'warmup\warmup.bat', '-MaxAttempts', '0'], 2),
+                               ([r'warmup\warmup.bat', '-MaxAttempts', 'abc'], 2),
+                               ([r'warmup\warmup.bat', '-IntervalSec', '1.5'], 2)]:
+            with self.subTest(args=args):
                 p = subprocess.run(['cmd', '/d', '/c', *args], cwd=ROOT, capture_output=True,
                                    timeout=60, env=dict(os.environ, ERRORLEVEL='71'))
                 self.assertEqual(p.returncode, expected, p.stderr)

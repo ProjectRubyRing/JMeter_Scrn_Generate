@@ -4,7 +4,7 @@ import base64
 import unittest
 import xml.etree.ElementTree as ET
 
-from support import (Workspace, add_rows_before, jmx_elements, read_csv, set_elements, set_settings,
+from support import (ROOT, Workspace, add_rows_before, jmx_elements, read_csv, set_elements, set_settings,
                      write_csv, xlsx_sheets, xlsx_text)
 
 
@@ -49,6 +49,10 @@ class GenerateTest(unittest.TestCase):
             self.assertTrue(self.ws.path('out_x', name).is_file(), name)
         for name in ['scrn_test_gui.bat', 'warmup/warmup.bat']:
             self.assertIn(b'set "ERRORLEVEL="', self.ws.path('out_x', name).read_bytes())
+        # generate writes the same warmup.ps1 as the original in warmup/ (the numeric options are checked as strings)
+        generated = self.ws.path('out_x', 'warmup', 'warmup.ps1').read_bytes()
+        self.assertEqual(generated, (ROOT / 'warmup' / 'warmup.ps1').read_bytes())
+        self.assertNotIn(b'[int]$MaxAttempts', generated)
 
     def test_generated_structure(self):
         code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_s')
@@ -193,6 +197,80 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(multipart.text, 'true')
         args = [e.get('name') for e in sampler.iter('elementProp') if e.get('elementType') == 'HTTPArgument']
         self.assertEqual(args, ['comment'])
+
+    def generate_with(self, name, values):
+        settings = self.ws.path('input', name + '_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(settings, values)
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-o', name)
+        self.assertEqual(code, 0, out)
+        return ET.parse(self.ws.path(name, 'scrn_test.jmx')).getroot(), out
+
+    def test_embedded_include_quotes_host_for_oro_and_java(self):
+        # JMeter 5.6.3 uses the ORO engine by default (jmeter.regex.engine=oro), which has no \Q...\E:
+        # the host is escaped at run time with __escapeOroRegexpChars instead.
+        cases = [('', {'https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?'}),
+                 (r'https://cdn\.example\.com/.*', {r'https://cdn\.example\.com/.*'}),
+                 ('*', {''})]
+        for i, (value, expected) in enumerate(cases):
+            with self.subTest(embedded_include=value):
+                root, _ = self.generate_with('emb%d' % i, {'embedded_include': value})
+                found = {e.text or '' for e in root.iter('stringProp') if e.get('name') == 'HTTPSampler.embedded_url_re'}
+                found.discard('')  # requests without embedded resources
+                self.assertEqual(found or {''}, expected)
+                self.assertFalse(any('\\Q' in v for v in found), found)
+
+    @staticmethod
+    def session_params(root):
+        for e in root.iter('JSR223Assertion'):
+            if 'セッション切れ' in (e.get('testname') or ''):
+                params = e.find("stringProp[@name='parameters']").text or ''
+                script = e.find("stringProp[@name='script']").text or ''
+                return params, script
+        raise AssertionError('session_check not found')
+
+    @staticmethod
+    def split_session_params(raw):
+        """Same reading as the session_check script: 6 fields, \\\\ and \\| unescaped in the first 5."""
+        fields, cur, seps, i = [], [], 0, 0
+        while i < len(raw):
+            ch = raw[i]
+            if seps < 5 and ch == '\\' and i + 1 < len(raw) and raw[i + 1] in '\\|':
+                cur.append(raw[i + 1])
+                i += 2
+                continue
+            if seps < 5 and ch == '|':
+                fields.append(''.join(cur))
+                cur, seps = [], seps + 1
+            else:
+                cur.append(ch)
+            i += 1
+        fields.append(''.join(cur))
+        return fields
+
+    def test_session_login_url_path_or_regex(self):
+        cases = [('/login', '/login', ''),
+                 ('/login.html', '/login.html', ''),
+                 ('/login?timeout=1', '/login', ''),
+                 (r'/login\?.*timeout', '', r'/login\?.*timeout'),
+                 ('/login.*', '', '/login.*'),
+                 ('.*(login|signin).*', '', '.*(login|signin).*')]
+        for i, (value, path, regex) in enumerate(cases):
+            with self.subTest(session_login_url=value):
+                root, out = self.generate_with('sess%d' % i, {'session_login_url': value,
+                                                             'session_expired_texts': 'セッションがタイムアウト,別\\,文言'})
+                self.assertNotIn('session_login_url', out)  # no regex warning for these values
+                params, script = self.session_params(root)
+                fields = self.split_session_params(params)
+                self.assertEqual(len(fields), 6, params)
+                self.assertEqual(fields[1], path, params)
+                self.assertEqual(fields[2], regex, params)
+                self.assertIn(fields[4], ('each', 'once'))
+                self.assertEqual(fields[5], 'セッションがタイムアウト,別\\,文言')
+                self.assertNotIn("split('\\\\|', 6)", script)
+                self.assertNotIn('${', script)
+        params, _ = self.session_params(self.generate_with('sess_pipe', {'session_login_url': '.*(login|signin).*'})[0])
+        self.assertIn(r'.*(login\|signin).*', params)
 
     def test_gui_dry_run(self):
         code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_g')

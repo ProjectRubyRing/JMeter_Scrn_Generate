@@ -170,7 +170,7 @@ PowerShell から実行する場合は `.\warmup.bat ...` と書きます(Window
 | `-RequestFile` | `requests.txt` | HTTP チェックのリクエストファイル(ファイルがなければ HTTP チェックなし) |
 | `-MaxAttempts` | 10 | 対象ごとの最大試行回数 |
 | `-IntervalSec` | 3 | リトライ間隔(秒) |
-| `-TimeoutSec` | 5 | 1 回のチェックのタイムアウト(秒) |
+| `-TimeoutSec` | 5 | 1 回のチェックのタイムアウト(秒)。名前解決と、返ったアドレスごとの TCP 接続のそれぞれにかかります |
 | `-HttpTimeoutSec` | 30 | HTTP リクエスト 1 件のタイムアウト(秒) |
 | `-SkipCertificateCheck` | - | HTTPS のサーバ証明書を検証しない |
 | `-NoFlushDns` | - | リトライ前の `ipconfig /flushdns` を行わない |
@@ -205,7 +205,7 @@ HTTP チェックには、Windows 10 (1803) 以降に標準で入っている `c
 | `-r FILE` | `requests.txt` | HTTP チェックのリクエストファイル(ファイルがなければ HTTP チェックなし) |
 | `-n ATTEMPTS` | 10 | 対象ごとの最大試行回数 |
 | `-i SEC` | 3 | リトライ間隔(秒) |
-| `-t SEC` | 5 | 1 回のチェックのタイムアウト(秒) |
+| `-t SEC` | 5 | 1 回のチェックのタイムアウト(秒)。名前解決と、返ったアドレスごとの TCP 接続のそれぞれにかかります(IPv4 を先に試します) |
 | `-T SEC` | 30 | HTTP リクエスト 1 件のタイムアウト(秒) |
 | `-k` | - | HTTPS のサーバ証明書を検証しない |
 | `-h` | - | ヘルプを表示 |

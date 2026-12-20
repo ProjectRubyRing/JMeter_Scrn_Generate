@@ -14,7 +14,8 @@
     are sent, even if some of them (or the warm-up above) failed. The hosts of
     the requests are warmed up as targets, too.
 
-    Exit code is 0 when every check is OK, 1 otherwise.
+    Exit code: 0 = every check is OK, 1 = a check failed, 2 = usage error
+    (bad option value, unreadable target or request file, curl.exe not found).
 
     Name resolution uses System.Net.Dns, which goes through the Windows resolver
     (hosts file + DNS client), the same path JMeter (Java) uses.
@@ -84,10 +85,13 @@ param(
     [string[]]$Target,
     [string]$TargetFile,
     [string]$RequestFile,
-    [int]$MaxAttempts = 10,
-    [int]$IntervalSec = 3,
-    [int]$TimeoutSec = 5,
-    [int]$HttpTimeoutSec = 30,
+    # The numeric options are bound as strings and checked below, so that a value
+    # that is not an integer (abc, 1.5) is a usage error (exit code 2), not a
+    # parameter binding error (exit code 1, which means "a check failed").
+    [string]$MaxAttempts = '10',
+    [string]$IntervalSec = '3',
+    [string]$TimeoutSec = '5',
+    [string]$HttpTimeoutSec = '30',
     [switch]$SkipCertificateCheck,
     [switch]$NoFlushDns
 )
@@ -101,10 +105,22 @@ function Exit-Usage([string]$Message) {
     exit 2
 }
 
-if ($MaxAttempts -lt 1 -or $MaxAttempts -gt 1000) { Exit-Usage '-MaxAttempts must be an integer between 1 and 1000' }
-if ($IntervalSec -lt 0 -or $IntervalSec -gt 3600) { Exit-Usage '-IntervalSec must be an integer between 0 and 3600' }
-if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 300) { Exit-Usage '-TimeoutSec must be an integer between 1 and 300' }
-if ($HttpTimeoutSec -lt 1 -or $HttpTimeoutSec -gt 3600) { Exit-Usage '-HttpTimeoutSec must be an integer between 1 and 3600' }
+# Parses an integer option (decimal digits with an optional sign only) or exits with code 2.
+function ConvertTo-IntOption([string]$Name, [string]$Value, [int]$Min, [int]$Max) {
+    $n = 0
+    $ok = [int]::TryParse($Value, [System.Globalization.NumberStyles]::Integer,
+        [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)
+    if (-not $ok -or $n -lt $Min -or $n -gt $Max) { Exit-Usage ('-{0} must be an integer between {1} and {2}' -f $Name, $Min, $Max) }
+    return $n
+}
+
+# Replace the string parameters with untyped integer variables (a [string]
+# parameter keeps its type, so "$TimeoutSec * 1000" would repeat the text).
+foreach ($opt in @(@('MaxAttempts', 1, 1000), @('IntervalSec', 0, 3600), @('TimeoutSec', 1, 300), @('HttpTimeoutSec', 1, 3600))) {
+    $n = ConvertTo-IntOption $opt[0] ([string](Get-Variable -Name $opt[0] -ValueOnly)) $opt[1] $opt[2]
+    Remove-Variable -Name $opt[0] -Force
+    Set-Variable -Name $opt[0] -Value $n
+}
 
 # ---- Build the target list ---------------------------------------------------
 

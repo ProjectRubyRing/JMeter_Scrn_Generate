@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-19 14:23:17 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-20 06:02:27 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
 実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
@@ -474,6 +474,7 @@ if (added &amp;&amp; log.isDebugEnabled()) {
 //                    （初回のみログインの場合は、次の反復でログインし直す）
 //   fail           = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止
 //  パラメータ欄: 動作|ログイン画面のパス|ログイン画面の正規表現|対象外のラベルの先頭（カンマ区切り）|ログイン方式|セッション切れの文言（カンマ区切り。\, は文字のカンマ）
+//   先頭 5 項目の中の \ と | は、\\ と \| と書きます（正規表現の | で項目がずれないように）。
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
 import java.util.concurrent.atomic.AtomicLong
@@ -485,8 +486,26 @@ def res = SampleResult
 if (!(res instanceof HTTPSampleResult)) {
     return
 }
-String[] p = (Parameters ?: &apos;&apos;).split(&apos;\\|&apos;, 6)
-def at = { int i -&gt; p.length &gt; i ? p[i].trim() : &apos;&apos; }
+// 区切りの | で 6 項目に分ける。先頭 5 項目の \\ と \| は文字の \ と | に戻す（6 項目目の文言はそのまま）
+List&lt;String&gt; p = []
+String raw = Parameters ?: &apos;&apos;
+StringBuilder pc = new StringBuilder()
+int seps = 0
+for (int i = 0; i &lt; raw.length(); i++) {
+    char ch = raw.charAt(i)
+    if (seps &lt; 5 &amp;&amp; ch == (&apos;\\&apos; as char) &amp;&amp; i + 1 &lt; raw.length() &amp;&amp; (raw.charAt(i + 1) == (&apos;\\&apos; as char) || raw.charAt(i + 1) == (&apos;|&apos; as char))) {
+        pc.append(raw.charAt(i + 1))
+        i++
+    } else if (seps &lt; 5 &amp;&amp; ch == (&apos;|&apos; as char)) {
+        p &lt;&lt; pc.toString()
+        pc.setLength(0)
+        seps++
+    } else {
+        pc.append(ch)
+    }
+}
+p &lt;&lt; pc.toString()
+def at = { int i -&gt; p.size() &gt; i ? p[i].trim() : &apos;&apos; }
 String action = at(0) ?: &apos;next_iteration&apos;
 String loginPath = at(1)
 String loginRegex = at(2)
@@ -614,7 +633,7 @@ if (action == &apos;next_iteration&apos;) {
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>
@@ -761,7 +780,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>
@@ -1026,7 +1045,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>
@@ -1102,7 +1121,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>
@@ -1205,7 +1224,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>
@@ -1284,7 +1303,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
             <boolProp name="HTTPSampler.image_parser">true</boolProp>
             <boolProp name="HTTPSampler.concurrentDwn">true</boolProp>
             <stringProp name="HTTPSampler.concurrentPool">6</stringProp>
-            <stringProp name="HTTPSampler.embedded_url_re">https?://${HOST}(:[0-9]+)?(/.*)?</stringProp>
+            <stringProp name="HTTPSampler.embedded_url_re">https?://${__escapeOroRegexpChars(${HOST})}(:[0-9]+)?(/.*)?</stringProp>
             <stringProp name="HTTPSampler.embedded_url_exclude_re"></stringProp>
             <stringProp name="HTTPSampler.connect_timeout"></stringProp>
             <stringProp name="HTTPSampler.response_timeout"></stringProp>

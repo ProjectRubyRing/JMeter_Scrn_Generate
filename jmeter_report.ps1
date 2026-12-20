@@ -1846,6 +1846,9 @@ function Add-Sample($D, [long]$ts, [int]$el, [string]$lb, [bool]$ok, [string]$co
         $D.LInfo[$li].Thread = $tn
         if ($null -ne $nonHttp) { $D.LInfo[$li].NonHttp = [bool]$nonHttp } else { $D.LInfo[$li].NonHttp = (-not $url -or $url -eq 'null') }
         if ($msg -and $msg.StartsWith('Number of samples in transaction', $script:Ord)) { $D.LInfo[$li].Tx = $true }
+    } elseif ([string]::IsNullOrEmpty([string]$D.LInfo[$li].Url) -and -not [string]::IsNullOrEmpty($url)) {
+        # 最初のサンプルで URL が空だったラベルは、後のサンプルの URL で埋める（既にある URL は上書きしない）
+        $D.LInfo[$li].Url = $url
     }
     $D.Ts.Add($ts); $D.El.Add($el); $D.Ok.Add($ok); $D.Li.Add($li); $D.At.Add($at); $D.By.Add($by); $D.Sb.Add($sb); $D.Lt.Add($lt); $D.Cn.Add($cn)
     $D.St.Add(0); $D.Ph.Add(0); $D.Src.Add($srcId)
@@ -2132,6 +2135,32 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
 }
 
 # ---- XML（JTL を XML で保存した場合・error_detail.xml）
+# サンプル要素の上にあるリーダーから、直下の子要素 java.net.URL の文字列だけを読む。
+# 入れ子のサンプル・本文・ヘッダは読み飛ばす。戻ったとき、リーダーはサンプルの終了タグの上にある（ReadSubtree を閉じた位置）。
+function Read-XmlSampleUrl([System.Xml.XmlReader]$xr) {
+    $url = ''
+    $sub = $xr.ReadSubtree()
+    try {
+        [void]$sub.Read()
+        $more = $sub.Read()
+        while ($more) {
+            if ($sub.NodeType -eq [System.Xml.XmlNodeType]::Element -and $sub.Depth -eq 1) {
+                if ($sub.LocalName -eq 'java.net.URL') {
+                    $url = $sub.ReadElementContentAsString()
+                    $more = -not $sub.EOF
+                    continue
+                }
+                $sub.Skip()
+                $more = -not $sub.EOF
+                continue
+            }
+            $more = $sub.Read()
+        }
+    } finally {
+        $sub.Dispose()
+    }
+    return $url
+}
 function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
     $res = @{ Count = 0; Details = New-Object System.Collections.Generic.List[object]; Truncated = $false }
     $settings = New-Object System.Xml.XmlReaderSettings
@@ -2217,11 +2246,27 @@ function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
                     }
                     $more = $xr.Read()
                 } else {
-                    if ($null -ne $D) {
-                        Add-Sample $D $ts $el ([string]$a.lb) $ok ([string]$a.rc) ([string]$a.rm) '' ([string]$a.tn) $ng $na $by $sb $lt $cn '' $isNonHttp $srcId
+                    # 詳細を読まないサンプル（成功）も、URL だけは子要素 java.net.URL から取る。
+                    # ラベルの URL がすでに分かっていれば読まずに飛ばす（大きな JTL でも本文を展開しない）。
+                    $url = ''
+                    $needUrl = $false
+                    if ($null -ne $D -and -not $xr.IsEmptyElement) {
+                        $li0 = 0
+                        $needUrl = (-not $D.LabelIx.TryGetValue([string]$a.lb, [ref]$li0)) -or [string]::IsNullOrEmpty([string]$D.LInfo[$li0].Url)
                     }
-                    $xr.Skip()
-                    $more = -not $xr.EOF
+                    if ($needUrl) {
+                        $url = Read-XmlSampleUrl $xr
+                        if ($url) { $hasUrl = $true }
+                    }
+                    if ($null -ne $D) {
+                        Add-Sample $D $ts $el ([string]$a.lb) $ok ([string]$a.rc) ([string]$a.rm) '' ([string]$a.tn) $ng $na $by $sb $lt $cn $url $isNonHttp $srcId
+                    }
+                    if ($needUrl) {
+                        $more = $xr.Read()
+                    } else {
+                        $xr.Skip()
+                        $more = -not $xr.EOF
+                    }
                 }
                 continue
             }

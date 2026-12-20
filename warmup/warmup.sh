@@ -332,9 +332,18 @@ check_target() {
     [ -n "$port" ] || return 0
 
     # bash の /dev/tcp で TCP 接続を試す (接続できたらすぐ閉じる)
-    # shellcheck disable=SC2016
-    timeout "$TIMEOUT_SEC" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
-    rc=$?
+    # ホスト名へ 1 回だけ接続すると、無応答の先頭アドレスで制限時間を使い切り、残りのアドレスを試さない。
+    # warmup.ps1 と同じく IPv4 を先、IPv6 を後にして、アドレスごとに $TIMEOUT_SEC 秒で試す。
+    local ip addrs
+    addrs=$(awk '!seen[$1]++ { if (index($1, ":")) v6 = v6 $1 "\n"; else print $1 } END { printf "%s", v6 }' <<<"$out")
+    rc=1
+    while IFS= read -r ip; do
+        [ -n "$ip" ] || continue
+        # shellcheck disable=SC2016
+        timeout "$TIMEOUT_SEC" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$ip" "$port" 2>/dev/null
+        rc=$?
+        [ $rc -eq 0 ] && break
+    done <<<"$addrs"
     t2=$(now_ms)
     if [ $rc -eq 124 ]; then
         DETAIL="$DETAIL, TCP $port timeout (${TIMEOUT_SEC}s)"
