@@ -50,6 +50,10 @@ exit /b 1
 if not "%SCRN_JAVA_HOME%"=="" set "JAVA_HOME=%SCRN_JAVA_HOME%"
 if not "%SCRN_JAVA_HOME%"=="" set "PATH=%SCRN_JAVA_HOME%\bin;%PATH%"
 if "%HEAP%"=="" set "HEAP=%SCRN_HEAP%"
+rem JMeter 5.6.3 remembers the selected look and feel in Java Preferences.
+rem For Windows, default to 100%% before Swing starts. JVM_ARGS can override DDRAW.
+"%SystemRoot%\System32\reg.exe" query "HKCU\Software\JavaSoft\Prefs\org\apache\jmeter\gui\action" /v laf.command 2>nul | "%SystemRoot%\System32\find.exe" /i "laf:com.sun.java.swing.plaf.windows./Windows/Look/And/Feel" >nul
+if not errorlevel 1 if not defined DDRAW set "DDRAW=-Dsun.java2d.uiScale=1.0"
 if not exist "%~dp0results" mkdir "%~dp0results"
 cd /d "%~dp0"
 echo JMeter : %JMETER_HOME%

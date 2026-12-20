@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """init / generate / gui -DryRun of jmeter_scrn_tool (no JMeter needed)."""
 import base64
+import os
+import subprocess
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -271,6 +273,37 @@ class GenerateTest(unittest.TestCase):
                 self.assertNotIn('${', script)
         params, _ = self.session_params(self.generate_with('sess_pipe', {'session_login_url': '.*(login|signin).*'})[0])
         self.assertIn(r'.*(login\|signin).*', params)
+
+    def test_gui_batch_windows_scale(self):
+        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_scale')
+        self.assertEqual(code, 0, out)
+        folder = self.ws.path('out_scale')
+        bat = folder / 'scrn_test_gui.bat'
+        launcher = bat.read_bytes()
+        self.assertEqual(launcher, (ROOT / 'output' / bat.name).read_bytes())
+        # Supply a saved look and feel without reading or changing the user's Java preferences.
+        query = (rb'"%SystemRoot%\System32\reg.exe" query '
+                 rb'"HKCU\Software\JavaSoft\Prefs\org\apache\jmeter\gui\action" /v laf.command')
+        self.assertIn(query, launcher)
+        bat.write_bytes(launcher.replace(query, b'call read_laf.bat'))
+        (folder / 'read_laf.bat').write_text(
+            '@if not defined TEST_LAF exit /b 1\n@echo laf.command REG_SZ %TEST_LAF%\n', encoding='ascii')
+        home = folder / 'jmeter'
+        (home / 'bin').mkdir(parents=True)
+        (home / 'bin' / 'jmeter.bat').write_text(
+            '@echo OPTIONS=[%DDRAW%] [%JVM_ARGS%]\n@echo ARGS=%*\n', encoding='ascii')
+        windows = 'laf:com.sun.java.swing.plaf.windows./Windows/Look/And/Feel'
+        for laf, ddraw, expected in [(windows, '', '-Dsun.java2d.uiScale=1.0'),
+                                     (windows, '-Dsun.java2d.uiScale=1.5', '-Dsun.java2d.uiScale=1.5'),
+                                     ('laf:javax.swing.plaf.metal.MetalLookAndFeel', '', ''),
+                                     ('', '', '')]:
+            with self.subTest(laf=laf, ddraw=ddraw):
+                env = dict(os.environ, TEST_LAF=laf, JMETER_HOME=str(home), DDRAW=ddraw, JVM_ARGS='-Dtest=1')
+                p = subprocess.run(['cmd', '/d', '/c', bat.name, '-JTHREADS=2'], cwd=folder, env=env,
+                                   capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(('OPTIONS=[%s] [-Dtest=1]' % expected).encode(), p.stdout)
+                self.assertIn(b'-JTHREADS=2', p.stdout)
 
     def test_gui_dry_run(self):
         code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_g')

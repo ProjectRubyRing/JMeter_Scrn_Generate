@@ -82,6 +82,8 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 
 開始ボタンを押すたびに `results\JMX名_日時\` に結果がまとめて出力されます（`result.jtl`・`error_detail.xml`・`scrn_result.log`・`run_info.txt`・`jmeter.log`）。
 
+`output\JMX名_gui.bat` は、JMeter に保存されたルック＆フィールが「Windows」の場合、文字やボタンを含む GUI 全体を既定で 100% 表示にします。別の倍率にするには、起動前に環境変数 `JVM_ARGS` に `-Dsun.java2d.uiScale=1.25`（125% の例）を追加します。ルック＆フィールが未保存の場合や、環境変数 `DDRAW` が設定済みの場合は、バッチによる倍率の指定を行いません。
+
 長時間実行では、設定の `gui_live_graphs` を `false` にして再生成すると、統計レポートと応答時間グラフのメモリ使用量を抑えられます。既定は `true` です。`false` の場合、この2要素の ON を DISABLE に変更し、OFF は維持します。実行中は集計レポートで監視し、90% Line に相当する値は終了後の Excel レポートで確認してください。
 
 ## Excel レポート（jmeter_report）
