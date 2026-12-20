@@ -8659,7 +8659,7 @@ JMeter の CSV Data Set Config が読み込む CSV / TSV のテストデータ�
   -MaxSheets <数>         個別 CSV 詳細シートの上限数（0 = サマリーと一覧シートのみ。既定: 30）
 
 -AutoAdd / -UpdateColumn のオプション:
-  -Column <名前|番号>     対象の列（変数名または 1 始まりの列番号。必須）
+  -Column <名前|番号>     対象の列（変数名または 1 始まりの列番号。必須）。変数名と列番号が別の列に当たるときは書き込みません
   -Pattern <種別>         seq（連番・既定）/ prefix-seq（固定文字列+連番）/ random（ランダム文字列）/
                           list（複数文字列の繰り返し）/ range（範囲数値の繰り返し）/ fixed（固定文字列）
   -Count <数>             追加する行数（-AutoAdd 用。既定: 10）
@@ -8913,16 +8913,25 @@ function Get-FillItemsFromText([string]$text, [string]$sepMode, [bool]$keepEmpty
     }
     return , $list.ToArray()
 }
+# -Column の列を決める。戻り値: 列の添字（0 始まり）/ -1 = 見つからない / -2 = 変数名と列番号が別の列を指す
+#  変数名（大文字小文字の区別あり → なし）と 1 始まりの列番号の両方を調べ、同じ列ならその列、
+#  別の列なら書き換え先を決められないので -2 を返す（例: 見出し「2,name」で -Column 2）。
 function Resolve-ColumnIndex($doc, [string]$colSpec) {
     if ($null -eq $doc -or [string]::IsNullOrWhiteSpace($colSpec)) { return -1 }
     $q = $colSpec.Trim()
     $names = @($doc.VarNames)
-    for ($i = 0; $i -lt $names.Count; $i++) { if ($names[$i] -ceq $q) { return $i } }
-    for ($i = 0; $i -lt $names.Count; $i++) { if ([string]::Equals($names[$i], $q, [StringComparison]::OrdinalIgnoreCase)) { return $i } }
+    $byName = -1
+    for ($i = 0; $i -lt $names.Count; $i++) { if ($names[$i] -ceq $q) { $byName = $i; break } }
+    if ($byName -lt 0) {
+        for ($i = 0; $i -lt $names.Count; $i++) { if ([string]::Equals($names[$i], $q, [StringComparison]::OrdinalIgnoreCase)) { $byName = $i; break } }
+    }
+    $byNumber = -1
     $n = 0
     $maxCol = [Math]::Max(1, [Math]::Max($doc.ColumnCount, $names.Count))
-    if ([int]::TryParse($q, [ref]$n) -and $n -ge 1 -and $n -le $maxCol) { return ($n - 1) }
-    return -1
+    if ([int]::TryParse($q, [ref]$n) -and $n -ge 1 -and $n -le $maxCol) { $byNumber = $n - 1 }
+    if ($byName -ge 0 -and $byNumber -ge 0 -and $byName -ne $byNumber) { return -2 }
+    if ($byName -ge 0) { return $byName }
+    return $byNumber
 }
 function Resolve-CliReadSettings([string]$full) {
     $bp = $script:BoundParams
@@ -9072,7 +9081,16 @@ function Invoke-BatchFillMode {
             $nm = $(if ($k -lt $names.Count -and $names[$k]) { $names[$k] } else { '（変数なし）' })
             $avail += (([string]($k + 1)) + ':' + $nm)
         }
-        Write-Line ('[ERROR] -Column の指定が不正か見つかりません: ' + $Column) Red
+        if ($col -eq -2) {
+            $q = $Column.Trim()
+            $nameIx = -1
+            for ($k = 0; $k -lt $names.Count; $k++) { if ([string]::Equals($names[$k], $q, [StringComparison]::OrdinalIgnoreCase)) { $nameIx = $k; break } }
+            for ($k = 0; $k -lt $names.Count; $k++) { if ($names[$k] -ceq $q) { $nameIx = $k; break } }
+            Write-Line ('[ERROR] -Column の「' + $q + '」は、' + ($nameIx + 1) + ' 列目の変数名「' + $names[$nameIx] + '」と、' + [int]::Parse($q) + ' 列目の列番号の両方に当たります。書き込みません。') Red
+            Write-Line ('    ' + [int]::Parse($q) + ' 列目を書き換える場合は、その列の変数名を -Column に指定してください。')
+        } else {
+            Write-Line ('[ERROR] -Column の指定が不正か見つかりません: ' + $Column) Red
+        }
         if ($avail.Count -gt 0) { Write-Line ('    利用可能な列: ' + ($avail -join ', ')) }
         return 3
     }

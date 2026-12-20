@@ -191,6 +191,38 @@ class ReportTest(unittest.TestCase):
         self.assertIn('XML', out)
         self.assertIn(['全体', 1, 1, 0, 0, 1], sheet_rows(self.book, '応答時間分布'))
 
+    def xml_sample(self, label, url, ok=True, t=4, by=20, inner=''):
+        return (f'<httpSample t="{t}" ts="{START}" s="{str(ok).lower()}" lb="{label}" rc="{200 if ok else 500}" rm="OK" by="{by}">'
+                f'{inner}<responseData class="java.lang.String">body</responseData><method class="java.lang.String">GET</method>'
+                f'<java.net.URL>{url}</java.net.URL></httpSample>')
+
+    def test_xml_success_samples_keep_url(self):
+        nested = self.xml_sample('NESTED', 'http://app.example.com/static/nested.js')
+        (self.result / 'result.jtl').write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">'
+            + self.xml_sample('検索', 'http://app.example.com/search')
+            + self.xml_sample('検索-0', 'http://app.example.com/static/app.css', inner=nested)
+            + '</testResults>', encoding='utf-8')
+        out = self.report()
+        rows = sheet_rows(self.book, '埋め込みリソース')
+        self.assertTrue(any('http://app.example.com/static/app.css' in r and 'CSS' in r for r in rows), rows)
+        text = xlsx_text(self.book)
+        self.assertNotIn('NESTED', text)
+        self.assertNotIn('nested.js', text)
+        self.assertIn('サブリクエスト 1', out.replace('件', ''))
+
+    def test_xml_first_success_url_is_not_overwritten(self):
+        (self.result / 'result.jtl').write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">'
+            + self.xml_sample('検索', 'http://app.example.com/search')
+            + self.xml_sample('検索-0', 'http://app.example.com/static/app.css')
+            + self.xml_sample('検索-0', 'http://app.example.com/static/other.js', ok=False)
+            + '</testResults>', encoding='utf-8')
+        self.report()
+        rows = sheet_rows(self.book, '埋め込みリソース')
+        self.assertTrue(any('http://app.example.com/static/app.css' in r for r in rows), rows)
+        self.assertFalse(any('http://app.example.com/static/other.js' in r for r in rows), rows)
+
     def test_invalid_success_is_excluded_and_missing_success_is_estimated(self):
         path = self.result / 'result.jtl'
         write_csv(path, [HEADER, [START, 1, '検索', 200, 'OK', 'true'],

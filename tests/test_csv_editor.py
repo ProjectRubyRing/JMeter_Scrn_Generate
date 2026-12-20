@@ -38,3 +38,28 @@ class CsvEditorTest(unittest.TestCase):
             self.assertEqual(column['topValues'][0]['count'], 2)
             self.assertIsNone(column['numMin'])
         self.assertEqual(columns[3]['numMean'], 15)
+
+
+    def test_update_column_refuses_number_that_is_another_column_name(self):
+        # -Column is a variable name or a 1-based column number; when the two readings point to different
+        # columns, nothing is written (exit code 3). Same column, or only one reading, works as before.
+        ws = Workspace('csvcol')
+        self.addCleanup(ws.cleanup)
+        cases = [(['2', 'name'], '2', 3, None),
+                 (['id', '1'], '1', 3, None),
+                 (['id', 'name'], '2', 0, 'aa,NEW'),
+                 (['id', 'name'], 'name', 0, 'aa,NEW'),
+                 (['1', 'name'], '1', 0, 'NEW,bb')]
+        for i, (header, column, expected_code, expected_row) in enumerate(cases):
+            with self.subTest(header=header, column=column):
+                path = ws.path('col%d.csv' % i)
+                write_csv(path, [header, ['aa', 'bb']])
+                original = path.read_bytes()
+                code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-UpdateColumn', path, '-Column', column,
+                                   '-Pattern', 'fixed', '-Values', 'NEW', '-NoBackup', sta=True)
+                self.assertEqual(code, expected_code, out)
+                if expected_row is None:
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertIn('両方に当たります', out)
+                else:
+                    self.assertEqual(path.read_text(encoding='utf-8-sig').splitlines()[1], expected_row)
