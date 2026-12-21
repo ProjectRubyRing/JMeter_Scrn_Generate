@@ -21,7 +21,11 @@ TESTS = Path(__file__).resolve().parent
 TOOL = ROOT / 'jmeter_scrn_tool.ps1'
 REPORT = ROOT / 'jmeter_report.ps1'
 DECODE = ROOT / 'jmeter_base64_decode.ps1'
-POWERSHELL = shutil.which('powershell.exe') or 'powershell.exe'
+IS_WINDOWS = os.name == 'nt'
+POWERSHELL = (os.environ.get('POWERSHELL_BIN')
+              or (shutil.which('powershell.exe') if IS_WINDOWS else None)
+              or shutil.which('pwsh')
+              or 'powershell.exe')
 
 
 def decode_output(data):
@@ -37,10 +41,12 @@ def decode_output(data):
 
 
 def run_ps(script, *args, cwd=None, timeout=600, sta=False):
-    """Runs a .ps1 with Windows PowerShell 5.1. Returns (exit code, stdout + stderr)."""
-    cmd = [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
-    if sta:
-        cmd.append('-STA')
+    """Runs a .ps1 with Windows PowerShell 5.1 (or pwsh on POSIX). Returns (exit code, stdout + stderr)."""
+    cmd = [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive']
+    if IS_WINDOWS:
+        cmd += ['-ExecutionPolicy', 'Bypass']
+        if sta:
+            cmd.append('-STA')
     cmd += ['-File', str(script)] + [str(a) for a in args]
     p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, timeout=timeout)
     return p.returncode, decode_output(p.stdout) + decode_output(p.stderr)
@@ -53,16 +59,17 @@ def run_ps_command(command, timeout=300):
 
 
 def find_jmeter():
-    """bin\\jmeter.bat of JMeter 5.6.3, or None."""
+    """bin\\jmeter.bat (or bin/jmeter on POSIX) of JMeter 5.6.3, or None."""
     cands = []
     if os.environ.get('JMETER_HOME'):
         cands.append(Path(os.environ['JMETER_HOME']))
     for d in (r'C:\tools\apache-jmeter-5.6.3', r'C:\apache-jmeter-5.6.3', r'C:\jmeter\apache-jmeter-5.6.3',
               r'D:\apache-jmeter-5.6.3', str(Path.home() / 'apache-jmeter-5.6.3')):
         cands.append(Path(d))
+    exe = 'jmeter.bat' if IS_WINDOWS else 'jmeter'
     for c in cands:
-        if (c / 'bin' / 'jmeter.bat').is_file():
-            return c / 'bin' / 'jmeter.bat'
+        if (c / 'bin' / exe).is_file():
+            return c / 'bin' / exe
     return None
 
 
@@ -172,6 +179,33 @@ def add_rows_before(path, url_before, new_rows):
     write_csv(path, rows)
 
 
+def write_controllers(path, rows):
+    """Writes a controllers CSV from dicts keyed by Japanese column headers."""
+    head = ['No', '有効', 'コントローラID', '親コントローラID', 'コントローラ種別', 'コントローラ名', '設定値', 'オプション', '適用単位', '備考']
+    out = [head]
+    for i, d in enumerate(rows, 1):
+        r = [str(d.get('No', i)), str(d.get('有効', 'Y')), str(d.get('コントローラID', '')),
+             str(d.get('親コントローラID', '')), str(d.get('コントローラ種別', '')), str(d.get('コントローラ名', '')),
+             str(d.get('設定値', '')), str(d.get('オプション', '')), str(d.get('適用単位', '')), str(d.get('備考', ''))]
+        out.append(r)
+    write_csv(path, out)
+
+
+def update_rows(path, match_col, match_val, updates):
+    """Updates rows in a CSV where match_col == match_val. Returns number of updated rows."""
+    rows = read_csv(path)
+    head = rows[0]
+    idx = {h: i for i, h in enumerate(head)}
+    cnt = 0
+    for r in rows[1:]:
+        if len(r) > idx[match_col] and r[idx[match_col]] == match_val:
+            for k, v in updates.items():
+                r[idx[k]] = v
+            cnt += 1
+    write_csv(path, rows)
+    return cnt
+
+
 def jmx_elements(path):
     """[(tag, testname, enabled)] of the JMX in document order."""
     root = ET.parse(str(path)).getroot()
@@ -220,7 +254,8 @@ def read_run_info(result_dir):
 def run_jmeter(jmeter_bat, jmx, *props, timeout=300):
     """Runs the JMX with JMeter in CLI mode (-n) in the folder of the JMX. Returns (exit code, output)."""
     jmx = Path(jmx)
-    args = ['cmd', '/c', str(jmeter_bat), '-n', '-t', jmx.name, '-j', 'test_run.log'] + ['-J' + p for p in props]
+    prefix = ['cmd', '/c', str(jmeter_bat)] if IS_WINDOWS else [str(jmeter_bat)]
+    args = prefix + ['-n', '-t', jmx.name, '-j', 'test_run.log'] + ['-J' + p for p in props]
     p = subprocess.run(args, cwd=str(jmx.parent), capture_output=True, timeout=timeout)
     return p.returncode, decode_output(p.stdout) + decode_output(p.stderr)
 

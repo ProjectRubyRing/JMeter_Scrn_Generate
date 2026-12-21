@@ -4,7 +4,7 @@ import base64
 import shutil
 import unittest
 
-from support import DECODE, ROOT, Workspace, run_ps, xlsx_sheets
+from support import DECODE, ROOT, Workspace, run_ps, xlsx_sheets, xlsx_text
 
 
 class Base64Test(unittest.TestCase):
@@ -15,6 +15,8 @@ class Base64Test(unittest.TestCase):
         assert code == 0, out
         cls.xlsx = cls.ws.path('docs', 'JMeter_Scrn_Usage_Guide.xlsx')
         cls.b64 = cls.ws.path('docs', 'JMeter_Scrn_Usage_Guide_base64.txt')
+        cls.ctrl_xlsx = cls.ws.path('docs', 'JMeter_Manual_Controller_Guide.xlsx')
+        cls.ctrl_b64 = cls.ws.path('docs', 'JMeter_Manual_Controller_Guide_base64.txt')
 
     @classmethod
     def tearDownClass(cls):
@@ -23,21 +25,66 @@ class Base64Test(unittest.TestCase):
     def test_manual_sheets(self):
         sheets = xlsx_sheets(self.xlsx)
         self.assertEqual(sheets[0], '表紙')
-        self.assertEqual(len(sheets), 17)
+        self.assertEqual(len(sheets), 18)
         self.assertIn('8.GUIでの実行', sheets)
         self.assertIn('16.Base64からの復元', sheets)
+        self.assertIn('17.ロジックコントローラ', sheets)
 
     def test_manual_base64_is_identical_one_line(self):
         data = self.b64.read_bytes()
         self.assertNotIn(b'\n', data)
         self.assertEqual(base64.b64decode(data), self.xlsx.read_bytes())
 
+    def test_controller_guide_sheets_content_and_base64(self):
+        expected_sheets = [
+            '表紙',
+            '1.全体像と使い分け',
+            '2.事前準備とバックアップ',
+            '3.GUI基本操作_追加と移動',
+            '4.コントローラ別設定カタログ',
+            '5.実践レシピ_ループと反復',
+            '6.実践レシピ_条件分岐と比率',
+            '7.自動生成要素との共存と注意点',
+            '8.XML直接編集リファレンス',
+            '9.動作確認とトラブル対処',
+            '10.definition反映とBase64復元',
+        ]
+        self.assertTrue(self.ctrl_xlsx.is_file() and self.ctrl_b64.is_file())
+        self.assertEqual(xlsx_sheets(self.ctrl_xlsx), expected_sheets)
+        data = self.ctrl_b64.read_bytes()
+        self.assertNotIn(b'\n', data)
+        self.assertNotIn(b'\r', data)
+        self.assertEqual(base64.b64decode(data), self.ctrl_xlsx.read_bytes())
+        text = xlsx_text(self.ctrl_xlsx)
+        for token in ['LoopController', 'IfController', 'WhileController', 'ForeachController',
+                      'ThroughputController', 'SwitchController', 'RandomController', 'InterleaveControl',
+                      'RunTime', 'CriticalSectionController', 'IncludeController', 'TransactionController',
+                      'JMeter_Manual_Controller_Guide_base64.txt', 'jmeter_base64_decode']:
+            self.assertIn(token, text)
+        for marker in ['@@', '@CONTROLLER_COLUMNS_TABLE@', '<!-- cols:', '<!-- summary:']:
+            self.assertNotIn(marker, text)
+
+    def test_controller_guide_subcommand_standalone(self):
+        code, out = self.ws.tool('controller-guide', '-OutDir', 'ctrl_only')
+        self.assertEqual(code, 0, out)
+        x = self.ws.path('ctrl_only', 'JMeter_Manual_Controller_Guide.xlsx')
+        b = self.ws.path('ctrl_only', 'JMeter_Manual_Controller_Guide_base64.txt')
+        self.assertTrue(x.is_file() and b.is_file())
+        self.assertEqual(base64.b64decode(b.read_bytes()), x.read_bytes())
+        restored = self.ws.path('ctrl_only', 'decoded.xlsx')
+        code, out = run_ps(DECODE, str(b), '-OutFile', str(restored))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(restored.read_bytes(), x.read_bytes())
+
     def test_committed_docs_base64_are_identical(self):
-        for stem in ['docs/JMeter_Scrn_Usage_Guide', 'docs/JMeter_Report_Metrics_Guide', 'input/scrn_definition']:
+        for stem in ['docs/JMeter_Scrn_Usage_Guide', 'docs/JMeter_Manual_Controller_Guide',
+                     'docs/JMeter_Report_Metrics_Guide', 'input/scrn_definition']:
             x = ROOT / (stem + '.xlsx')
             b = ROOT / (stem + '_base64.txt')
             self.assertTrue(x.is_file() and b.is_file(), stem)
-            self.assertEqual(base64.b64decode(b.read_bytes().strip()), x.read_bytes(), stem)
+            data = b.read_bytes()
+            self.assertNotIn(b'\n', data.strip(), stem)
+            self.assertEqual(base64.b64decode(data.strip()), x.read_bytes(), stem)
 
     def test_decode_file_and_folder(self):
         work = self.ws.path('dec')

@@ -5,9 +5,10 @@ import secrets
 import unittest
 import zipfile
 
-from support import ROOT, Workspace, run_ps, write_csv
+from support import IS_WINDOWS, ROOT, Workspace, run_ps, write_csv
 
 
+@unittest.skipUnless(IS_WINDOWS, 'CSV editor requires Windows PowerShell 5.1 and Windows Forms')
 class CsvEditorTest(unittest.TestCase):
     def test_distribution_protects_values_but_preserves_counts(self):
         ws = Workspace('csv')

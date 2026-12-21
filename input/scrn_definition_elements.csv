@@ -6,25 +6,26 @@
 5,auth_manager,認証管理（Basic 認証）,任意,OFF,HTTP Authorization Manager,auth_url / auth_user / auth_password,Basic 認証（ブラウザの認証ダイアログ）がかかった画面の認証情報を送ります ／ 外した場合: Basic 認証の画面が 401 になります
 6,transaction,画面操作の計測,必須,ON,Transaction Controller,（画面一覧の 画面ID・画面名・操作）,画面ID・画面名・操作が同じ行を 1 つの画面操作にまとめ、画面の応答時間（リダイレクト・埋め込みリソース・Ajax を含む）を S01_画面名_操作 の名前で計測します（差し込みは ON / OFF のどちらか） ／ 外した場合: 画面ごとの応答時間が出ず、リクエストごとの応答時間だけになります（jmeter_report の画面別統計が空になります）
 7,login_control,ログイン制御,必須,ON,If Controller / JSR223 Assertion,login_mode / login_failure_action,処理区分「ログイン」の行を、ログイン方式（毎回 / 初回のみ）に合わせて実行し、ログインに失敗したら業務の画面を飛ばします（差し込みは ON / OFF のどちらか） ／ 外した場合: ログインの行も業務の行と同じく毎回実行し、ログインに失敗しても業務の画面へ進みます
-8,session_check,セッション切れ検出,必須,ON,JSR223 Assertion,session_login_url / session_expired_texts / session_expired_action,業務の画面でログイン画面に戻された応答・タイムアウトの文言を検出し、セッション切れとして記録します（初回のみログインはログインし直します） ／ 外した場合: セッションが切れてログイン画面が返っても HTTP 200 のため成功として記録され、応答時間が実態より短く見えます
-9,token_carry,トークン自動引継ぎ（CSRF・ViewState）,必須,ON,JSR223 PostProcessor / PreProcessor,token_names / token_header_name,画面の hidden 項目（CSRF トークン・ViewState など）を取り出し、次のフォーム送信に自動で付けます（ブラウザの動きと同じ） ／ 外した場合: CSRF トークン・ViewState を送らないため、フォームの送信が 403 やエラー画面になります（送信データに ${CSRF_TOKEN} などを書いた場合を除く）
-10,error_page_check,共通エラー画面検出,任意,ON,Response Assertion,error_texts,すべての画面の応答に、共通のエラー文字列（設定 error_texts）のどれかが含まれていれば失敗にします ／ 外した場合: HTTP 200 で返るエラー画面を、画面一覧の「エラー検出文字列」を書いた行でしか検出できません
-11,screen_assertion,画面検証,必須,ON,Response Assertion / Duration Assertion,（画面一覧の 期待ステータス・画面検証文字列・エラー検出文字列・応答時間上限）,画面一覧に書いた期待ステータス・画面検証文字列・エラー検出文字列・応答時間上限で、正しい画面が表示されたかを確かめます ／ 外した場合: 画面の中身を確かめないため、エラー画面でも HTTP の成功（400 未満）なら成功として記録されます
-12,think_time,思考時間,任意,ON,Flow Control Action + Uniform Random Timer,think_time_ms / think_time_random_ms / think_time_rate,画面操作の後に、ユーザーが画面を見て次の操作をするまでの時間を待ちます（GUI の共通変数 THINK_TIME_RATE で一括して倍率を変えられます） ／ 外した場合: 待ち時間なしで画面を連続して操作するため、同じスレッド数でも実際のユーザーより大きな負荷になります
-13,embedded_resources,埋め込みリソースの取得,任意,ON,HTTP Request（Retrieve All Embedded Resources）,embedded_parallel / embedded_include / embedded_exclude,画面（種別「画面」）の HTML から画像・CSS・JavaScript を並列で取得し、画面の応答時間に含めます（差し込みは ON / OFF のどちらか） ／ 外した場合: HTML だけを取得するため、画面の応答時間がブラウザで表示し終わるまでの時間より短くなります
-14,csv_data,テストデータ読込,任意,ON,CSV Data Set Config,csv_file / csv_variables / csv_encoding / csv_delimiter / csv_recycle / csv_stop_thread / csv_share_mode,ログインユーザーなどの CSV を 1 反復につき 1 行読み込み、列を変数（例: ${USER_ID} ${PASSWORD}）に設定します ／ 外した場合: CSV の変数（${USER_ID} など）が値に置き換わらず、そのままの文字で送信されます
-15,counter,連番,任意,OFF,Counter,counter_name / counter_start / counter_increment / counter_format / counter_per_thread,反復ごとに連番を変数（既定 ${SEQ}）に設定します（登録番号の重複を避ける場合など）
-16,random_variable,乱数,任意,OFF,Random Variable,random_name / random_min / random_max,反復ごとに乱数を変数（既定 ${RANDOM_NO}）に設定します
-17,common_preprocessor,共通前処理,任意,OFF,JSR223 PreProcessor,,全リクエストの直前に毎回実行する Groovy（${REQUEST_ID} ${TIMESTAMP} などを設定。処理を追加できます）
-18,common_postprocessor,共通後処理,任意,OFF,JSR223 PostProcessor,,全リクエストの直後に毎回実行する Groovy（${LAST_STATUS} ${LAST_URL} などを設定。処理を追加できます）
-19,throughput_timer,スループット制御,任意,DISABLE,Constant Throughput Timer,throughput_per_min,全スレッドのリクエストを 1 分あたり一定の件数に抑えます（無効で生成するため、使う場合は GUI で有効にします）
-20,setup_teardown,開始・終了処理,任意,ON,setUp / tearDown Thread Group,result_dir,開始時に実行条件を run_info.txt に記録し、終了時（停止ボタンで止めた場合も）に件数を記録して jmeter.log の写しを結果フォルダに作ります（jmeter_report が読み込みます）
-21,summary_report,集計レポート（GUI 監視）,必須,ON,Summary Report,,実行中の画面操作・リクエストごとの件数・平均・最小・最大・エラー率・スループットを GUI に表示します（実行中の監視の中心） ／ 外した場合: GUI で件数・エラー率を確かめる画面が無くなります
-22,aggregate_report,統計レポート（GUI 監視）,任意,ON,Aggregate Report,gui_live_graphs,実行中の中央値・90% / 95% / 99% の応答時間（パーセンタイル）を GUI に表示します
-23,response_time_graph,応答時間グラフ（GUI 監視）,任意,ON,Response Time Graph,gui_live_graphs,画面操作ごとの応答時間の推移をグラフで表示します（［Display Graph］で表示）
-24,view_results_tree,結果ツリー（GUI 監視）,任意,ON,View Results Tree,view_tree_errors_only,失敗したリクエストの送信内容・応答（画面の HTML）を GUI で確かめます（既定はエラーのみ）
-25,jtl_writer,結果ファイル出力（result.jtl）,必須,ON,Simple Data Writer,result_dir,すべての画面操作・リクエストの結果を result.jtl（CSV）に書きます。jmeter_report の Excel レポートの元データです ／ 外した場合: result.jtl が作られないため、jmeter_report で Excel レポートを作れません
-26,error_writer,エラー詳細出力（error_detail.xml）,任意,ON,Simple Data Writer,result_dir,失敗したリクエストだけを、送信内容・応答の全文付きで error_detail.xml に書きます（結果ツリーで読み込めます）
-27,result_log,結果ログ出力（scrn_result.log）,任意,ON,JSR223 Listener,log_response / log_max_chars,画面操作・リクエストの結果を 1 件 1 行で scrn_result.log に書きます（実行中もメモ帳で確認できます）
-28,summariser,定期サマリー（jmeter.log）,任意,ON,Generate Summary Results,,30 秒ごとの件数・平均・エラー率を jmeter.log（GUI のログビューア）に書きます（jmeter_report のログ分析で推移を確認できます）
-29,debug_sampler,変数確認（デバッグ）,任意,DISABLE,Debug Sampler,,反復の最後に全変数を結果ツリーに表示します（無効で生成するため、使う場合は GUI で有効にし、結果ツリーをエラーのみでなくします）
+8,logic_controller,ロジックコントローラ,任意,ON,Loop / If / While / ForEach / Once Only / Simple 等,（「ロジックコントローラ」シート・画面一覧の「コントローラ」列）,「ロジックコントローラ」シートと画面一覧の「コントローラ」列で指定した Loop / If / While / ForEach / Once Only / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Simple / Transaction / Include コントローラを生成します（差し込みは ON / OFF のどちらか） ／ 外した場合: 画面一覧に指定したロジックコントローラを生成せず、配下の画面操作をそのまま 1 回ずつ順番に実行します（1 回通しの動作確認に使えます）
+9,session_check,セッション切れ検出,必須,ON,JSR223 Assertion,session_login_url / session_expired_texts / session_expired_action,業務の画面でログイン画面に戻された応答・タイムアウトの文言を検出し、セッション切れとして記録します（初回のみログインはログインし直します） ／ 外した場合: セッションが切れてログイン画面が返っても HTTP 200 のため成功として記録され、応答時間が実態より短く見えます
+10,token_carry,トークン自動引継ぎ（CSRF・ViewState）,必須,ON,JSR223 PostProcessor / PreProcessor,token_names / token_header_name,画面の hidden 項目（CSRF トークン・ViewState など）を取り出し、次のフォーム送信に自動で付けます（ブラウザの動きと同じ） ／ 外した場合: CSRF トークン・ViewState を送らないため、フォームの送信が 403 やエラー画面になります（送信データに ${CSRF_TOKEN} などを書いた場合を除く）
+11,error_page_check,共通エラー画面検出,任意,ON,Response Assertion,error_texts,すべての画面の応答に、共通のエラー文字列（設定 error_texts）のどれかが含まれていれば失敗にします ／ 外した場合: HTTP 200 で返るエラー画面を、画面一覧の「エラー検出文字列」を書いた行でしか検出できません
+12,screen_assertion,画面検証,必須,ON,Response Assertion / Duration Assertion,（画面一覧の 期待ステータス・画面検証文字列・エラー検出文字列・応答時間上限）,画面一覧に書いた期待ステータス・画面検証文字列・エラー検出文字列・応答時間上限で、正しい画面が表示されたかを確かめます ／ 外した場合: 画面の中身を確かめないため、エラー画面でも HTTP の成功（400 未満）なら成功として記録されます
+13,think_time,思考時間,任意,ON,Flow Control Action + Uniform Random Timer,think_time_ms / think_time_random_ms / think_time_rate,画面操作の後に、ユーザーが画面を見て次の操作をするまでの時間を待ちます（GUI の共通変数 THINK_TIME_RATE で一括して倍率を変えられます） ／ 外した場合: 待ち時間なしで画面を連続して操作するため、同じスレッド数でも実際のユーザーより大きな負荷になります
+14,embedded_resources,埋め込みリソースの取得,任意,ON,HTTP Request（Retrieve All Embedded Resources）,embedded_parallel / embedded_include / embedded_exclude,画面（種別「画面」）の HTML から画像・CSS・JavaScript を並列で取得し、画面の応答時間に含めます（差し込みは ON / OFF のどちらか） ／ 外した場合: HTML だけを取得するため、画面の応答時間がブラウザで表示し終わるまでの時間より短くなります
+15,csv_data,テストデータ読込,任意,ON,CSV Data Set Config,csv_file / csv_variables / csv_encoding / csv_delimiter / csv_recycle / csv_stop_thread / csv_share_mode,ログインユーザーなどの CSV を 1 反復につき 1 行読み込み、列を変数（例: ${USER_ID} ${PASSWORD}）に設定します ／ 外した場合: CSV の変数（${USER_ID} など）が値に置き換わらず、そのままの文字で送信されます
+16,counter,連番,任意,OFF,Counter,counter_name / counter_start / counter_increment / counter_format / counter_per_thread,反復ごとに連番を変数（既定 ${SEQ}）に設定します（登録番号の重複を避ける場合など）
+17,random_variable,乱数,任意,OFF,Random Variable,random_name / random_min / random_max,反復ごとに乱数を変数（既定 ${RANDOM_NO}）に設定します
+18,common_preprocessor,共通前処理,任意,OFF,JSR223 PreProcessor,,全リクエストの直前に毎回実行する Groovy（${REQUEST_ID} ${TIMESTAMP} などを設定。処理を追加できます）
+19,common_postprocessor,共通後処理,任意,OFF,JSR223 PostProcessor,,全リクエストの直後に毎回実行する Groovy（${LAST_STATUS} ${LAST_URL} などを設定。処理を追加できます）
+20,throughput_timer,スループット制御,任意,DISABLE,Constant Throughput Timer,throughput_per_min,全スレッドのリクエストを 1 分あたり一定の件数に抑えます（無効で生成するため、使う場合は GUI で有効にします）
+21,setup_teardown,開始・終了処理,任意,ON,setUp / tearDown Thread Group,result_dir,開始時に実行条件を run_info.txt に記録し、終了時（停止ボタンで止めた場合も）に件数を記録して jmeter.log の写しを結果フォルダに作ります（jmeter_report が読み込みます）
+22,summary_report,集計レポート（GUI 監視）,必須,ON,Summary Report,,実行中の画面操作・リクエストごとの件数・平均・最小・最大・エラー率・スループットを GUI に表示します（実行中の監視の中心） ／ 外した場合: GUI で件数・エラー率を確かめる画面が無くなります
+23,aggregate_report,統計レポート（GUI 監視）,任意,ON,Aggregate Report,gui_live_graphs,実行中の中央値・90% / 95% / 99% の応答時間（パーセンタイル）を GUI に表示します
+24,response_time_graph,応答時間グラフ（GUI 監視）,任意,ON,Response Time Graph,gui_live_graphs,画面操作ごとの応答時間の推移をグラフで表示します（［Display Graph］で表示）
+25,view_results_tree,結果ツリー（GUI 監視）,任意,ON,View Results Tree,view_tree_errors_only,失敗したリクエストの送信内容・応答（画面の HTML）を GUI で確かめます（既定はエラーのみ）
+26,jtl_writer,結果ファイル出力（result.jtl）,必須,ON,Simple Data Writer,result_dir,すべての画面操作・リクエストの結果を result.jtl（CSV）に書きます。jmeter_report の Excel レポートの元データです ／ 外した場合: result.jtl が作られないため、jmeter_report で Excel レポートを作れません
+27,error_writer,エラー詳細出力（error_detail.xml）,任意,ON,Simple Data Writer,result_dir,失敗したリクエストだけを、送信内容・応答の全文付きで error_detail.xml に書きます（結果ツリーで読み込めます）
+28,result_log,結果ログ出力（scrn_result.log）,任意,ON,JSR223 Listener,log_response / log_max_chars,画面操作・リクエストの結果を 1 件 1 行で scrn_result.log に書きます（実行中もメモ帳で確認できます）
+29,summariser,定期サマリー（jmeter.log）,任意,ON,Generate Summary Results,,30 秒ごとの件数・平均・エラー率を jmeter.log（GUI のログビューア）に書きます（jmeter_report のログ分析で推移を確認できます）
+30,debug_sampler,変数確認（デバッグ）,任意,DISABLE,Debug Sampler,,反復の最後に全変数を結果ツリーに表示します（無効で生成するため、使う場合は GUI で有効にし、結果ツリーをエラーのみでなくします）

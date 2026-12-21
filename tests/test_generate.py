@@ -6,8 +6,8 @@ import subprocess
 import unittest
 import xml.etree.ElementTree as ET
 
-from support import (ROOT, Workspace, add_rows_before, jmx_elements, read_csv, set_elements, set_settings,
-                     write_csv, xlsx_sheets, xlsx_text)
+from support import (IS_WINDOWS, ROOT, Workspace, add_rows_before, jmx_elements, read_csv, set_elements,
+                     set_settings, update_rows, write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
 
 class GenerateTest(unittest.TestCase):
@@ -24,9 +24,10 @@ class GenerateTest(unittest.TestCase):
 
     def test_init_creates_templates(self):
         for name in ['scrn_definition.xlsx', 'scrn_definition_base64.txt', 'scrn_definition.csv',
-                     'scrn_definition_settings.csv', 'scrn_definition_elements.csv']:
+                     'scrn_definition_controllers.csv', 'scrn_definition_settings.csv', 'scrn_definition_elements.csv']:
             self.assertTrue(self.ws.path('input', name).is_file(), name)
-        self.assertEqual(xlsx_sheets(self.ws.path('input', 'scrn_definition.xlsx')), ['画面一覧', '設定', '差し込み要素', '記入方法'])
+        self.assertEqual(xlsx_sheets(self.ws.path('input', 'scrn_definition.xlsx')),
+                         ['画面一覧', 'ロジックコントローラ', '設定', '差し込み要素', '記入方法'])
 
     def test_template_base64_is_identical(self):
         b64 = self.ws.path('input', 'scrn_definition_base64.txt').read_bytes()
@@ -36,12 +37,12 @@ class GenerateTest(unittest.TestCase):
     def test_init_does_not_overwrite(self):
         code, out = self.ws.tool('init')
         self.assertEqual(code, 0, out)
-        self.assertNotIn('作成しました: input\\scrn_definition.xlsx', out)
+        self.assertNotIn('作成しました: ' + os.path.join('input', 'scrn_definition.xlsx'), out)
 
     def test_generate_from_xlsx_and_csv_are_same(self):
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_x')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-o', 'out_x')
         self.assertEqual(code, 0, out)
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.csv', '-o', 'out_c')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-o', 'out_c')
         self.assertEqual(code, 0, out)
         a = jmx_elements(self.ws.path('out_x', 'scrn_test.jmx'))
         b = jmx_elements(self.ws.path('out_c', 'scrn_test.jmx'))
@@ -57,7 +58,7 @@ class GenerateTest(unittest.TestCase):
         self.assertNotIn(b'[int]$MaxAttempts', generated)
 
     def test_generated_structure(self):
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_s')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-o', 'out_s')
         self.assertEqual(code, 0, out)
         els = jmx_elements(self.ws.path('out_s', 'scrn_test.jmx'))
         tcs = [n for t, n, e in els if t == 'TransactionController']
@@ -140,7 +141,7 @@ class GenerateTest(unittest.TestCase):
         elements.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
         set_elements(elements, {'cookie_manager': ('', 'OFF'), 'cache_manager': ('', 'DISABLE'), 'embedded_resources': ('', 'OFF'),
                                 'debug_sampler': ('', 'ON')})
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-e', 'input\\el_off.csv', '-o', 'out_off')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-e', 'input/el_off.csv', '-o', 'out_off')
         self.assertEqual(code, 0, out)
         self.assertIn('[WARN]', out)
         self.assertIn('クッキー管理', out)
@@ -156,7 +157,7 @@ class GenerateTest(unittest.TestCase):
         elements = self.ws.path('input', 'el_cls.csv')
         elements.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
         set_elements(elements, {'cache_manager': ('必須', 'ON')})
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-e', 'input\\el_cls.csv', '-o', 'out_cls')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-e', 'input/el_cls.csv', '-o', 'out_cls')
         self.assertEqual(code, 0, out)
         names = [n for t, n, e in jmx_elements(self.ws.path('out_cls', 'scrn_test.jmx')) if t == 'CacheManager']
         self.assertTrue(names and names[0].startswith('[必須]'), names)
@@ -165,7 +166,7 @@ class GenerateTest(unittest.TestCase):
         settings = self.ws.path('input', 'once_settings.csv')
         settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
         set_settings(settings, {'login_mode': 'once'})
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.csv', '-s', 'input\\once_settings.csv', '-o', 'out_once')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', 'input/once_settings.csv', '-o', 'out_once')
         self.assertEqual(code, 0, out)
         els = jmx_elements(self.ws.path('out_once', 'scrn_test.jmx'))
         self.assertIn('IfController', {t for t, n, e in els})
@@ -183,7 +184,7 @@ class GenerateTest(unittest.TestCase):
              '送信形式': 'multipart', '送信データ': 'comment=テスト\nupfile=@data/sample.pdf\nimg=@C:\\work\\a.bin;type=image/png'}])
         (self.ws.path('input', 'upload_settings.csv')).write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
         (self.ws.path('input', 'upload_elements.csv')).write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
-        code, out = self.ws.tool('generate', '-i', 'input\\upload.csv', '-o', 'out_up')
+        code, out = self.ws.tool('generate', '-i', 'input/upload.csv', '-o', 'out_up')
         self.assertEqual(code, 0, out)
         root = ET.parse(str(self.ws.path('out_up', 'scrn_test.jmx'))).getroot()
         files = []
@@ -274,8 +275,9 @@ class GenerateTest(unittest.TestCase):
         params, _ = self.session_params(self.generate_with('sess_pipe', {'session_login_url': '.*(login|signin).*'})[0])
         self.assertIn(r'.*(login\|signin).*', params)
 
+    @unittest.skipUnless(IS_WINDOWS, 'Windows cmd.exe test')
     def test_gui_batch_windows_scale(self):
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_scale')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-o', 'out_scale')
         self.assertEqual(code, 0, out)
         folder = self.ws.path('out_scale')
         bat = folder / 'scrn_test_gui.bat'
@@ -306,9 +308,9 @@ class GenerateTest(unittest.TestCase):
                 self.assertIn(b'-JTHREADS=2', p.stdout)
 
     def test_gui_dry_run(self):
-        code, out = self.ws.tool('generate', '-i', 'input\\scrn_definition.xlsx', '-o', 'out_g')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-o', 'out_g')
         self.assertEqual(code, 0, out)
-        code, out = self.ws.tool('gui', '-t', 'out_g\\scrn_test.jmx', '-Prop', 'THREADS=1,LOOPS=1', '-DryRun')
+        code, out = self.ws.tool('gui', '-t', 'out_g/scrn_test.jmx', '-Prop', 'THREADS=1,LOOPS=1', '-DryRun')
         if 'JMeter' in out and code != 0:
             self.skipTest('JMeter is not installed: ' + out[-200:])
         self.assertEqual(code, 0, out)
@@ -320,9 +322,254 @@ class GenerateTest(unittest.TestCase):
     def test_invalid_input_reports_error(self):
         csv_path = self.ws.path('input', 'empty.csv')
         csv_path.write_text('No,メソッド,URL\r\n#1,GET,/x\r\n', encoding='utf-8-sig')
-        code, out = self.ws.tool('generate', '-i', 'input\\empty.csv', '-o', 'out_e')
+        code, out = self.ws.tool('generate', '-i', 'input/empty.csv', '-o', 'out_e')
         self.assertEqual(code, 1, out)
         self.assertIn('有効な画面の定義が 1 行もありません', out)
+
+    @staticmethod
+    def element_children_map(root):
+        """Maps (tag, testname) -> (element, child_hashTree) for every test element with testname."""
+        out = {}
+        for tree in root.iter('hashTree'):
+            kids = list(tree)
+            for i in range(0, len(kids) - 1, 2):
+                el, sub = kids[i], kids[i + 1]
+                if el.get('testname') is not None and sub.tag == 'hashTree':
+                    out[(el.tag, el.get('testname'))] = (el, sub)
+        return out
+
+    @staticmethod
+    def udv_map(root):
+        return {e.findtext("stringProp[@name='Argument.name']"): e.findtext("stringProp[@name='Argument.value']")
+                for e in root.iter('elementProp') if e.get('elementType') == 'Argument'
+                and e.find("stringProp[@name='Argument.name']") is not None}
+
+    def test_logic_controllers_all_15_types_and_props(self):
+        csv_path = self.ws.path('input', 'all15.csv')
+        ctrl_path = self.ws.path('input', 'all15_controllers.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'C_LOOP', 'コントローラ種別': 'ループ', 'コントローラ名': '全種ループ', '設定値': '4', 'オプション': 'prop=MY_LOOPS'},
+            {'コントローラID': 'C_IF', 'コントローラ種別': '条件', 'コントローラ名': '全種IF', '設定値': '${__jexl3("${FLAG}" == "1")}', 'オプション': 'use_expression=true;evaluate_all=true'},
+            {'コントローラID': 'C_WHILE', 'コントローラ種別': 'while', 'コントローラ名': '全種While', '設定値': '${__jexl3("${DONE}" != "Y")}'},
+            {'コントローラID': 'C_FOREACH', 'コントローラ種別': 'foreach', 'コントローラ名': '全種ForEach', '設定値': 'ITEM->CUR_ITEM', 'オプション': 'separator=true;start_index=0;end_index=5'},
+            {'コントローラID': 'C_ONCE', 'コントローラ種別': 'once', 'コントローラ名': '全種OnceOnly'},
+            {'コントローラID': 'C_SIMPLE', 'コントローラ種別': 'simple', 'コントローラ名': '全種Simple'},
+            {'コントローラID': 'C_THRU', 'コントローラ種別': 'throughput', 'コントローラ名': '全種Throughput', '設定値': '25%', 'オプション': 'per_thread=true;prop=DETAIL_RATE'},
+            {'コントローラID': 'C_SWITCH', 'コントローラ種別': 'switch', 'コントローラ名': '全種Switch', '設定値': '0', 'オプション': 'prop=SW_VAL'},
+            {'コントローラID': 'C_RAND', 'コントローラ種別': 'random', 'コントローラ名': '全種Random', 'オプション': 'ignore_sub_controllers=true'},
+            {'コントローラID': 'C_RORDER', 'コントローラ種別': 'random_order', 'コントローラ名': '全種RandomOrder'},
+            {'コントローラID': 'C_INTER', 'コントローラ種別': 'interleave', 'コントローラ名': '全種Interleave', 'オプション': 'across_threads=true;ignore_sub_controllers=false'},
+            {'コントローラID': 'C_RUN', 'コントローラ種別': 'runtime', 'コントローラ名': '全種Runtime', '設定値': '45', 'オプション': 'prop=RUN_SEC'},
+            {'コントローラID': 'C_CRIT', 'コントローラ種別': 'critical', 'コントローラ名': '全種Critical', '設定値': 'order_lock'},
+            {'コントローラID': 'C_TX', 'コントローラ種別': 'transaction', 'コントローラ名': '全種Tx', 'オプション': 'parent=true;include_timers=true'},
+            {'コントローラID': 'C_INC', 'コントローラ種別': 'include', 'コントローラ名': '全種Include', '設定値': 'fragments/common.jmx'},
+        ])
+        rows = []
+        for idx, cid in enumerate(['C_LOOP', 'C_IF', 'C_WHILE', 'C_FOREACH', 'C_ONCE', 'C_SIMPLE', 'C_THRU',
+                                   'C_SWITCH', 'C_RAND', 'C_RORDER', 'C_INTER', 'C_RUN', 'C_CRIT', 'C_TX'], 1):
+            rows.append({'No': f'20_{idx}', '画面ID': f'SC{idx:02d}', '画面名': f'試験{idx}', '操作': '実行',
+                         'コントローラ': cid, 'メソッド': 'GET', 'URL': f'/p{idx}', '思考時間(ms)': '0'})
+        rows.append({'No': '20_15', 'コントローラ': 'C_INC', 'URL': ''})
+        add_rows_before(csv_path, '/logout', rows)
+        code, out = self.ws.tool('generate', '-i', 'input/all15.csv', '-c', 'input/all15_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_all15')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_all15', 'scrn_test.jmx'))).getroot()
+        emap = self.element_children_map(root)
+        udv = self.udv_map(root)
+        self.assertEqual(udv.get('MY_LOOPS'), '${__P(MY_LOOPS,4)}')
+        self.assertEqual(udv.get('DETAIL_RATE'), '${__P(DETAIL_RATE,25)}')
+        self.assertEqual(udv.get('SW_VAL'), '${__P(SW_VAL,0)}')
+        self.assertEqual(udv.get('RUN_SEC'), '${__P(RUN_SEC,45)}')
+
+        el_loop, _ = emap[('LoopController', '全種ループ')]
+        self.assertEqual(el_loop.findtext("boolProp[@name='LoopController.continue_forever']"), 'true')
+        self.assertEqual(el_loop.findtext("stringProp[@name='LoopController.loops']"), '${MY_LOOPS}')
+        el_if, _ = emap[('IfController', '全種IF')]
+        self.assertEqual(el_if.findtext("boolProp[@name='IfController.useExpression']"), 'true')
+        self.assertEqual(el_if.findtext("boolProp[@name='IfController.evaluateAll']"), 'true')
+        el_while, _ = emap[('WhileController', '全種While')]
+        self.assertIn('DONE', el_while.findtext("stringProp[@name='WhileController.condition']"))
+        el_fe, _ = emap[('ForeachController', '全種ForEach')]
+        self.assertEqual(el_fe.findtext("stringProp[@name='ForeachController.inputVal']"), 'ITEM')
+        self.assertEqual(el_fe.findtext("stringProp[@name='ForeachController.returnVal']"), 'CUR_ITEM')
+        self.assertEqual(el_fe.findtext("boolProp[@name='ForeachController.useSeparator']"), 'true')
+        self.assertEqual(el_fe.findtext("stringProp[@name='ForeachController.startIndex']"), '0')
+        self.assertEqual(el_fe.findtext("stringProp[@name='ForeachController.endIndex']"), '5')
+        self.assertIn(('OnceOnlyController', '全種OnceOnly'), emap)
+        self.assertIn(('GenericController', '全種Simple'), emap)
+        el_thru, _ = emap[('ThroughputController', '全種Throughput')]
+        self.assertEqual(el_thru.findtext("intProp[@name='ThroughputController.style']"), '1')
+        self.assertEqual(el_thru.findtext("boolProp[@name='ThroughputController.perThread']"), 'true')
+        self.assertEqual(el_thru.findtext("stringProp[@name='ThroughputController.percentThroughput']"), '${DETAIL_RATE}')
+        el_sw, _ = emap[('SwitchController', '全種Switch')]
+        self.assertEqual(el_sw.findtext("stringProp[@name='SwitchController.value']"), '${SW_VAL}')
+        el_rand, _ = emap[('RandomController', '全種Random')]
+        self.assertEqual(el_rand.findtext("intProp[@name='InterleaveControl.style']"), '0')
+        self.assertIn(('RandomOrderController', '全種RandomOrder'), emap)
+        el_inter, _ = emap[('InterleaveControl', '全種Interleave')]
+        self.assertEqual(el_inter.findtext("intProp[@name='InterleaveControl.style']"), '1')
+        self.assertEqual(el_inter.findtext("boolProp[@name='InterleaveControl.accrossThreads']"), 'true')
+        el_run, _ = emap[('RunTime', '全種Runtime')]
+        self.assertEqual(el_run.findtext("stringProp[@name='RunTime.seconds']"), '${RUN_SEC}')
+        el_crit, _ = emap[('CriticalSectionController', '全種Critical')]
+        self.assertEqual(el_crit.findtext("stringProp[@name='CriticalSectionController.lockName']"), 'order_lock')
+        el_tx, _ = emap[('TransactionController', '全種Tx')]
+        self.assertEqual(el_tx.findtext("boolProp[@name='TransactionController.parent']"), 'true')
+        self.assertEqual(el_tx.findtext("boolProp[@name='TransactionController.includeTimers']"), 'true')
+        el_inc, _ = emap[('IncludeController', '全種Include')]
+        self.assertEqual(el_inc.findtext("stringProp[@name='IncludeController.includepath']"), 'fragments/common.jmx')
+        guide = self.ws.path('out_all15', 'scrn_test_gui_guide.txt').read_text(encoding='utf-8-sig')
+        self.assertIn('全種ループ', guide)
+        self.assertIn('全種Include', guide)
+
+    def test_logic_controllers_nesting_inline_and_cycle_warning(self):
+        csv_path = self.ws.path('input', 'nest.csv')
+        ctrl_path = self.ws.path('input', 'nest_controllers.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'OUTER', 'コントローラ種別': 'loop', 'コントローラ名': '外側ループ', '設定値': '3'},
+            {'コントローラID': 'INNER', '親コントローラID': 'OUTER', 'コントローラ種別': 'if', 'コントローラ名': '内側IF',
+             '設定値': '${__jexl3("${ITEM_ID}" != "NOT_FOUND")}'},
+            {'コントローラID': 'CYC1', '親コントローラID': 'CYC2', 'コントローラ種別': 'simple', 'コントローラ名': '循環1'},
+            {'コントローラID': 'CYC2', '親コントローラID': 'CYC1', 'コントローラ種別': 'simple', 'コントローラ名': '循環2'},
+        ])
+        update_rows(csv_path, 'URL', '/search', {'コントローラ': 'OUTER'})
+        update_rows(csv_path, 'URL', '/detail?id=${ITEM_ID}', {'コントローラ': 'INNER > loop:2|インライン2回'})
+        add_rows_before(csv_path, '/logout', [
+            {'No': '9a', '画面ID': 'SC99', '画面名': '簡易', '操作': '表示', 'コントローラ': 'throughput:40% > once',
+             'メソッド': 'GET', 'URL': '/search', '思考時間(ms)': '0'}
+        ])
+        code, out = self.ws.tool('generate', '-i', 'input/nest.csv', '-c', 'input/nest_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_nest')
+        self.assertEqual(code, 0, out)
+        self.assertIn('[WARN]', out)
+        self.assertIn('循環', out)
+        root = ET.parse(str(self.ws.path('out_nest', 'scrn_test.jmx'))).getroot()
+        emap = self.element_children_map(root)
+        _, outer_tree = emap[('LoopController', '外側ループ')]
+        # INNER is directly inside OUTER's hashTree
+        self.assertIn('内側IF', [e.get('testname') for e in outer_tree if e.tag == 'IfController'])
+        _, inner_tree = emap[('IfController', '内側IF')]
+        # Inline loop is nested inside INNER
+        self.assertIn('インライン2回', [e.get('testname') for e in inner_tree if e.tag == 'LoopController'])
+        # Inline shorthand throughput:40% > once generated
+        thru_nodes = [el for (tag, _), (el, _) in emap.items() if tag == 'ThroughputController']
+        self.assertEqual(len(thru_nodes), 1)
+        self.assertEqual(thru_nodes[0].findtext("stringProp[@name='ThroughputController.percentThroughput']"), '40')
+
+    def test_logic_controllers_request_scope_and_random_branch_wrapping(self):
+        csv_path = self.ws.path('input', 'scope.csv')
+        ctrl_path = self.ws.path('input', 'scope_controllers.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'REQ_LOOP', 'コントローラ種別': 'loop', 'コントローラ名': 'Ajaxポーリング3回',
+             '設定値': '3', '適用単位': 'リクエスト'},
+            {'コントローラID': 'RAND_NAV', 'コントローラ種別': 'random', 'コントローラ名': 'ランダム遷移'},
+        ])
+        update_rows(csv_path, 'URL', '/api/notice', {'コントローラ': 'REQ_LOOP'})
+        update_rows(csv_path, 'URL', '/search', {'コントローラ': 'RAND_NAV', '思考時間(ms)': '2000'})
+        update_rows(csv_path, 'URL', '/detail?id=${ITEM_ID}', {'コントローラ': 'RAND_NAV', '思考時間(ms)': '1500'})
+        code, out = self.ws.tool('generate', '-i', 'input/scope.csv', '-c', 'input/scope_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_scope')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_scope', 'scrn_test.jmx'))).getroot()
+        emap = self.element_children_map(root)
+        # Request-scoped LoopController is INSIDE the Login TransactionController
+        login_tx_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                             if tag == 'TransactionController' and 'ログインボタン押下' in name)
+        self.assertIn('Ajaxポーリング3回', [e.get('testname') for e in login_tx_tree if e.tag == 'LoopController'])
+        # Under RandomController, screen operations with think time are wrapped in GenericController (not loose TestAction!)
+        _, rand_tree = emap[('RandomController', 'ランダム遷移')]
+        direct_tags = [e.tag for e in rand_tree if e.tag != 'hashTree']
+        self.assertNotIn('TestAction', direct_tags, 'ThinkTime must not be an independent branch of RandomController')
+        self.assertTrue(all(t == 'GenericController' for t in direct_tags), direct_tags)
+        self.assertEqual(len(direct_tags), 3)  # S03(GET /search), S04(POST /search), S05(GET /detail)
+
+    def test_logic_controllers_off_and_warnings(self):
+        csv_path = self.ws.path('input', 'warn.csv')
+        ctrl_path = self.ws.path('input', 'warn_controllers.csv')
+        el_path = self.ws.path('input', 'warn_elements.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        el_path.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'UNUSED', 'コントローラ種別': 'loop', 'コントローラ名': '未使用ループ', '設定値': '2'},
+            {'コントローラID': 'CROSS', 'コントローラ種別': 'loop', 'コントローラ名': '区分跨ぎ', '設定値': '2'},
+            {'コントローラID': 'DUP_TX', 'コントローラ種別': 'transaction', 'コントローラ名': '重複トランザクション'},
+        ])
+        update_rows(csv_path, 'URL', '/login', {'コントローラ': 'CROSS'})
+        update_rows(csv_path, 'URL', '/search', {'コントローラ': 'CROSS'})
+        update_rows(csv_path, 'URL', '/detail?id=${ITEM_ID}', {'コントローラ': 'DUP_TX'})
+        code, out = self.ws.tool('generate', '-i', 'input/warn.csv', '-c', 'input/warn_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/warn_elements.csv', '-o', 'out_warn')
+        self.assertEqual(code, 0, out)
+        self.assertIn('UNUSED', out)
+        self.assertIn('区分跨ぎ', out)
+        self.assertIn('またいで', out)
+        self.assertIn('DUP_TX', out)
+        # Turning logic_controller OFF removes all user-defined controllers cleanly
+        set_elements(el_path, {'logic_controller': ('', 'OFF')})
+        code, out = self.ws.tool('generate', '-i', 'input/warn.csv', '-c', 'input/warn_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/warn_elements.csv', '-o', 'out_lc_off')
+        self.assertEqual(code, 0, out)
+        names = [n for _, n, _ in jmx_elements(self.ws.path('out_lc_off', 'scrn_test.jmx'))]
+        for cname in ['未使用ループ', '区分跨ぎ', '重複トランザクション']:
+            self.assertNotIn(cname, names)
+
+    def test_extractor_match_number_and_thread_group_options(self):
+        csv_path = self.ws.path('input', 'ext.csv')
+        settings_path = self.ws.path('input', 'ext_settings.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        settings_path.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        update_rows(csv_path, 'メソッド', 'POST', {})  # no-op check
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        for r in rows[2:]:
+            if r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                r[idx['正規表現抽出']] = 'ITEM_ID[-1]=/detail\\?id=([0-9]+)\nSECOND[2]=id=([0-9]+)'
+                r[idx['CSS抽出']] = 'LINKS[*]=a@href'
+            if r[idx['URL']] == '/api/notice':
+                r[idx['JSON抽出']] = 'ANY_CNT[0]=$.count'
+        write_csv(csv_path, rows)
+        set_settings(settings_path, {
+            'startup_delay': '15',
+            'same_user_on_next_iteration': 'false',
+            'delay_thread_creation': 'true',
+        })
+        code, out = self.ws.tool('generate', '-i', 'input/ext.csv', '-s', 'input/ext_settings.csv',
+                                 '-e', 'input/scrn_definition_elements.csv', '-o', 'out_ext')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_ext', 'scrn_test.jmx'))).getroot()
+        rx = {e.findtext("stringProp[@name='RegexExtractor.refname']"): e.findtext("stringProp[@name='RegexExtractor.match_number']")
+              for e in root.iter('RegexExtractor')}
+        self.assertEqual(rx.get('ITEM_ID'), '-1')
+        self.assertEqual(rx.get('SECOND'), '2')
+        css = {e.findtext("stringProp[@name='HtmlExtractor.refname']"): e.findtext("stringProp[@name='HtmlExtractor.match_number']")
+               for e in root.iter('HtmlExtractor')}
+        self.assertEqual(css.get('LINKS'), '-1')
+        js = {e.findtext("stringProp[@name='JSONPostProcessor.referenceNames']"): e.findtext("stringProp[@name='JSONPostProcessor.match_numbers']")
+              for e in root.iter('JSONPostProcessor')}
+        self.assertEqual(js.get('ANY_CNT'), '0')
+        udv = self.udv_map(root)
+        self.assertEqual(udv.get('STARTUP_DELAY'), '${__P(STARTUP_DELAY,15)}')
+        tg = root.find('.//ThreadGroup')
+        self.assertEqual(tg.findtext("boolProp[@name='ThreadGroup.scheduler']"), 'true')
+        self.assertEqual(tg.findtext("stringProp[@name='ThreadGroup.delay']"), '${STARTUP_DELAY}')
+        self.assertEqual(tg.findtext("boolProp[@name='ThreadGroup.same_user_on_next_iteration']"), 'false')
+        self.assertEqual(tg.findtext("boolProp[@name='ThreadGroup.delayedStart']"), 'true')
+
+    def test_legacy_csv_without_controller_column_still_generates(self):
+        rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
+        col_i = rows[0].index('コントローラ')
+        legacy_rows = [r[:col_i] + r[col_i + 1:] for r in rows]
+        legacy_csv = self.ws.path('input', 'legacy.csv')
+        write_csv(legacy_csv, legacy_rows)
+        code, out = self.ws.tool('generate', '-i', 'input/legacy.csv', '-s', 'input/scrn_definition_settings.csv',
+                                 '-e', 'input/scrn_definition_elements.csv', '-o', 'out_legacy')
+        self.assertEqual(code, 0, out)
+        reqs = [n for t, n, _ in jmx_elements(self.ws.path('out_legacy', 'scrn_test.jmx')) if t == 'HTTPSamplerProxy']
+        self.assertEqual(len(reqs), 7)
 
 
 if __name__ == '__main__':
