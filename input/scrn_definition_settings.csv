@@ -9,12 +9,15 @@ threads,スレッド数（同時ユーザー数）,5,5,同時に画面を操作�
 ramp_up,ランプアップ(秒),10,10,全スレッドが動き始めるまでの秒数（この秒数をかけて少しずつ開始）。共通変数 RAMP_UP（-JRAMP_UP）
 loops,ループ回数,-1,-1,各スレッドが画面一覧を繰り返す回数。-1 = 無限（GUI の停止ボタンで止めるまで繰り返す）。1 にすると 1 回だけ通して動作確認できます。共通変数 LOOPS（-JLOOPS）
 duration,実行時間(秒),,（空欄）,指定するとスケジューラを有効にし、この秒数で自動的に終了します（空欄 = 停止ボタンで止めるまで）。共通変数 DURATION（-JDURATION）
+startup_delay,開始遅延(秒),,（空欄）,スレッドグループの開始を遅らせる秒数（指定するとスケジューラを有効化します。空欄 = すぐ開始）。共通変数 STARTUP_DELAY（-JSTARTUP_DELAY）
+same_user_on_next_iteration,反復ごとに同一ユーザー扱い,true,true,true = スレッドグループの各ループを同一ユーザーとして扱う（既定）/ false = 反復ごとに別ユーザーとして扱う（JMeter 5.6.3 の Thread Group 設定）
+delay_thread_creation,必要時までスレッド作成を遅延,false,false,true = スレッドを必要になるまで作成しない（Delay Thread creation until needed。ランプアップが長い大規模試験で初期メモリ消費を抑えます）
 on_sample_error,エラー時の動作,continue,continue,リクエストが失敗したときの動作。continue = 続行 / startnextloop = 次のループへ / stopthread = スレッド停止 / stoptest = テスト停止 / stoptestnow = 即時停止（ログイン失敗・セッション切れは下の login_failure_action / session_expired_action で別に指定します）
 throughput_per_min,目標スループット(件/分),60,60,差し込み要素 throughput_timer（スループット制御）の目標値（全スレッドのリクエストの合計。-JTHROUGHPUT）
 #■ ログイン・セッション,,,,
 login_mode,ログイン方式,each,each,each = 毎回ログイン（1 回の反復 = ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して新しいセッションにする）/ once = 初回のみログイン（スレッドごとに最初の 1 回だけログインし、業務の画面を繰り返す。セッション切れを検出したら次の反復でログインし直す。ログアウトの行は無効で生成）
 login_failure_action,ログイン失敗時の動作,next_iteration,next_iteration,処理区分「ログイン」のリクエストが 1 件でも失敗したとき。next_iteration = 業務の画面を飛ばして次の反復へ（次の反復でログインし直す）/ continue = そのまま業務の画面へ / stop_thread = スレッドを停止
-session_login_url,ログイン画面のURL,,（空欄）,業務の画面の応答の最終 URL（リダイレクト後）がこの画面ならセッション切れとします。「/」で始めるとパスの一致（例: /login）、それ以外は URL に対する正規表現（例: /login\?.*timeout）。空欄 = 処理区分「ログイン」の最初の GET の行のパス
+session_login_url,ログイン画面のURL,,（空欄）,業務の画面の応答の最終 URL（リダイレクト後）がこの画面ならセッション切れとします。「/」で始まり、記号 \ * ( ) [ ] { } | ^ $ を含まない値はパスの完全一致（例: /login、/login.html。? より後ろは無視）、それ以外は URL に対する正規表現（例: /login\?.*timeout、.*(login|signin).*）。空欄 = 処理区分「ログイン」の最初の GET の行のパス
 session_expired_texts,セッション切れの文言,"セッションがタイムアウト,セッションの有効期限が切れ","セッションがタイムアウト,セッションの有効期限が切れ","業務の画面の応答にこの文言のどれかが含まれていればセッション切れとします（カンマ区切り。文字としてのカンマは \,）。空欄 = 文言では判定しない"
 session_expired_action,セッション切れ時の動作,next_iteration,next_iteration,next_iteration = 失敗として記録し、この反復の残りの画面を飛ばして次の反復へ（初回のみログインはログインし直す）/ fail = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止
 cookie_clear_each_iteration,反復ごとにクッキーを消す,auto,auto,auto = ログイン方式 each は消す（毎回新しいセッション）・once は消さない（セッションを続ける）/ true = 消す / false = 消さない。キャッシュ管理も同じ

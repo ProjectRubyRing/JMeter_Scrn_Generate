@@ -30,25 +30,27 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 
 | パス | 内容 |
 |---|---|
-| `jmeter_scrn_tool.ps1` / `.bat` | 画面テスト用 JMX の生成ツール（init / generate / gui / manual） |
+| `jmeter_scrn_tool.ps1` / `.bat` | 画面テスト用 JMX の生成ツール（init / generate / gui / manual / controller-guide） |
 | `jmeter_report.ps1` / `.bat` | 実行結果から画面テストの Excel レポートを作成するスクリプト |
 | `jmeter_base64_decode.ps1` / `.bat` | `xlsx名_base64.txt` から xlsx を復元するスクリプト（ASCII のみで記述。PowerShell 5.1） |
 | `jmeter_csv_editor.ps1` / `.bat` | テストデータの CSV を、JMeter が読める形かを確かめながら編集するツール |
-| `input/scrn_definition.xlsx` | 入力テンプレート（「画面一覧」「設定」「差し込み要素」「記入方法」シート）と同じ内容の `_base64.txt` |
-| `input/scrn_definition.csv` / `_settings.csv` / `_elements.csv` | 入力テンプレート（CSV 版：画面一覧・設定・差し込み要素） |
+| `input/scrn_definition.xlsx` | 入力テンプレート（「画面一覧」「ロジックコントローラ」「設定」「差し込み要素」「記入方法」シート）と同じ内容の `_base64.txt` |
+| `input/scrn_definition.csv` / `_controllers.csv` / `_settings.csv` / `_elements.csv` | 入力テンプレート（CSV 版：画面一覧・ロジックコントローラ・設定・差し込み要素） |
 | `output/scrn_test.jmx` | テンプレートの記入例から生成した JMX（サンプル） |
 | `output/scrn_test_gui.bat` / `scrn_test_gui_guide.txt` | GUI で開くバッチ / GUI での実行手順（サンプル） |
 | `output/data/users.csv` | テストデータ（ログインユーザー）のサンプル |
 | `output/warmup/` | JMeter の前に接続先の名前解決・接続を確かめるウォームアップ |
 | `warmup/` | ウォームアップのスクリプトの元のファイルと説明 |
 | `docs/JMeter_Scrn_Usage_Guide.xlsx` | 利用方法（`jmeter_scrn_tool.bat manual` で出力）と同じ内容の `_base64.txt` |
+| `docs/JMeter_Manual_Controller_Guide.xlsx` | 自動生成 JMX に手動で独自コントローラを追加する詳細手順書（`jmeter_scrn_tool.bat controller-guide` / `manual` で出力）と同じ内容の `_base64.txt` |
 | `docs/JMeter_Report_Metrics_Guide.xlsx` | Excel レポートの指標の説明書（`jmeter_report.bat -Guide` で出力）と同じ内容の `_base64.txt` |
 | `tests/` | テスト（Python。検証用の Web アプリで生成から JMeter の実行・レポートまでを確認） |
 
 ## 画面定義（scrn_definition.xlsx）
 
-- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・種別（画面 / Ajax）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出・思考時間などを指定できます。
-- **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
+- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・思考時間などを指定できます。
+- **ロジックコントローラ**: Loop / If / While / ForEach / Once Only / Simple / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Transaction / Include の各ロジックコントローラを定義します。「親コントローラID」による入れ子（ネスト）、`prop=変数名` による共通変数 / `-J` 連携、画面操作単位 / リクエスト単位の切替に対応しています。自動生成 JMX に手動で独自コントローラを追加する手順は [docs/JMeter_Manual_Controller_Guide.xlsx](docs/JMeter_Manual_Controller_Guide.xlsx)（Base64: `docs/JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
+- **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・開始遅延・同一ユーザー扱い・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
 - **差し込み要素**: 画面テストの要素を 1 行ずつ、区分（**必須** / **任意**）と差し込み（**ON** / **OFF** / **DISABLE**）で付け外しします。必須の要素を OFF / DISABLE にすると、generate が影響を警告します。
 
 | 主な差し込み要素 | 既定 | 内容 |
@@ -57,6 +59,7 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 | token_carry（トークン自動引継ぎ） | 必須・ON | CSRF トークン・ViewState などの hidden 項目を画面から取り出し、次のフォームの送信に自動で付ける |
 | session_check（セッション切れ検出） | 必須・ON | ログイン画面に戻された応答・タイムアウトの文言を検出して記録（once はログインし直す） |
 | login_control（ログイン制御） | 必須・ON | ログイン方式に合わせてログインの行を実行し、失敗したら業務の画面を飛ばす |
+| logic_controller（ロジックコントローラ） | 任意・ON | 「ロジックコントローラ」シートと画面一覧の「コントローラ」列で定義した Loop / If / While / ForEach 等のロジックコントローラを生成する |
 | transaction（画面操作の計測） | 必須・ON | 画面操作ごとの応答時間を計測 |
 | screen_assertion（画面検証） | 必須・ON | 期待ステータス・画面検証文字列・エラー検出文字列・応答時間上限で正しい画面かを確かめる |
 | think_time（思考時間） | 任意・ON | 画面操作の後に、利用者が画面を見て次の操作をするまでの時間を待つ |
@@ -65,7 +68,7 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 | summary_report / aggregate_report / response_time_graph / view_results_tree | 必須・ON / 任意・ON | GUI での監視（集計レポート・統計レポート・応答時間グラフ・結果ツリー） |
 | jtl_writer / error_writer / result_log / setup_teardown | 必須・ON / 任意・ON | 結果ファイル（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し） |
 
-全項目は利用方法の「4.入力項目_画面一覧」「5.入力項目_設定」「6.差し込み要素」を参照してください。
+全項目は利用方法の「4.入力項目_画面一覧」「5.入力項目_設定」「6.差し込み要素」「17.ロジックコントローラ」を参照してください。
 
 ログインの成否は、連続する「ログイン」区間の有効な HTTP リクエストすべてで判定します。ログイン直後の画面を返す行に「画面検証文字列」を指定してください。後続の Ajax が成功しても、認証の失敗は残ります。
 

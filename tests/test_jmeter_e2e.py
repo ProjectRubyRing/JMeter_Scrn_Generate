@@ -11,8 +11,9 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from support import (REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter, newest_result_dir,
-                     read_csv, read_run_info, run_jmeter, run_ps, set_settings, write_csv, xlsx_sheets, xlsx_text)
+from support import (IS_WINDOWS, REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
+                     newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_settings, update_rows,
+                     write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
 JMETER = find_jmeter()
 FAST = ['THINK_TIME_RATE=0', 'RAMP_UP=1']
@@ -35,12 +36,12 @@ class JMeterE2ETest(unittest.TestCase):
         cls.mock.__enter__()
         settings = cls.ws.path('input', 'scrn_definition_settings.csv')
         set_settings(settings, {'base_url': cls.mock.url()})
-        code, out = cls.ws.tool('generate', '-i', 'input\\scrn_definition.csv', '-o', 'output')
+        code, out = cls.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-o', 'output')
         assert code == 0, out
         once = cls.ws.path('input', 'once_settings.csv')
         once.write_bytes(settings.read_bytes())
         set_settings(once, {'login_mode': 'once'})
-        code, out = cls.ws.tool('generate', '-i', 'input\\scrn_definition.csv', '-s', 'input\\once_settings.csv', '-o', 'output',
+        code, out = cls.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', 'input/once_settings.csv', '-o', 'output',
                                 '-n', 'scrn_once.jmx')
         assert code == 0, out
         cls.ws.path('output', 'data', 'sample.txt').write_text('hello upload\r\n', encoding='utf-8')
@@ -204,8 +205,9 @@ assert values.CSRF_TOKEN == 'new'
         """LOOPS=-1 (infinite) is stopped like the GUI: the end-of-test processing still writes run_info.txt and jmeter.log."""
         with MockWebApp() as m:
             time.sleep(1.1)
-            args = ['cmd', '/c', str(JMETER), '-n', '-t', self.jmx.name, '-j', 'shutdown_run.log', '-JTHREADS=1', '-JLOOPS=-1',
-                    '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0']
+            prefix = ['cmd', '/c', str(JMETER)] if IS_WINDOWS else [str(JMETER)]
+            args = prefix + ['-n', '-t', self.jmx.name, '-j', 'shutdown_run.log', '-JTHREADS=1', '-JLOOPS=-1',
+                             '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0']
             proc = subprocess.Popen(args, cwd=str(self.out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 started = time.time()
@@ -216,8 +218,9 @@ assert values.CSRF_TOKEN == 'new'
                     if jtl and jtl.is_file() and jtl.stat().st_size > 3000 and m.stats().get('login_ok', 0) >= 2:
                         break
                     time.sleep(0.5)
-                shutdown = Path(JMETER).with_name('shutdown.cmd')
-                subprocess.run(['cmd', '/c', str(shutdown)], capture_output=True, timeout=60)
+                shutdown = Path(JMETER).with_name('shutdown.cmd' if IS_WINDOWS else 'shutdown.sh')
+                sd_args = ['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]
+                subprocess.run(sd_args, capture_output=True, timeout=60)
                 out, _ = proc.communicate(timeout=120)
             finally:
                 if proc.poll() is None:
@@ -232,6 +235,127 @@ assert values.CSRF_TOKEN == 'new'
         self.assertIn('Shutdown', (d / 'jmeter.log').read_text(encoding='utf-8'))
         x, out = self.report(d, 'shutdown')
         self.assertIn('予定どおりの終了', xlsx_text(x))
+
+    def _base_def_without_upload(self, name):
+        """Returns a clean copy of the initial 7-request definition CSV (without upload rows)."""
+        src = read_csv(self.ws.path('input', 'scrn_definition.csv'))
+        idx_sc = src[0].index('画面ID')
+        clean = [r for i, r in enumerate(src) if i < 2 or r[idx_sc] != 'SC05']
+        p = self.ws.path('input', name + '.csv')
+        write_csv(p, clean)
+        return p
+
+    def test_6_loop_prop_override_nested_if_and_once_only(self):
+        csv_path = self._base_def_without_upload('ctrl_loop')
+        ctrl_path = self.ws.path('input', 'ctrl_loop_controllers.csv')
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'LC_ONCE', 'コントローラ種別': 'once', 'コントローラ名': '初回のみ検索画面'},
+            {'コントローラID': 'LC_LOOP', 'コントローラ種別': 'loop', 'コントローラ名': '検索〜詳細ループ',
+             '設定値': '2', 'オプション': 'prop=SEARCH_LOOPS'},
+            {'コントローラID': 'LC_IF', '親コントローラID': 'LC_LOOP', 'コントローラ種別': 'if',
+             'コントローラ名': '商品ID取得時のみ詳細', '設定値': '${__jexl3("${ITEM_ID}" != "NOT_FOUND")}'},
+        ])
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        for r in rows[2:]:
+            if r[idx['URL']] == '/search' and r[idx['メソッド']] == 'GET':
+                r[idx['コントローラ']] = 'LC_ONCE'
+            elif r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                r[idx['コントローラ']] = 'LC_LOOP'
+            elif r[idx['URL']] == '/detail?id=${ITEM_ID}':
+                r[idx['コントローラ']] = 'LC_IF'
+        write_csv(csv_path, rows)
+        code, out = self.ws.tool('generate', '-i', 'input/ctrl_loop.csv', '-c', 'input/ctrl_loop_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'scrn_loop.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'scrn_loop.jmx', 'THREADS=1', 'LOOPS=2', 'SEARCH_LOOPS=3',
+                                 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        self.assertEqual(stats.get('login_ok', 0), 2)
+        self.assertEqual(stats.get('req GET /search', 0), 1)   # OnceOnly runs only on ThreadGroup iteration 1
+        self.assertEqual(stats.get('req POST /search', 0), 6)  # 2 TG loops * 3 SEARCH_LOOPS
+        self.assertEqual(stats.get('req GET /detail', 0), 6)   # Nested If evaluates true on every search
+        self.assertEqual(stats.get('req GET /logout', 0), 2)
+        self.assertEqual(stats.get('csrf_ng', 0), 0)
+        info = read_run_info(d)
+        self.assertEqual(info['tx_ng'], '0')
+        self.assertEqual(info['req_ng'], '0')
+        _, rep_out = self.report(d, 'ctrl_loop')
+        self.assertIn('総合判定: 合格', rep_out)
+
+    def test_7_foreach_controller_with_regex_match_all(self):
+        csv_path = self._base_def_without_upload('ctrl_foreach')
+        ctrl_path = self.ws.path('input', 'ctrl_foreach_controllers.csv')
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'LC_FE', 'コントローラ種別': 'foreach', 'コントローラ名': '全商品詳細巡回',
+             '設定値': 'ITEM_ID->CUR_ITEM_ID', 'オプション': 'separator=true'},
+        ])
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        for r in rows[2:]:
+            if r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                r[idx['正規表現抽出']] = r'ITEM_ID[-1]=/detail\?id=([0-9]+)'
+            elif r[idx['URL']] == '/detail?id=${ITEM_ID}':
+                r[idx['URL']] = '/detail?id=${CUR_ITEM_ID}'
+                r[idx['コントローラ']] = 'LC_FE'
+                r[idx['画面検証文字列']] = '<title>詳細</title>\n商品${CUR_ITEM_ID}'
+        write_csv(csv_path, rows)
+        code, out = self.ws.tool('generate', '-i', 'input/ctrl_foreach.csv', '-c', 'input/ctrl_foreach_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'scrn_foreach.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'scrn_foreach.jmx', 'THREADS=1', 'LOOPS=1', 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        self.assertEqual(stats.get('req POST /search', 0), 1)
+        self.assertEqual(stats.get('req GET /detail', 0), 2)  # Extracts both id=101 and id=102 and visits both
+        info = read_run_info(d)
+        self.assertEqual(info['tx_ng'], '0')
+        self.assertEqual(info['req_ng'], '0')
+        self.assertEqual(info['req_total'], '8')  # 7 base + 1 extra detail visit
+
+    def test_8_request_scope_loop_and_interleave_with_think_time(self):
+        csv_path = self._base_def_without_upload('ctrl_req_inter')
+        ctrl_path = self.ws.path('input', 'ctrl_req_inter_controllers.csv')
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'REQ_POLL', 'コントローラ種別': 'loop', 'コントローラ名': 'お知らせ3回取得',
+             '設定値': '3', '適用単位': 'リクエスト'},
+            {'コントローラID': 'LC_INTER', 'コントローラ種別': 'interleave', 'コントローラ名': '検索と詳細を交互実行'},
+        ])
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        kept = rows[:2]
+        for r in rows[2:]:
+            if r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                continue  # keep GET /search and GET /detail contiguous under LC_INTER
+            if r[idx['URL']] == '/api/notice':
+                r[idx['コントローラ']] = 'REQ_POLL'
+            elif r[idx['URL']] == '/search' and r[idx['メソッド']] == 'GET':
+                r[idx['コントローラ']] = 'LC_INTER'
+                r[idx['思考時間(ms)']] = '100'
+            elif r[idx['URL']] == '/detail?id=${ITEM_ID}':
+                r[idx['URL']] = '/detail?id=101'
+                r[idx['コントローラ']] = 'LC_INTER'
+                r[idx['思考時間(ms)']] = '100'
+            kept.append(r)
+        write_csv(csv_path, kept)
+        code, out = self.ws.tool('generate', '-i', 'input/ctrl_req_inter.csv', '-c', 'input/ctrl_req_inter_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'scrn_req_inter.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'scrn_req_inter.jmx', 'THREADS=1', 'LOOPS=2', 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        self.assertEqual(stats.get('req POST /login', 0), 2)
+        self.assertEqual(stats.get('req GET /api/notice', 0), 6)  # Request-scoped loop 3x * 2 TG loops
+        # InterleaveControl with ThinkTime auto-wrapped in Simple Controller executes branch 0 then branch 1
+        self.assertEqual(stats.get('req GET /search', 0), 1)
+        self.assertEqual(stats.get('req GET /detail', 0), 1)
+        info = read_run_info(d)
+        self.assertEqual(info['tx_ng'], '0')
+        self.assertEqual(info['req_ng'], '0')
 
 
 if __name__ == '__main__':

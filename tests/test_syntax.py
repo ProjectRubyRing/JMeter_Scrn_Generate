@@ -5,7 +5,7 @@ import os
 import subprocess
 import unittest
 
-from support import ROOT, run_ps_command
+from support import IS_WINDOWS, ROOT, run_ps_command
 
 PS1 = ['jmeter_scrn_tool.ps1', 'jmeter_report.ps1', 'jmeter_base64_decode.ps1', 'jmeter_csv_editor.ps1',
        'warmup/warmup.ps1', 'output/warmup/warmup.ps1']
@@ -14,6 +14,7 @@ BAT = ['jmeter_scrn_tool.bat', 'jmeter_report.bat', 'jmeter_base64_decode.bat', 
 
 
 class SyntaxTest(unittest.TestCase):
+    @unittest.skipUnless(IS_WINDOWS, 'Windows cmd.exe test')
     def test_batch_exit_code_ignores_inherited_errorlevel(self):
         # Invalid attempts exit before warmup reads local request files or contacts any target.
         for args, expected in [(['jmeter_csv_editor.bat', '-Help'], 0),

@@ -1,6 +1,6 @@
 @echo off
 rem jmeter_scrn_tool.bat - launcher for jmeter_scrn_tool.ps1 (Windows 11 / PowerShell 5.1)
-rem Usage: jmeter_scrn_tool.bat init / generate -i input\scrn_definition.xlsx / gui -t output\scrn_test.jmx / manual / help
+rem Usage: jmeter_scrn_tool.bat init / generate -i input\scrn_definition.xlsx / gui -t output\scrn_test.jmx / manual / controller-guide / help
 setlocal DisableDelayedExpansion
 set "ERRORLEVEL="
 set "JS_PS1=%~dp0jmeter_scrn_tool.ps1"
