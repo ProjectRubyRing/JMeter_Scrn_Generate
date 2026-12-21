@@ -70,7 +70,7 @@ auth_password,Basic認証のパスワード,,（空欄）,-JAUTH_PASSWORD
 #■ 結果出力,,,,
 result_dir,結果出力フォルダ,~/results,~/results,結果ファイル（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し）を、この下の「JMX名_日時」のフォルダに出力します（開始ボタンを押すたびに新しいフォルダ）。~/ = JMX のフォルダ。-JRESULT_DIR
 gui_live_graphs,統計レポートと応答時間グラフ,true,true,true = 差し込み要素の設定に従う / false = 長時間の GUI 実行でメモリ使用量を抑えるため、統計レポートと応答時間グラフの ON を DISABLE に変更。90% Line は終了後の Excel レポートで確認します
-view_tree_errors_only,結果ツリーはエラーのみ,true,true,true = 結果ツリーに失敗したリクエストだけを表示（負荷をかける間の GUI の負担を抑える）/ false = すべて表示（動作確認用）
+view_tree_errors_only,結果ツリーはエラーのみ,false,false,false = 結果ツリーに正常・エラーをすべて表示（既定）/ true = 失敗したリクエストだけを表示（長時間・多スレッド実行で GUI の負担を抑えたい場合）
 log_response,結果ログの本文出力,error,error,scrn_result.log に本文を書くか。none = 書かない / error = 失敗時のみ / all = すべて。-JLOG_RESPONSE
 log_max_chars,本文の最大文字数,1000,1000,-JLOG_MAX_CHARS
 #■ 環境（GUI の起動）,,,,

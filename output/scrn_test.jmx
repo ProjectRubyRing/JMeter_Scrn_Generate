@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-21 01:20:33 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-21 21:54:23 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
 実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
@@ -1334,7 +1334,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
           </hashTree>
         </hashTree>
         <DebugSampler guiclass="TestBeanGUI" testclass="DebugSampler" testname="[任意] 変数確認 (Debug Sampler)" enabled="false">
-          <stringProp name="TestPlan.comments">[任意] デバッグ用。全変数を結果ツリーに表示します。無効の場合は、使うときに右クリック → 有効（Enable）にしてください（結果ツリーをエラーのみでなくする必要があります）。</stringProp>
+          <stringProp name="TestPlan.comments">[任意] デバッグ用。全変数を結果ツリーに表示します。無効の場合は、使うときに右クリック → 有効（Enable）にしてください（設定 view_tree_errors_only = true の場合は結果ツリーの「エラーのみ」を外す必要があります）。</stringProp>
           <boolProp name="displayJMeterProperties">false</boolProp>
           <boolProp name="displayJMeterVariables">true</boolProp>
           <boolProp name="displaySystemProperties">false</boolProp>
@@ -1626,9 +1626,9 @@ try {
         <stringProp name="filename"></stringProp>
       </ResultCollector>
       <hashTree/>
-      <ResultCollector guiclass="ViewResultsFullVisualizer" testclass="ResultCollector" testname="[任意] 結果ツリー・エラーのみ (View Results Tree)" enabled="true">
-        <stringProp name="TestPlan.comments">[任意] リクエストの送信内容・応答（画面の HTML。「Response data」タブの HTML 表示）を確かめます。失敗したリクエストだけを表示します（設定 view_tree_errors_only = true）。</stringProp>
-        <boolProp name="ResultCollector.error_logging">true</boolProp>
+      <ResultCollector guiclass="ViewResultsFullVisualizer" testclass="ResultCollector" testname="[任意] 結果ツリー・すべて (View Results Tree)" enabled="true">
+        <stringProp name="TestPlan.comments">[任意] リクエストの送信内容・応答（画面の HTML。「Response data」タブの HTML 表示）を確かめます。正常・エラーを含むすべてのリクエストを表示します（設定 view_tree_errors_only = false。大量に実行して GUI が重くなる場合は view_tree_errors_only = true でエラーのみにできます）。</stringProp>
+        <boolProp name="ResultCollector.error_logging">false</boolProp>
         <objProp>
           <name>saveConfig</name>
           <value class="SampleSaveConfiguration">

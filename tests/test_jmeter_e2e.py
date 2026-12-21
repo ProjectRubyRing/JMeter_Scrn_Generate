@@ -357,6 +357,59 @@ assert values.CSRF_TOKEN == 'new'
         self.assertEqual(info['tx_ng'], '0')
         self.assertEqual(info['req_ng'], '0')
 
+    def test_9_screen_list_debug_sampler_executes_and_reports(self):
+        csv_path = self._base_def_without_upload('scrn_dbg')
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        for r in rows[2:]:
+            if r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                r[idx['デバッグサンプラー']] = 'Y'
+            elif r[idx['URL']] == '/detail?id=${ITEM_ID}':
+                r[idx['デバッグサンプラー']] = '前|詳細前確認'
+        write_csv(csv_path, rows)
+        add_rows_before(csv_path, '/detail?id=${ITEM_ID}', [
+            {'No': '5a', 'リクエスト名': '検索後単独確認', 'デバッグサンプラー': 'Y'},
+        ])
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_dbg.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'scrn_dbg.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'scrn_dbg.jmx', 'THREADS=1', 'LOOPS=1', 'LOG_RESPONSE=all',
+                                 'PORT=%d' % m.port, *FAST)
+        info = read_run_info(d)
+        self.assertEqual(info['tx_total'], '6')    # standalone Debug Sampler does not create a fake Transaction
+        self.assertEqual(info['req_total'], '10')  # 7 HTTP requests + 3 Debug Samplers
+        self.assertEqual(info['tx_ng'], '0')
+        self.assertEqual(info['req_ng'], '0')
+        jtl_rows = read_csv(d / 'result.jtl')
+        head = jtl_rows[0]
+        labels = [r[head.index('label')] for r in jtl_rows[1:]]
+        self.assertIn('[任意] S04-1 変数確認 (Debug Sampler)', labels)
+        self.assertIn('[任意] 検索後単独確認 (Debug Sampler)', labels)
+        self.assertIn('[任意] S05-1 詳細前確認・前 (Debug Sampler)', labels)
+        # Verify order: POST /search -> S04-1 debug -> standalone debug -> S05-1 before debug -> GET /detail
+        i_search = labels.index('S04-1_検索実行')
+        i_d1 = labels.index('[任意] S04-1 変数確認 (Debug Sampler)')
+        i_d2 = labels.index('[任意] 検索後単独確認 (Debug Sampler)')
+        i_d3 = labels.index('[任意] S05-1 詳細前確認・前 (Debug Sampler)')
+        i_detail = labels.index('S05-1_商品詳細')
+        self.assertLess(i_search, i_d1)
+        self.assertLess(i_d1, i_d2)
+        self.assertLess(i_d2, i_d3)
+        self.assertLess(i_d3, i_detail)
+        # Verify Debug Sampler actually captured extracted JMeter variables
+        res_log = (d / 'scrn_result.log').read_text(encoding='utf-8')
+        self.assertIn('ITEM_ID=101', res_log)
+        self.assertIn('SEARCH_ID=S-', res_log)
+        self.assertIn('CSRF_TOKEN=', res_log)
+        # Excel report reconciles cleanly and passes
+        x, rep_out = self.report(d, 'scrn_dbg')
+        self.assertIn('総合判定: 合格', rep_out)
+        text = xlsx_text(x)
+        self.assertIn('HTTP 以外', text)
+        self.assertIn('[任意] 検索後単独確認 (Debug Sampler)', text)
+
 
 if __name__ == '__main__':
     unittest.main()

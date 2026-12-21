@@ -48,7 +48,7 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 
 ## 画面定義（scrn_definition.xlsx）
 
-- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・思考時間などを指定できます。
+- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax / デバッグ）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・思考時間・デバッグサンプラー（`Y` / `前` / `後` / `前後` / `DISABLE`、または URL 空欄の単独行）などを指定できます。
 - **ロジックコントローラ**: Loop / If / While / ForEach / Once Only / Simple / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Transaction / Include の各ロジックコントローラを定義します。「親コントローラID」による入れ子（ネスト）、`prop=変数名` による共通変数 / `-J` 連携、画面操作単位 / リクエスト単位の切替に対応しています。自動生成 JMX に手動で独自コントローラを追加する手順は [docs/JMeter_Manual_Controller_Guide.xlsx](docs/JMeter_Manual_Controller_Guide.xlsx)（Base64: `docs/JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
 - **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・開始遅延・同一ユーザー扱い・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
 - **差し込み要素**: 画面テストの要素を 1 行ずつ、区分（**必須** / **任意**）と差し込み（**ON** / **OFF** / **DISABLE**）で付け外しします。必須の要素を OFF / DISABLE にすると、generate が影響を警告します。
@@ -80,7 +80,7 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 1. `output\JMX名_gui.bat` をダブルクリック（または `jmeter_scrn_tool.bat gui`）して JMeter の GUI を開きます。
 2. 「[必須] 共通変数」で THREADS・RAMP_UP・LOOPS・HOST などを確かめます（初回は THREADS=1・LOOPS=1・THINK_TIME_RATE=0 で動作確認）。
 3. ［実行］→［全て消去］（Ctrl+E）の後、「開始」（緑の右向き矢印。Ctrl+R）で実行します。
-4. 集計レポート（画面操作 `S01_～` とリクエスト `S01-1_～` の件数・平均・エラー率）、統計レポート（90% Line など）、応答時間グラフ、結果ツリー（失敗した画面の HTML）、ログビューア（セッション切れ・ログイン失敗の警告）で監視します。
+4. 集計レポート（画面操作 `S01_～` とリクエスト `S01-1_～` の件数・平均・エラー率）、統計レポート（90% Line など）、応答時間グラフ、結果ツリー（正常・エラーを含むすべてのリクエストの送信内容・応答 HTML。長時間負荷で抑えたい場合は設定 `view_tree_errors_only=true`）、ログビューア（セッション切れ・ログイン失敗の警告）で監視します。
 5. ループ回数 -1（無限）の場合は、「停止」（実行中のリクエストを中断。Ctrl+.）または「シャットダウン」（実行中のリクエストが終わってから停止。Ctrl+,）で止めます。停止の後に、テスト終了処理が件数と jmeter.log の写しを結果フォルダに書きます。
 
 開始ボタンを押すたびに `results\JMX名_日時\` に結果がまとめて出力されます（`result.jtl`・`error_detail.xml`・`scrn_result.log`・`run_info.txt`・`jmeter.log`）。

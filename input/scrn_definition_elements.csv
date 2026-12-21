@@ -23,9 +23,9 @@
 22,summary_report,集計レポート（GUI 監視）,必須,ON,Summary Report,,実行中の画面操作・リクエストごとの件数・平均・最小・最大・エラー率・スループットを GUI に表示します（実行中の監視の中心） ／ 外した場合: GUI で件数・エラー率を確かめる画面が無くなります
 23,aggregate_report,統計レポート（GUI 監視）,任意,ON,Aggregate Report,gui_live_graphs,実行中の中央値・90% / 95% / 99% の応答時間（パーセンタイル）を GUI に表示します
 24,response_time_graph,応答時間グラフ（GUI 監視）,任意,ON,Response Time Graph,gui_live_graphs,画面操作ごとの応答時間の推移をグラフで表示します（［Display Graph］で表示）
-25,view_results_tree,結果ツリー（GUI 監視）,任意,ON,View Results Tree,view_tree_errors_only,失敗したリクエストの送信内容・応答（画面の HTML）を GUI で確かめます（既定はエラーのみ）
+25,view_results_tree,結果ツリー（GUI 監視）,任意,ON,View Results Tree,view_tree_errors_only,正常・エラーを含むすべてのリクエストの送信内容・応答（画面の HTML）を GUI で確かめます（既定はすべて表示。エラーのみにする場合は設定 view_tree_errors_only = true）
 26,jtl_writer,結果ファイル出力（result.jtl）,必須,ON,Simple Data Writer,result_dir,すべての画面操作・リクエストの結果を result.jtl（CSV）に書きます。jmeter_report の Excel レポートの元データです ／ 外した場合: result.jtl が作られないため、jmeter_report で Excel レポートを作れません
 27,error_writer,エラー詳細出力（error_detail.xml）,任意,ON,Simple Data Writer,result_dir,失敗したリクエストだけを、送信内容・応答の全文付きで error_detail.xml に書きます（結果ツリーで読み込めます）
 28,result_log,結果ログ出力（scrn_result.log）,任意,ON,JSR223 Listener,log_response / log_max_chars,画面操作・リクエストの結果を 1 件 1 行で scrn_result.log に書きます（実行中もメモ帳で確認できます）
 29,summariser,定期サマリー（jmeter.log）,任意,ON,Generate Summary Results,,30 秒ごとの件数・平均・エラー率を jmeter.log（GUI のログビューア）に書きます（jmeter_report のログ分析で推移を確認できます）
-30,debug_sampler,変数確認（デバッグ）,任意,DISABLE,Debug Sampler,,反復の最後に全変数を結果ツリーに表示します（無効で生成するため、使う場合は GUI で有効にし、結果ツリーをエラーのみでなくします）
+30,debug_sampler,変数確認（デバッグ）,任意,DISABLE,Debug Sampler,,反復の最後に全変数を結果ツリーに表示します（無効で生成するため、使う場合は GUI で有効にします。特定の画面操作・リクエストの位置に追加する場合は画面一覧の「デバッグサンプラー」列を使用します）

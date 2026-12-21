@@ -561,8 +561,8 @@ class GenerateTest(unittest.TestCase):
 
     def test_legacy_csv_without_controller_column_still_generates(self):
         rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
-        col_i = rows[0].index('コントローラ')
-        legacy_rows = [r[:col_i] + r[col_i + 1:] for r in rows]
+        drop = {rows[0].index('コントローラ'), rows[0].index('デバッグサンプラー')}
+        legacy_rows = [[v for i, v in enumerate(r) if i not in drop] for r in rows]
         legacy_csv = self.ws.path('input', 'legacy.csv')
         write_csv(legacy_csv, legacy_rows)
         code, out = self.ws.tool('generate', '-i', 'input/legacy.csv', '-s', 'input/scrn_definition_settings.csv',
@@ -570,6 +570,152 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         reqs = [n for t, n, _ in jmx_elements(self.ws.path('out_legacy', 'scrn_test.jmx')) if t == 'HTTPSamplerProxy']
         self.assertEqual(len(reqs), 7)
+
+    def test_view_results_tree_shows_all_by_default_and_supports_errors_only(self):
+        # Default template sets view_tree_errors_only=false so both normal and error responses are shown
+        settings_rows = read_csv(self.ws.path('input', 'scrn_definition_settings.csv'))
+        vt_row = next(r for r in settings_rows if r and r[0] == 'view_tree_errors_only')
+        self.assertEqual(vt_row[2], 'false')
+        self.assertEqual(vt_row[3], 'false')
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.xlsx', '-o', 'out_vt_default')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_vt_default', 'scrn_test.jmx'))).getroot()
+        vt = next(e for e in root.iter('ResultCollector') if e.get('guiclass') == 'ViewResultsFullVisualizer')
+        self.assertEqual(vt.get('enabled'), 'true')
+        self.assertEqual(vt.get('testname'), '[任意] 結果ツリー・すべて (View Results Tree)')
+        self.assertEqual(vt.findtext("boolProp[@name='ResultCollector.error_logging']"), 'false')
+        guide = self.ws.path('out_vt_default', 'scrn_test_gui_guide.txt').read_text(encoding='utf-8-sig')
+        self.assertIn('正常・エラーを含むすべて', guide)
+        # Explicit view_tree_errors_only=true switches back to errors-only mode
+        root_err, _ = self.generate_with('vt_err', {'view_tree_errors_only': 'true'})
+        vt_err = next(e for e in root_err.iter('ResultCollector') if e.get('guiclass') == 'ViewResultsFullVisualizer')
+        self.assertEqual(vt_err.get('testname'), '[任意] 結果ツリー・エラーのみ (View Results Tree)')
+        self.assertEqual(vt_err.findtext("boolProp[@name='ResultCollector.error_logging']"), 'true')
+        guide_err = self.ws.path('vt_err', 'scrn_test_gui_guide.txt').read_text(encoding='utf-8-sig')
+        self.assertIn('view_tree_errors_only = true', guide_err)
+
+    def test_screen_list_debug_sampler_column_and_standalone_rows(self):
+        # Verify new column exists in both template CSV and template XLSX
+        csv_rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
+        self.assertIn('デバッグサンプラー', csv_rows[0])
+        self.assertIn('デバッグサンプラー', xlsx_text(self.ws.path('input', 'scrn_definition.xlsx')))
+
+        csv_path = self.ws.path('input', 'dbg.csv')
+        ctrl_path = self.ws.path('input', 'dbg_controllers.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'LC_DBG', 'コントローラ種別': 'simple', 'コントローラ名': 'デバッグ囲み'},
+            {'コントローラID': 'REQ_RAND', 'コントローラ種別': 'random', 'コントローラ名': 'ランダムAjax', '適用単位': 'リクエスト'},
+        ])
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        for r in rows[2:]:
+            if r[idx['URL']] == '/login' and r[idx['メソッド']] == 'GET':
+                r[idx['デバッグサンプラー']] = 'N'
+            elif r[idx['URL']] == '/login' and r[idx['メソッド']] == 'POST':
+                r[idx['デバッグサンプラー']] = 'Y'
+            elif r[idx['URL']] == '/api/notice':
+                r[idx['コントローラ']] = 'REQ_RAND'
+                r[idx['デバッグサンプラー']] = '前'
+            elif r[idx['URL']] == '/search' and r[idx['メソッド']] == 'GET':
+                r[idx['デバッグサンプラー']] = 'DISABLE'
+            elif r[idx['URL']] == '/search' and r[idx['メソッド']] == 'POST':
+                r[idx['デバッグサンプラー']] = '前後;props=true;sys=true|検索前後確認'
+            elif r[idx['URL']] == '/detail?id=${ITEM_ID}':
+                r[idx['有効']] = 'N'
+                r[idx['デバッグサンプラー']] = 'Y'
+        write_csv(csv_path, rows)
+        add_rows_before(csv_path, '/logout', [
+            {'No': '6a', 'コントローラ': 'LC_DBG', 'リクエスト名': '中間変数確認', 'デバッグサンプラー': 'Y;props=true'},
+            {'No': '6b', '種別': 'デバッグ', 'リクエスト名': '種別デバッグ確認'},
+            {'No': '6c', '画面ID': 'SC09', '画面名': '不正値確認', '操作': '表示', 'メソッド': 'GET', 'URL': '/search',
+             'デバッグサンプラー': 'INVALID_VAL'},
+        ])
+        code, out = self.ws.tool('generate', '-i', 'input/dbg.csv', '-c', 'input/dbg_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_dbg')
+        self.assertEqual(code, 0, out)
+        self.assertIn('[WARN]', out)
+        self.assertIn('INVALID_VAL', out)
+        self.assertIn('画面一覧のデバッグサンプラー:', out)
+
+        root = ET.parse(str(self.ws.path('out_dbg', 'scrn_test.jmx'))).getroot()
+        emap = self.element_children_map(root)
+
+        # S01 GET /login (N): no DebugSampler inside S01 TransactionController
+        s01_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                        if tag == 'TransactionController' and name.startswith('S01_'))
+        self.assertEqual([e.tag for e in s01_tree if e.tag != 'hashTree'], ['HTTPSamplerProxy'])
+
+        # S02 (POST /login with Y + GET /api/notice with REQ_RAND & 前)
+        s02_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                        if tag == 'TransactionController' and name.startswith('S02_'))
+        s02_direct = [(e.tag, e.get('testname'), e.get('enabled')) for e in s02_tree if e.tag != 'hashTree']
+        self.assertEqual(s02_direct[0][:2], ('HTTPSamplerProxy', 'S02-1_ログイン認証'))
+        self.assertEqual(s02_direct[1], ('DebugSampler', '[任意] S02-1 変数確認 (Debug Sampler)', 'true'))
+        self.assertEqual(s02_direct[2][:2], ('RandomController', 'ランダムAjax'))
+        # Request-scoped RandomController wraps [DebugSampler(前), HTTPSamplerProxy] in a GenericController
+        _, rand_tree = emap[('RandomController', 'ランダムAjax')]
+        rand_direct = [e for e in rand_tree if e.tag != 'hashTree']
+        self.assertEqual([e.tag for e in rand_direct], ['GenericController'])
+        _, wrap_tree = emap[('GenericController', rand_direct[0].get('testname'))]
+        wrap_kids = [(e.tag, e.get('testname'), e.get('enabled')) for e in wrap_tree if e.tag != 'hashTree']
+        self.assertEqual(wrap_kids, [
+            ('DebugSampler', '[任意] S02-2 変数確認・前 (Debug Sampler)', 'true'),
+            ('HTTPSamplerProxy', 'S02-2_お知らせ件数', 'true'),
+        ])
+
+        # S03 GET /search (DISABLE): disabled DebugSampler after request
+        s03_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                        if tag == 'TransactionController' and name.startswith('S03_'))
+        s03_kids = [(e.tag, e.get('testname'), e.get('enabled')) for e in s03_tree if e.tag != 'hashTree']
+        self.assertEqual(s03_kids[1], ('DebugSampler', '[任意] S03-1 変数確認 (Debug Sampler)', 'false'))
+
+        # S04 POST /search (前後;props=true;sys=true|検索前後確認)
+        s04_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                        if tag == 'TransactionController' and name.startswith('S04_'))
+        s04_kids = [e for e in s04_tree if e.tag != 'hashTree']
+        self.assertEqual([(e.tag, e.get('testname'), e.get('enabled')) for e in s04_kids], [
+            ('DebugSampler', '[任意] S04-1 検索前後確認・前 (Debug Sampler)', 'true'),
+            ('HTTPSamplerProxy', 'S04-1_検索実行', 'true'),
+            ('DebugSampler', '[任意] S04-1 検索前後確認・後 (Debug Sampler)', 'true'),
+        ])
+        for dbg_el in (s04_kids[0], s04_kids[2]):
+            self.assertEqual(dbg_el.findtext("boolProp[@name='displayJMeterProperties']"), 'true')
+            self.assertEqual(dbg_el.findtext("boolProp[@name='displayJMeterVariables']"), 'true')
+            self.assertEqual(dbg_el.findtext("boolProp[@name='displaySystemProperties']"), 'true')
+
+        # S05 GET /detail (有効=N, デバッグサンプラー=Y): inherits disabled
+        s05_tree = next(sub for (tag, name), (_, sub) in emap.items()
+                        if tag == 'TransactionController' and name.startswith('S05_'))
+        s05_kids = [(e.tag, e.get('testname'), e.get('enabled')) for e in s05_tree if e.tag != 'hashTree']
+        self.assertEqual(s05_kids[1], ('DebugSampler', '[任意] S05-1 変数確認 (Debug Sampler)', 'false'))
+
+        # Standalone Debug Samplers: inside LC_DBG and at ThreadGroup level, NOT wrapped in TransactionController
+        _, lc_dbg_tree = emap[('GenericController', 'デバッグ囲み')]
+        lc_dbg_kids = [e for e in lc_dbg_tree if e.tag != 'hashTree']
+        self.assertEqual(len(lc_dbg_kids), 1)
+        self.assertEqual(lc_dbg_kids[0].tag, 'DebugSampler')
+        self.assertEqual(lc_dbg_kids[0].get('testname'), '[任意] 中間変数確認 (Debug Sampler)')
+        self.assertEqual(lc_dbg_kids[0].get('enabled'), 'true')
+        self.assertEqual(lc_dbg_kids[0].findtext("boolProp[@name='displayJMeterProperties']"), 'true')
+        self.assertIn(('DebugSampler', '[任意] 種別デバッグ確認 (Debug Sampler)'), emap)
+        # Standalone rows do not create extra TransactionControllers
+        tcs = [n for t, n, _ in jmx_elements(self.ws.path('out_dbg', 'scrn_test.jmx')) if t == 'TransactionController']
+        self.assertEqual(len(tcs), 7)  # 6 base + SC09
+
+        guide = self.ws.path('out_dbg', 'scrn_test_gui_guide.txt').read_text(encoding='utf-8-sig')
+        self.assertIn('(Debug) 中間変数確認', guide)
+        self.assertIn('(Debug) 種別デバッグ確認', guide)
+        self.assertIn('デバッグサンプラーあり', guide)
+
+        # Active screen-list Debug Sampler + view_tree_errors_only=true emits a helpful warning
+        err_settings = self.ws.path('input', 'dbg_err_settings.csv')
+        err_settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(err_settings, {'view_tree_errors_only': 'true'})
+        code, out_warn = self.ws.tool('generate', '-i', 'input/dbg.csv', '-c', 'input/dbg_controllers.csv',
+                                      '-s', err_settings, '-e', 'input/scrn_definition_elements.csv', '-o', 'out_dbg_warn')
+        self.assertEqual(code, 0, out_warn)
+        self.assertIn('view_tree_errors_only = true', out_warn)
 
 
 if __name__ == '__main__':
