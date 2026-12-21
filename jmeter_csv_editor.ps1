@@ -7509,7 +7509,7 @@ namespace JmCsvEditor
                 {
                     try
                     {
-                        File.Replace(tmp, full, null);
+                        FileUpdate.Replace(tmp, full);
                     }
                     catch (PlatformNotSupportedException)
                     {
@@ -7536,6 +7536,26 @@ namespace JmCsvEditor
             {
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
                 throw new IOException("Excel ファイルに書き込めません（Excel などで開いている場合は閉じてください）: " + full + " / " + ex.Message, ex);
+            }
+        }
+    }
+
+    public static class FileUpdate
+    {
+        public static void Replace(string tmp, string target)
+        {
+            try { File.Replace(tmp, target, null); }
+            catch (UnauthorizedAccessException)
+            {
+                // 置換時の権限のコピーが拒否された場合も、所有者・グループ・アクセス規則が
+                // 既に同じ通常ファイルに限り、メタデータの再適用を省いて再試行する。
+                const FileAttributes excluded = FileAttributes.ReadOnly | FileAttributes.ReparsePoint | FileAttributes.Encrypted;
+                if ((File.GetAttributes(target) & excluded) != 0) throw;
+                const System.Security.AccessControl.AccessControlSections sections =
+                    System.Security.AccessControl.AccessControlSections.All;
+                string acl = File.GetAccessControl(target).GetSecurityDescriptorSddlForm(sections);
+                if (String.IsNullOrEmpty(acl) || acl != File.GetAccessControl(tmp).GetSecurityDescriptorSddlForm(sections)) throw;
+                File.Replace(tmp, target, null, true);
             }
         }
     }
@@ -8877,7 +8897,7 @@ function Write-Utf8TextAtomic([string]$targetPath, [string]$text) {
         $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
         if ([IO.File]::Exists($full)) {
-            [IO.File]::Replace($tmp, $full, [NullString]::Value)
+            [JmCsvEditor.FileUpdate]::Replace($tmp, $full)
         } else {
             [IO.File]::Move($tmp, $full)
         }
@@ -10045,7 +10065,7 @@ function Write-FileSafely([string]$target, [byte[]]$bytes, [switch]$NoBackup, [s
                     if ($r -ne 'Yes') { throw (New-Object System.OperationCanceledException('保存を中止しました')) }
                 }
             }
-            try { [IO.File]::Replace($tmp, $target, [NullString]::Value) }
+            try { [JmCsvEditor.FileUpdate]::Replace($tmp, $target) }
             catch [System.IO.IOException] {
                 # ネットワークのフォルダなどで置き換えできない場合は上書きコピー
                 [IO.File]::Copy($tmp, $target, $true)

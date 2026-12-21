@@ -223,6 +223,83 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(any('http://app.example.com/static/app.css' in r for r in rows), rows)
         self.assertFalse(any('http://app.example.com/static/other.js' in r for r in rows), rows)
 
+    def test_csv_resource_first_known_url_and_missing_bytes(self):
+        url = 'https://example.test/app.css?v=1'
+        rows = [HEADER + ['URL'], [START, 1, '検索', 200, 'OK', 'true', '/search']]
+        for value in ['', 'null', url, '/other.js']:
+            rows.append([START, 4, '検索-0', 200, 'OK', 'true', value])
+        write_csv(self.result / 'result.jtl', rows)
+        self.report()
+        resources = sheet_rows(self.book, '埋め込みリソース')
+        self.assertIn(['CSS', 4, 0, 0, 4, 4, '-'], resources)
+        detail = next(r for r in resources if url in r)
+        self.assertEqual(detail[3:5], ['CSS', 4])
+        self.assertEqual(detail[-2], '-')
+
+    def test_zero_duration_is_not_zero_throughput(self):
+        write_csv(self.result / 'result.jtl', [HEADER, [START, 0, 'S01_検索', 200, TX + '0', 'true']])
+        out = self.report()
+        for text in (out, str(sheet_rows(self.book, 'サマリー'))):
+            self.assertIn('算出不可', text)
+            self.assertNotIn('0.0 件/分', text)
+        self.assertNotIn('エラー率 -', out)
+
+    def test_truncated_repeated_xml_sample_is_not_counted(self):
+        sample = self.xml_sample('検索', 'https://example.test/search')
+        (self.result / 'result.jtl').write_text(
+            '<testResults>' + sample + sample.split('body')[0], encoding='utf-8')
+        self.assertIn('総合判定: 要確認', self.report())
+        self.assertIn(['全体', 1, 1, 0, 0, 1], sheet_rows(self.book, '応答時間分布'))
+
+    def test_incomplete_secondary_files_warn_even_if_counts_match(self):
+        write_csv(self.result / 'result.jtl', [HEADER, [START, 10, '検索', 200, 'OK', 'true']])
+        (self.result / 'scrn_result.log').write_text(
+            '日時\t種別\t結果\tステータス\t応答時間ms\t受信バイト\tラベル\tリクエスト\tスレッド\tメッセージ\n'
+            '2026-01-01 12:00:00.000\tリクエスト\tOK\t200\t10\t120\t検索\tGET /\tT 1-1\tOK\n'
+            '2026-01-01 12:00:00.100\tリクエスト\tNG\n', encoding='utf-8')
+        (self.result / 'error_detail.xml').write_text('<testResults><httpSample', encoding='utf-8')
+        out = self.report()
+        self.assertIn('総合判定: 要確認', out)
+        summary = str(sheet_rows(self.book, 'サマリー'))
+        for filename in ('scrn_result.log', 'error_detail.xml'):
+            self.assertIn(filename, summary)
+        self.assertIn(['1 / 0', '1 / 0', '一致'], [r[1:4] for r in sheet_rows(self.book, '試験情報')])
+
+    def test_headerless_multiline_first_record_and_numeric_validation(self):
+        rows = [[START, 7, '検索', 200, '行1,\n行2', 'T 1-1', 'text', 'true', '', 12, 1, 1, 1, 2, 0, 1],
+                [START + 1, 9, '検索', 500, 'NG', 'T 1-1', 'text', 'false', '失敗', 12, 1, 1, 1, 2, 0, 1]]
+        for bad in ['-1', '', '1.2', '9223372036854775808']:
+            rows.append(rows[0][:9] + [bad] + rows[0][10:])
+        write_csv(self.result / 'result.jtl', rows)
+        out = self.report()
+        self.assertIn('読み込めない行が 4 行', out)
+        self.assertIn(['全体', 2, 1, 0, 1, 0.5], sheet_rows(self.book, '応答時間分布'))
+
+    def test_decimal_limit_and_summary_warning(self):
+        # The two central values give a median of 100.5 ms, above the limit by 0.5 ms.
+        rows = [HEADER] + [[START + i, 100 + i % 2, '検索', 200, 'OK', 'true'] for i in range(10)]
+        rows[-1][-1] = 'false'
+        write_csv(self.result / 'result.jtl', rows)
+        out = self.report('-Percentile', 50, '-ResponseTimeLimit', 100, '-ErrorRateLimit', 10)
+        self.assertIn('総合判定: 不合格', out)
+        summary = sheet_rows(self.book, 'サマリー')
+        self.assertIn('警告', next(r for r in summary if r[0] == 'エラー率（全体）'))
+        self.assertTrue(any('100.5 ms' in r and 'NG' in r for r in summary))
+
+    def test_batch_boundaries_reordered_fields_and_case_sensitive_labels(self):
+        path = self.result / 'result.jtl'
+        with path.open('w', encoding='utf-8', newline='') as f:
+            f.write('label;success;elapsed;timeStamp;responseCode;threadName;bytes;grpThreads;allThreads\n')
+            for i in range(25002):
+                status = 'false' if i in (24999, 25000) else 'true'
+                label = 'Search' if i % 2 else 'search'
+                f.write(f'{label};{status};{i % 2 + 1};{START + i};200;Group 1-{i % 2 + 1};23;2;2\n')
+        self.report()
+        dist = sheet_rows(self.book, '応答時間分布')
+        for label in ['Search', 'search']:
+            self.assertTrue(any(r[:5] == [label, 12501, 12500, 0, 1] for r in dist))
+        self.assertTrue(any(r[:5] == ['全体', 25002, 25000, 0, 2] for r in dist))
+
     def test_invalid_success_is_excluded_and_missing_success_is_estimated(self):
         path = self.result / 'result.jtl'
         write_csv(path, [HEADER, [START, 1, '検索', 200, 'OK', 'true'],
@@ -251,6 +328,17 @@ class ReportTest(unittest.TestCase):
 
         (self.result / 'run_info.txt').write_text('req_total=2\n', encoding='utf-8')
         self.assertIn('総合判定: 要確認', self.report())
+
+    def test_result_log_only_keeps_first_error_and_separates_body_from_url(self):
+        (self.result / 'scrn_result.log').write_text(
+            '2026-01-01 12:00:00.000\tリクエスト\tNG\t200\t5\t120\t検索\tPOST /find\tT 1-1\tOK / 画面検証: 結果なし\n'
+            '    >> リクエスト: 選択した項目\n'
+            '    << レスポンス: 検索結果なし\n', encoding='utf-8')
+        self.assertIn('総合判定: 不合格', self.report())
+        rows = sheet_rows(self.book, 'エラー分析')
+        self.assertIn(['POST /find', '選択した項目', '検索結果なし', '画面検証: 結果なし'],
+                      [r[-4:] for r in rows])
+        self.assertIn('エラーの例（結果ログ', str(rows))
 
     def test_result_log_fallback_and_invalid_row(self):
         (self.result / 'scrn_result.log').write_text(

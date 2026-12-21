@@ -107,13 +107,13 @@ function ConvertFrom-Base64Text([string]$text) {
     if ($bad.Success) {
         throw ((T 'Base64 \u306b\u4f7f\u3048\u306a\u3044\u6587\u5b57\u304c\u3042\u308a\u307e\u3059\uff08{0} \u6587\u5b57\u76ee: {1}\uff09\u3002xlsx\u540d_base64.txt \u306e\u5185\u5bb9\u3092\u305d\u306e\u307e\u307e\uff08\u5168\u90e8\uff09\u30b3\u30d4\u30fc\u3057\u305f\u304b\u78ba\u304b\u3081\u3066\u304f\u3060\u3055\u3044') -f ($bad.Index + 1), $bad.Value)
     }
-    $t = $t.TrimEnd('=')
-    switch ($t.Length % 4) {
-        1 { throw (T 'Base64 \u306e\u6587\u5b57\u5217\u306e\u9577\u3055\u304c\u6b63\u3057\u304f\u3042\u308a\u307e\u305b\u3093\uff08\u9014\u4e2d\u307e\u3067\u3057\u304b\u30b3\u30d4\u30fc\u3055\u308c\u3066\u3044\u306a\u3044\u53ef\u80fd\u6027\u304c\u3042\u308a\u307e\u3059\uff09') }
-        2 { $t += '==' }
-        3 { $t += '=' }
+    $raw = $t.TrimEnd('=')
+    $padding = (4 - $raw.Length % 4) % 4
+    if ($raw.Length -eq 0 -or $padding -eq 3 -or ($t.Length - $raw.Length) -gt $padding) {
+        throw (T 'Base64 \u306e\u6587\u5b57\u5217\u306e\u9577\u3055\u3001\u307e\u305f\u306f\u672b\u5c3e\u306e = \u306e\u6570\u304c\u6b63\u3057\u304f\u3042\u308a\u307e\u305b\u3093\u3002')
     }
-    return [Convert]::FromBase64String($t)
+    # Preserve the byte array even when the decoded file is a single byte.
+    return ,([Convert]::FromBase64String($raw + ('=' * $padding)))
 }
 
 # file type from the first bytes (and the ZIP entries for Office files)
@@ -205,8 +205,14 @@ function Restore-One([string]$text, [string]$source, [string]$outPath, [string]$
                 # As in jmeter_report, retry a metadata-copy failure only for matching ACLs.
                 if ($env:OS -ne 'Windows_NT' -or ([IO.File]::GetAttributes($outPath) -band
                     ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Encrypted))) { throw }
-                $acl = (Get-Acl -LiteralPath $outPath).Sddl
-                if (-not $acl -or $acl -cne (Get-Acl -LiteralPath $tmp).Sddl) { throw }
+                $getAcl = {
+                    param([string]$file)
+                    $acl = if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::GetAccessControl($file) }
+                           else { [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]$file) }
+                    return $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+                }
+                $destAcl = & $getAcl $outPath
+                if (-not $destAcl -or $destAcl -cne (& $getAcl $tmp)) { throw }
                 [IO.File]::Replace($tmp, $outPath, [NullString]::Value, $true)
             }
         } else {

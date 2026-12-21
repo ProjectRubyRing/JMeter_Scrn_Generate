@@ -2,6 +2,7 @@
 """Check distribution reports with both named credentials and ordinary data."""
 import json
 import secrets
+import stat
 import unittest
 import zipfile
 
@@ -22,6 +23,8 @@ class CsvEditorTest(unittest.TestCase):
                            [marker, number, '関東', '10'],
                            [marker, number, '関西', '20']])
         original = source.read_bytes()
+        book.write_bytes(b'previous workbook')
+        report.write_bytes(b'previous analysis')
         code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', source,
                            '-OutPath', book, '-ReportJson', report, sta=True)
         self.assertEqual(code, 0, out)
@@ -40,6 +43,20 @@ class CsvEditorTest(unittest.TestCase):
             self.assertIsNone(column['numMin'])
         self.assertEqual(columns[3]['numMean'], 15)
 
+
+    def test_update_column_preserves_read_only_file(self):
+        ws = Workspace('readonly')
+        self.addCleanup(ws.cleanup)
+        path = ws.path('source.csv')
+        write_csv(path, [['id', 'name'], ['aa', 'bb']])
+        original = path.read_bytes()
+        path.chmod(stat.S_IREAD)
+        self.addCleanup(path.chmod, stat.S_IWRITE)
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-UpdateColumn', path, '-Column', 'name',
+                           '-Pattern', 'fixed', '-Values', 'NEW', '-NoBackup', sta=True)
+        self.assertEqual(code, 3, out)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(path.parent.glob('*.tmp')), [])
 
     def test_update_column_refuses_number_that_is_another_column_name(self):
         # -Column is a variable name or a 1-based column number; when the two readings point to different

@@ -65,6 +65,8 @@ class Base64Test(unittest.TestCase):
             self.assertNotIn(marker, text)
 
     def test_controller_guide_subcommand_standalone(self):
+        self.ws.path('ctrl_only').mkdir()
+        self.ws.path('ctrl_only', 'JMeter_Manual_Controller_Guide.xlsx').write_bytes(b'old')
         code, out = self.ws.tool('controller-guide', '-OutDir', 'ctrl_only')
         self.assertEqual(code, 0, out)
         x = self.ws.path('ctrl_only', 'JMeter_Manual_Controller_Guide.xlsx')
@@ -140,6 +142,25 @@ class Base64Test(unittest.TestCase):
             code, out = run_ps(DECODE, str(work / name), '-OutFile', str(work / (name + '.xlsx')))
             self.assertEqual(code, 1, name + ': ' + out)
             self.assertFalse((work / (name + '.xlsx')).exists(), name)
+
+    def test_invalid_padding_cannot_overwrite_existing_file(self):
+        work = self.ws.path('padding')
+        work.mkdir()
+        source = work / 'value_base64.txt'
+        target = work / 'value.bin'
+        target.write_bytes(b'original')
+        for text in ('====', 'YWJj=', 'YQ===', 'Y=Q='):
+            with self.subTest(text=text):
+                source.write_text(text, encoding='ascii')
+                code, out = run_ps(DECODE, source, '-OutFile', target, '-Force')
+                self.assertEqual(code, 1, out)
+                self.assertEqual(target.read_bytes(), b'original')
+        for text in ('YQ', 'YQ==', 'YWI=', 'YWJj', '-_8'):
+            with self.subTest(text=text):
+                source.write_text(text, encoding='ascii')
+                code, out = run_ps(DECODE, source, '-OutFile', target, '-Force')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(target.read_bytes(), base64.urlsafe_b64decode(text + '=='))
 
     def test_decode_accepts_line_breaks_and_bom(self):
         work = self.ws.path('dec_wrap')

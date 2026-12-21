@@ -3484,6 +3484,20 @@ function Save-Book($sheets, [string]$path, [string]$title) {
         if ([System.IO.File]::Exists($fullX)) {
             try {
                 [System.IO.File]::Replace($tmpX, $fullX, [NullString]::Value)
+            } catch [System.UnauthorizedAccessException] {
+                # Windows では通常の書き込みが可能でも、置換時の権限のコピーだけが拒否されることがある。
+                # 所有者・グループ・アクセス規則が既に同じ通常ファイルに限り、メタデータの再適用を省いて再試行する。
+                if ($env:OS -ne 'Windows_NT' -or ([IO.File]::GetAttributes($fullX) -band
+                    ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Encrypted))) { throw }
+                $getAcl = {
+                    param([string]$file)
+                    $acl = if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::GetAccessControl($file) }
+                           else { [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]$file) }
+                    return $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+                }
+                $destAcl = & $getAcl $fullX
+                if (-not $destAcl -or $destAcl -cne (& $getAcl $tmpX)) { throw }
+                [System.IO.File]::Replace($tmpX, $fullX, [NullString]::Value, $true)
             } catch [System.PlatformNotSupportedException] {
                 $bakX = $fullX + '.bak_' + [Guid]::NewGuid().ToString('N')
                 [System.IO.File]::Move($fullX, $bakX)
@@ -6268,9 +6282,8 @@ function Build-ScrnJmx($cfg, $rows, $groups, $el, $ctx, $ctrlCtx = $null) {
     $hasDur = ([string]$cfg['duration'] -cne '') -and ([long]$cfg['duration'] -gt 0)
     $hasDelay = ([string]$cfg['startup_delay'] -cne '') -and ([long]$cfg['startup_delay'] -gt 0)
     $scheduler = $hasDur -or $hasDelay
-    $hasLogin = $false
-    foreach ($g in $groups) { if ($g.step -ceq 'login' -and -not $g.is_include -and -not $g.is_debug) { $hasLogin = $true } }
-    $once = $hasLogin -and ([string]$cfg['login_mode'] -ceq 'once') -and $el['login_control'].on
+    $hasLogin = $ctx.has_login
+    $once = $hasLogin -and ([string]$cfg['login_mode'] -ceq 'once') -and $el['login_control'].enabled
     $clear = [string]$cfg['cookie_clear_each_iteration']
     if ($clear -ceq 'auto') { $clearB = -not $once } else { $clearB = ($clear -ceq 'true') }
     $top = New-Object System.Collections.Generic.List[object]
@@ -6368,8 +6381,8 @@ function Build-ScrnJmx($cfg, $rows, $groups, $el, $ctx, $ctrlCtx = $null) {
     # ---- 開始処理（setUp）
     $hostText = New-Object System.Collections.Generic.List[string]
     foreach ($hh in $hosts) { $hostText.Add('${' + $hh.pv + '}://${' + $hh.hv + '}:${' + $hh.portv + '}') }
-    $loginMode = [string]$cfg['login_mode']
-    if (-not $hasLogin) { $loginMode = 'none' }
+    # 実行情報とセッション切れの処理には、生成した制御に合わせたログイン方式を渡す。
+    $loginMode = if (-not $hasLogin) { 'none' } elseif ($once) { 'once' } else { 'each' }
     if ($el['setup_teardown'].on) {
         $dur = ''
         if ($hasDur) { $dur = '${DURATION}' }
@@ -6548,7 +6561,6 @@ function Build-ScrnJmx($cfg, $rows, $groups, $el, $ctx, $ctrlCtx = $null) {
         (PElem 'TestPlan.user_defined_variables' 'Arguments' @(, (PColl 'Arguments.arguments' @())) @(@('guiclass', 'ArgumentsPanel'), @('testclass', 'Arguments'), @('testname', 'User Defined Variables'), @('enabled', 'true'))),
         (PStr 'TestPlan.user_define_classpath' '')) (Fill $script:CM.test_plan @{ VERSION = $script:ToolVersion; DATE = $ctx.date; INPUT = $ctx.input; RESULT = $cfg['result_dir']; STEM = $ctx.jmx_stem })
     $ctx.once = $once
-    $ctx.has_login = $hasLogin
     $ctx.clear = $clearB
     $ctx.login_mode = $loginMode
     return @((Jmx-Text (JNode $plan $top)), $hosts)
@@ -6583,8 +6595,14 @@ function Get-CsvVariables($cfg, $el, [string]$outDir) {
     $full = Resolve-Data $cfg['csv_file'] $outDir
     $first = $null
     if (Test-DataPath $full 'Leaf') {
-        $tx = Read-TextAuto $full
-        try { $rows = Parse-Csv $tx[0] $delim $full 1 } catch [System.InvalidOperationException] {
+        # 通常は先頭行だけで判定できる。BOM 付き UTF-16 も StreamReader で判別する。
+        # CP932 の可能性がある場合や、引用符の中に改行がある場合は従来の読み方を使う。
+        $reader = [System.IO.StreamReader]::new((FullPath $full), [System.Text.Encoding]::UTF8, $true)
+        try { $head = $reader.ReadLine() } finally { $reader.Dispose() }
+        if ($null -ne $head -and ($head.Contains([char]0xFFFD) -or ($head.Split([char]'"').Length % 2 -eq 0))) {
+            $head = (Read-TextAuto $full)[0]
+        }
+        try { $rows = Parse-Csv $head $delim $full 1 } catch [System.InvalidOperationException] {
             Write-Warn ('CSV の 1 行目（変数名）を読み取れません: ' + $_.Exception.Message)
             $rows = New-Object System.Collections.Generic.List[object]
         }
@@ -7256,9 +7274,9 @@ function Invoke-Generate {
     }
     if ($rows.Count -eq 0) { throw (New-ToolError '有効な画面の定義が 1 行もありません') }
     $groups = Group-Rows $rows $cfg $el
-    $loginGroups = @($groups | Where-Object { $_.step -ceq 'login' -and -not $_.is_include -and -not $_.is_debug })
+    $loginGroups = @($groups | Where-Object { $_.enabled -and $_.step -ceq 'login' -and -not $_.is_include -and -not $_.is_debug })
     if ($loginGroups.Count -eq 0 -and [string]$cfg['login_mode'] -ceq 'once') {
-        Write-Info '設定 login_mode = once ですが、処理区分「ログイン」の行が無いため、すべての行を毎回実行します'
+        Write-Info '設定 login_mode = once ですが、処理区分「ログイン」に有効な HTTP リクエストがないため、ログアウトを含む有効な行を毎回実行します'
     }
     if (-not $el['cookie_manager'].on -and $loginGroups.Count -gt 0) { Write-Warn '処理区分「ログイン」の行がありますが、差し込み要素 cookie_manager（クッキー管理）が OFF です。ログインのセッションが保たれません' }
     if (-not (Test-Path -LiteralPath $out)) { [void](New-Item -ItemType Directory -Path $out) }
@@ -7269,7 +7287,7 @@ function Invoke-Generate {
     if ($outName -cne $cfg['output_file']) { Write-Info ('出力ファイル名: ' + $outName + '（指定値「' + $cfg['output_file'] + '」から変換）') }
     $ctx = @{ input = [System.IO.Path]::GetFileName($InputFile); date = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $script:Inv)
         csv_vars = [string]$cv[0]; csv_skip_header = [bool]$cv[1]; plan_name = [string]$cfg['test_plan_name']
-        jmx_name = $outName; jmx_stem = $outName.Substring(0, $outName.Length - 4); embedded_include = ''; once = $false; has_login = $false; clear = $true; login_mode = '' }
+        jmx_name = $outName; jmx_stem = $outName.Substring(0, $outName.Length - 4); embedded_include = ''; once = $false; has_login = ($loginGroups.Count -gt 0); clear = $true; login_mode = '' }
     $res = Build-ScrnJmx $cfg $rows $groups $el $ctx $ctrlCtx
     $path = Join-Path $out $outName
     Write-Jmx $path $res[0]

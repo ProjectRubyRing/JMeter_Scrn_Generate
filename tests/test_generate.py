@@ -176,6 +176,27 @@ class GenerateTest(unittest.TestCase):
         following = [n for t, n, e in els[disabled[0] + 1:] if t == 'TransactionController']
         self.assertTrue(following and 'ログアウト' in following[0], following)
 
+    def test_login_mode_reflects_enabled_rows_and_control(self):
+        settings = self.ws.path('input', 'effective_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(settings, {'login_mode': 'once'})
+        for mode, control in [('none', 'ON'), ('each', 'OFF')]:
+            with self.subTest(mode=mode):
+                screens = self.ws.path('input', mode + '.csv')
+                screens.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+                if mode == 'none':
+                    self.assertGreater(update_rows(screens, '処理区分', 'ログイン', {'有効': 'N'}), 0)
+                elements = self.ws.path('input', mode + '_elements.csv')
+                elements.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
+                set_elements(elements, {'login_control': ('必須', control)})
+                code, out = self.ws.tool('generate', '-i', screens, '-s', settings, '-e', elements, '-o', mode)
+                self.assertEqual(code, 0, out)
+                root = ET.parse(self.ws.path(mode, 'scrn_test.jmx')).getroot()
+                params = root.find(".//SetupThreadGroup/../hashTree/JSR223Sampler/stringProp[@name='parameters']")
+                self.assertIn('|' + mode + '|', params.text)
+                self.assertEqual(root.find(".//boolProp[@name='CookieManager.clearEachIteration']").text, 'true')
+                self.assertIsNone(root.find(".//GenericController[@enabled='false']"))
+
     def test_multipart_file_attachment(self):
         csv_path = self.ws.path('input', 'upload.csv')
         csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
@@ -208,6 +229,21 @@ class GenerateTest(unittest.TestCase):
         code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-o', name)
         self.assertEqual(code, 0, out)
         return ET.parse(self.ws.path(name, 'scrn_test.jmx')).getroot(), out
+
+    def test_csv_header_encodings_and_headerless_data(self):
+        for name, encoding, text, variables, skip in [
+                ('sjis', 'cp932', '番号,部署\r\n1,営業', '', 'true'),
+                ('utf16', 'utf-16', '"番号","部署"\r\n1,営業', '', 'true'),
+                ('data', 'utf-8', '1,営業\r\n2,開発', '番号,部署', 'false')]:
+            with self.subTest(encoding=encoding):
+                path = self.ws.path(name, 'data.csv')
+                path.parent.mkdir()
+                path.write_bytes(text.encode(encoding))
+                root, _ = self.generate_with(name, {'csv_file': 'data.csv', 'csv_variables': variables,
+                                                    'csv_encoding': encoding})
+                ds = root.find('.//CSVDataSet')
+                self.assertEqual(ds.find("stringProp[@name='variableNames']").text, '番号,部署')
+                self.assertEqual(ds.find("boolProp[@name='ignoreFirstLine']").text, skip)
 
     def test_embedded_include_quotes_host_for_oro_and_java(self):
         # JMeter 5.6.3 uses the ORO engine by default (jmeter.regex.engine=oro), which has no \Q...\E:
