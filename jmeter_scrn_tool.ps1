@@ -2690,16 +2690,15 @@ $script:BadXml = New-Object System.Text.RegularExpressions.Regex '[\x00-\x08\x0B
 # 改行コードを LF にそろえる（CRLF・CR → LF）
 function NormNl([string]$s) { return $s.Replace("`r`n", "`n").Replace("`r", "`n") }
 # 改行をそろえ、XML 1.0 に書けない制御文字を取り除く
-function Clean([string]$s) { return $script:BadXml.Replace((NormNl $s), '') }
+function Clean([string]$s) { return $script:BadXml.Replace($s.Replace("`r`n", "`n").Replace("`r", "`n"), '') }
 # XML の属性値・テキストに書けるようにエスケープする（& < > " '）
 function XEsc([string]$s) {
-    return (Clean $s).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;').Replace("'", '&apos;')
+    return [System.Security.SecurityElement]::Escape($script:BadXml.Replace($s.Replace("`r`n", "`n").Replace("`r", "`n"), ''))
 }
 # ひな形の @@キー@@ を値に置き換える（キーの昇順。sh 版と同じ順）
 function Fill([string]$t, $values) {
     $s = $t
-    $keys = New-Object System.Collections.Generic.List[string]
-    foreach ($k in $values.Keys) { $keys.Add([string]$k) }
+    $keys = [System.Collections.Generic.List[string]]::new([string[]]@($values.Keys))
     $keys.Sort([System.StringComparer]::Ordinal)
     foreach ($k in $keys) { $s = $s.Replace('@@' + $k + '@@', [string]$values[$k]) }
     return $s
@@ -2716,26 +2715,22 @@ function JavaHash([string]$s) {
     if ($h -ge 2147483648) { $h -= 4294967296 }
     return $h
 }
+# 文字の幅の表（文字コード → 全角の幅との差。表に無い文字は全角の幅）。1 文字ずつ種類を判定するより速い
+$script:UDiff = [int[]]::new(65536)
+for ($c = 0; $c -lt 0x1100; $c++) { $script:UDiff[$c] = $script:ULatin - $script:UWide }
+for ($c = 0; $c -lt 0x80; $c++) { $script:UDiff[$c] = $script:UPunct - $script:UWide }
+for ($c = 0x41; $c -le 0x5A; $c++) { $script:UDiff[$c] = $script:UUpper - $script:UWide }
+for ($c = 0x61; $c -le 0x7A; $c++) { $script:UDiff[$c] = $script:ULower - $script:UWide }
+for ($c = 0x30; $c -le 0x39; $c++) { $script:UDiff[$c] = $script:UDigit - $script:UWide }
+for ($c = 0xFF61; $c -le 0xFF9F; $c++) { $script:UDiff[$c] = $script:UHankaku - $script:UWide }
+for ($c = 0x3040; $c -le 0x30FF; $c++) { $script:UDiff[$c] = $script:UKana - $script:UWide }
+$script:SurPair = New-Object System.Text.RegularExpressions.Regex '[\uD800-\uDBFF][\s\S]'
 # 文字列の幅（Excel の列幅の 1/20 単位。サロゲートペアは全角 1 文字として数える）
 function TextUnits([string]$s) {
-    $u = 0
-    $i = 0
-    $n = $s.Length
-    while ($i -lt $n) {
-        $c = [int]$s[$i]
-        if ($c -ge 0xD800 -and $c -le 0xDBFF -and ($i + 1) -lt $n) { $u += $script:UWide; $i += 2; continue }
-        if ($c -lt 0x80) {
-            if ($c -ge 0x41 -and $c -le 0x5A) { $u += $script:UUpper }
-            elseif ($c -ge 0x30 -and $c -le 0x39) { $u += $script:UDigit }
-            elseif ($c -ge 0x61 -and $c -le 0x7A) { $u += $script:ULower }
-            else { $u += $script:UPunct }
-        }
-        elseif ($c -lt 0x1100) { $u += $script:ULatin }
-        elseif ($c -ge 0xFF61 -and $c -le 0xFF9F) { $u += $script:UHankaku }
-        elseif ($c -ge 0x3040 -and $c -le 0x30FF) { $u += $script:UKana }
-        else { $u += $script:UWide }
-        $i++
-    }
+    $s = $script:SurPair.Replace($s, '漢')
+    $diff = $script:UDiff
+    $u = $s.Length * $script:UWide
+    foreach ($ch in $s.ToCharArray()) { $u += $diff[$ch] }
     return $u
 }
 # 列幅 $width のセルで折り返したときの行数（行の高さの計算に使う。5% の余裕を見込む）
@@ -2825,10 +2820,11 @@ function Write-TextFile([string]$path, [string]$text, [bool]$bom = $false) {
 # CSV → 行（セルの配列）の一覧。"..." の中の区切り文字・改行・"" に対応し、閉じていない引用符はエラーにする。
 # $limit: 読む行の数の上限（0 = すべて。先頭の行だけを見る場合に、残りを読まずに返す）
 function Parse-Csv([string]$text, [string]$delim = ',', [string]$source = 'CSV', [int]$limit = 0) {
-    $rows = New-Object System.Collections.Generic.List[object]
-    $row = New-Object System.Collections.Generic.List[string]
-    $field = New-Object System.Text.StringBuilder
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $row = [System.Collections.Generic.List[string]]::new()
+    $field = [System.Text.StringBuilder]::new()
     $d = [int][char]$delim
+    $marks = [char[]]@([char]$delim, [char]34, [char]10)
     $inq = $false
     $started = $false
     $line = 1
@@ -2836,18 +2832,24 @@ function Parse-Csv([string]$text, [string]$delim = ',', [string]$source = 'CSV',
     $i = 0
     $n = $text.Length
     while ($i -lt $n) {
-        $c = [int]$text[$i]
-        if ($c -eq 10) { $line++ }
+        # 次の区切り（引用符の中では "、外では 区切り文字・"・改行）までを、1 文字ずつではなくまとめて取り込む
         if ($inq) {
-            if ($c -eq 34) {
-                if ($i + 1 -lt $n -and [int]$text[$i + 1] -eq 34) { [void]$field.Append('"'); $i += 2; continue }
-                $inq = $false
-            } else {
-                [void]$field.Append($text[$i])
+            $j = $text.IndexOf([char]34, $i)
+            if ($j -lt 0) { break }
+            if ($j -gt $i) {
+                $part = $text.Substring($i, $j - $i)
+                [void]$field.Append($part)
+                $line += $part.Split([char]10).Length - 1
             }
-            $i++
+            $i = $j + 1
+            if ($i -lt $n -and [int]$text[$i] -eq 34) { [void]$field.Append('"'); $i++ } else { $inq = $false }
             continue
         }
+        $j = $text.IndexOfAny($marks, $i)
+        if ($j -lt 0) { $j = $n }
+        if ($j -gt $i) { [void]$field.Append($text, $i, $j - $i); $started = $true; $i = $j; continue }
+        $c = [int]$text[$i]
+        if ($c -eq 10) { $line++ }
         if ($c -eq 34 -and $field.Length -eq 0) {
             $inq = $true; $started = $true; $qline = $line
         } elseif ($c -eq $d) {
@@ -2855,7 +2857,7 @@ function Parse-Csv([string]$text, [string]$delim = ',', [string]$source = 'CSV',
         } elseif ($c -eq 10) {
             $row.Add($field.ToString()); $rows.Add($row.ToArray())
             if ($limit -gt 0 -and $rows.Count -ge $limit) { return ,$rows }
-            $row = New-Object System.Collections.Generic.List[string]
+            $row = [System.Collections.Generic.List[string]]::new()
             [void]$field.Clear(); $started = $false
         } else {
             [void]$field.Append($text[$i]); $started = $true
@@ -2899,7 +2901,7 @@ function To-Csv($rows) {
 
 # ----------------------------------------------------------------------------- xlsx reader（jmeter_api_tool と同じ）
 function Get-Children($node, [string]$name) {
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new()
     if ($null -eq $node) { return ,$list }
     foreach ($c in $node.ChildNodes) {
         if ($c.NodeType -eq [System.Xml.XmlNodeType]::Element -and $c.LocalName -ceq $name) { $list.Add($c) }
@@ -2935,7 +2937,10 @@ function Xl-Escape([string]$s) {
 }
 # Excel の文字列要素の文字列（_xHHHH_ を戻したもの）
 function Get-XlText($el) {
-    $sb = New-Object System.Text.StringBuilder
+    # ほとんどの文字列は <t> が 1 つだけ
+    $kids = $el.ChildNodes
+    if ($kids.Count -eq 1 -and $kids[0].LocalName -ceq 't') { return (Xl-Unescape $kids[0].InnerText) }
+    $sb = [System.Text.StringBuilder]::new()
     Add-XlText $el $sb
     return (Xl-Unescape $sb.ToString())
 }
@@ -3001,7 +3006,9 @@ function Assert-XlsxSheet([string]$path, [string]$sheet) {
 }
 function Read-XlRows($root, $shared, $problems = $null) {
     # $problems: 値を読み取れないセル（計算結果の無い数式・エラー値・不正な共有文字列の参照）の説明を追加するリスト
-    $rows = New-Object System.Collections.Generic.List[object]
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $colAt = @{}    # 列の文字 → 列番号
+    $digits = '0123456789'.ToCharArray()
     foreach ($sd in (Get-Children $root 'sheetData')) {
         $last = 0
         foreach ($row in (Get-Children $sd 'row')) {
@@ -3013,7 +3020,11 @@ function Read-XlRows($root, $shared, $problems = $null) {
             $maxc = -1
             foreach ($c in (Get-Children $row 'c')) {
                 $ref = $c.GetAttribute('r')
-                if ($ref) { $ci = ColIndex $ref } else { $ci = $nextc }
+                if ($ref) {
+                    $letters = $ref.TrimEnd($digits)
+                    $ci = $colAt[$letters]
+                    if ($null -eq $ci) { $ci = ColIndex $letters; $colAt[$letters] = $ci }
+                } else { $ci = $nextc }
                 if ($ci -lt 0) { $ci = $nextc }
                 $nextc = $ci + 1
                 $t = $c.GetAttribute('t')
@@ -3021,11 +3032,15 @@ function Read-XlRows($root, $shared, $problems = $null) {
                 if (-not $ref) { $ref = (ColLetter ($ci + 1)) + [string]$rnum }
                 if ($t -ceq 'inlineStr') {
                     foreach ($x in (Get-Children $c 'is')) { $val = Get-XlText $x }
-                } else {
+                } elseif ($c.HasChildNodes) {    # 書式だけのセル（子要素なし）は空欄
                     $v = ''
-                    $vs = Get-Children $c 'v'
-                    foreach ($x in $vs) { $v = $x.InnerText }
-                    if ((Get-Children $c 'f').Count -gt 0 -and $vs.Count -eq 0 -and $null -ne $problems) {
+                    $hasv = $false
+                    $hasf = $false
+                    foreach ($x in $c.ChildNodes) {
+                        if ($x.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+                        if ($x.LocalName -ceq 'v') { $v = $x.InnerText; $hasv = $true } elseif ($x.LocalName -ceq 'f') { $hasf = $true }
+                    }
+                    if ($hasf -and -not $hasv -and $null -ne $problems) {
                         $problems.Add('セル ' + $ref + ' の数式に計算結果がありません（Excel で開いて保存し直してください）')
                     }
                     if ($t -ceq 's') {
@@ -3204,6 +3219,8 @@ function Sheet-Xml($sh, $sst) {
         if ($c -gt $maxc) { $maxc = $c }
     }
     foreach ($r in $sh.H10.Keys) { [void]$rowsSet.Add($r) }
+    $letters = [string[]]::new($maxc + 1)    # 列番号 → 列の文字
+    for ($c = 1; $c -le $maxc; $c++) { $letters[$c] = ColLetter $c }
     $o = New-Object System.Text.StringBuilder
     [void]$o.Append("<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`n")
     [void]$o.Append('<worksheet xmlns="' + $script:NsMain + '" xmlns:r="' + $script:NsRel + '">')
@@ -3222,7 +3239,7 @@ function Sheet-Xml($sh, $sst) {
     $byRow = @{}
     foreach ($key in $sh.Cells.Keys) {
         $r = [int][Math]::Floor($key / 20000)
-        if (-not $byRow.ContainsKey($r)) { $byRow[$r] = New-Object System.Collections.Generic.List[long] }
+        if (-not $byRow.ContainsKey($r)) { $byRow[$r] = [System.Collections.Generic.List[long]]::new() }
         $byRow[$r].Add($key)
     }
     foreach ($r in $rowsSet) {
@@ -3237,10 +3254,10 @@ function Sheet-Xml($sh, $sst) {
             $style = [string]$entry[1]
             $s = $script:XfIndex[$style]
             if ($null -eq $value -or (PlainOf $value) -ceq '') {
-                [void]$o.Append('<c r="' + (CRef $r $c) + '" s="' + $s + '"/>')
+                [void]$o.Append('<c r="' + $letters[$c] + $r + '" s="' + $s + '"/>')
             } else {
                 $idx = Get-SstIndex $sst $value $script:XfFont[$style]
-                [void]$o.Append('<c r="' + (CRef $r $c) + '" s="' + $s + '" t="s"><v>' + $idx + '</v></c>')
+                [void]$o.Append('<c r="' + $letters[$c] + $r + '" s="' + $s + '" t="s"><v>' + $idx + '</v></c>')
             }
         }
         [void]$o.Append('</row>')
@@ -3529,16 +3546,11 @@ function Md-SplitRow([string]$line) {
     $s = $line.Trim()
     if ($s.StartsWith('|', $script:Ord)) { $s = $s.Substring(1) }
     if ($s.EndsWith('|', $script:Ord) -and -not $s.EndsWith('\|', $script:Ord)) { $s = $s.Substring(0, $s.Length - 1) }
-    $cells = New-Object System.Collections.Generic.List[string]
-    $cur = New-Object System.Text.StringBuilder
-    $i = 0
-    while ($i -lt $s.Length) {
-        if ($s[$i] -ceq '\' -and $i + 1 -lt $s.Length -and $s[$i + 1] -ceq '|') { [void]$cur.Append('\|'); $i += 2; continue }
-        if ($s[$i] -ceq '|') { $cells.Add($cur.ToString().Trim()); [void]$cur.Clear() } else { [void]$cur.Append($s[$i]) }
-        $i++
-    }
-    $cells.Add($cur.ToString().Trim())
-    return ,($cells.ToArray())
+    # \| は、いったん本文に現れない文字（U+0001）に置き換えてから | で分ける
+    $mark = [string][char]1
+    $cells = $s.Replace('\|', $mark).Split([char]'|')
+    for ($k = 0; $k -lt $cells.Length; $k++) { $cells[$k] = $cells[$k].Replace($mark, '\|').Trim() }
+    return ,$cells
 }
 # 行内の文字列の <br>（$br のとき）と \| を、改行と | に戻す
 function Md-Fix([string]$t, [bool]$br) {
@@ -3548,7 +3560,7 @@ function Md-Fix([string]$t, [bool]$br) {
 # Markdown の行内の書式（`コード`・**太字**・リンク・<br>）を、文字列または @(文字列, 太字か) の並びにする
 function Md-Inline([string]$text) {
     $text = [regex]::Replace($text, '\[([^\]]+)\]\(([^)]+)\)', '$1 ($2)')
-    $runs = New-Object System.Collections.Generic.List[object]
+    $runs = [System.Collections.Generic.List[object]]::new()
     $pos = 0
     foreach ($m in [regex]::Matches($text, '`([^`]*)`|\*\*(.+?)\*\*')) {
         if ($m.Index -gt $pos) { $runs.Add(@((Md-Fix $text.Substring($pos, $m.Index - $pos) $true), $false)) }
@@ -3557,7 +3569,7 @@ function Md-Inline([string]$text) {
         $pos = $m.Index + $m.Length
     }
     if ($pos -lt $text.Length) { $runs.Add(@((Md-Fix $text.Substring($pos) $true), $false)) }
-    $merged = New-Object System.Collections.Generic.List[object]
+    $merged = [System.Collections.Generic.List[object]]::new()
     $anyBold = $false
     foreach ($r in $runs) {
         if ([string]$r[0] -ceq '') { continue }
@@ -4244,9 +4256,10 @@ function Parse-Num([string]$v, [string]$label, [string]$where) {
 
 # ----------------------------------------------------------------------------- JMX writer（jmeter_api_tool と同じ）
 function XEl([string]$tag, $attrs, $children, $text) {
-    $a = New-Object System.Collections.Generic.List[object]
+    # 要素の数だけ呼ばれるため、New-Object より速い ::new() を使う
+    $a = [System.Collections.Generic.List[object]]::new()
     if ($null -ne $attrs) { foreach ($x in $attrs) { $a.Add($x) } }
-    $k = New-Object System.Collections.Generic.List[object]
+    $k = [System.Collections.Generic.List[object]]::new()
     if ($null -ne $children) { foreach ($x in $children) { $k.Add($x) } }
     return @{ tag = $tag; attrs = $a; kids = $k; text = $text }
 }
@@ -4262,7 +4275,7 @@ function PLong([string]$name, $value) { return (XEl 'longProp' @(, @('name', $na
 function PColl([string]$name, $items) { return (XEl 'collectionProp' @(, @('name', $name)) $items $null) }
 # JMX の elementProp
 function PElem([string]$name, [string]$etype, $children, $extra) {
-    $attrs = New-Object System.Collections.Generic.List[object]
+    $attrs = [System.Collections.Generic.List[object]]::new()
     $attrs.Add(@('name', $name))
     $attrs.Add(@('elementType', $etype))
     if ($null -ne $extra) { foreach ($x in $extra) { $attrs.Add($x) } }
@@ -4270,7 +4283,7 @@ function PElem([string]$name, [string]$etype, $children, $extra) {
 }
 # JMX のテスト要素（guiclass / testclass / testname / enabled の属性と、コメント・プロパティ）
 function JObj([string]$tag, [string]$gui, [string]$cls, [string]$name, [bool]$enabled, $props, [string]$comment) {
-    $kids = New-Object System.Collections.Generic.List[object]
+    $kids = [System.Collections.Generic.List[object]]::new()
     if ($comment) { $kids.Add((PStr 'TestPlan.comments' $comment)) }
     foreach ($p in $props) { $kids.Add($p) }
     $en = 'false'
@@ -4279,7 +4292,7 @@ function JObj([string]$tag, [string]$gui, [string]$cls, [string]$name, [bool]$en
 }
 # 木のノード（要素 + 子ノードの一覧。JMX の「要素 + hashTree」の組）
 function JNode($elem, $children) {
-    $k = New-Object System.Collections.Generic.List[object]
+    $k = [System.Collections.Generic.List[object]]::new()
     if ($null -ne $children) { foreach ($x in $children) { $k.Add($x) } }
     return @{ elem = $elem; kids = $k }
 }
@@ -4315,16 +4328,16 @@ function PFun([string]$name, [string]$default) { return '${__P(' + $name + ',' +
 # 要素を XML の文字列にする（2 文字の字下げ）
 function Ser-Elem($e, [int]$ind, $out) {
     $pad = '  ' * $ind
-    $a = New-Object System.Text.StringBuilder
-    foreach ($kv in $e.attrs) { [void]$a.Append(' ' + $kv[0] + '="' + (XEsc ([string]$kv[1])) + '"') }
+    $a = ''
+    foreach ($kv in $e.attrs) { $a += ' ' + $kv[0] + '="' + (XEsc ([string]$kv[1])) + '"' }
     if ($e.kids.Count -gt 0) {
-        [void]$out.Append($pad + '<' + $e.tag + $a.ToString() + ">`n")
+        [void]$out.Append($pad + '<' + $e.tag + $a + ">`n")
         foreach ($c in $e.kids) { Ser-Elem $c ($ind + 1) $out }
         [void]$out.Append($pad + '</' + $e.tag + ">`n")
     } elseif ($null -eq $e.text) {
-        [void]$out.Append($pad + '<' + $e.tag + $a.ToString() + "/>`n")
+        [void]$out.Append($pad + '<' + $e.tag + $a + "/>`n")
     } else {
-        [void]$out.Append($pad + '<' + $e.tag + $a.ToString() + '>' + (XEsc ([string]$e.text)) + '</' + $e.tag + ">`n")
+        [void]$out.Append($pad + '<' + $e.tag + $a + '>' + (XEsc ([string]$e.text)) + '</' + $e.tag + ">`n")
     }
 }
 # ノードの並びを「要素 + hashTree」の形で書く
@@ -4623,7 +4636,7 @@ function Load-RowTable($rows, [string]$source) {
         foreach ($c in $script:Spec.columns) {
             $ci = -1
             if ($colmap.ContainsKey($c.key)) { $ci = $colmap[$c.key] }
-            if ($ci -ge 0 -and $ci -lt $cells.Length) { $rec[$c.key] = Row-Cell $c.key $cells[$ci] } else { $rec[$c.key] = '' }
+            if ($ci -ge 0 -and $ci -lt $cells.Length -and $cells[$ci].Length -gt 0) { $rec[$c.key] = Row-Cell $c.key $cells[$ci] } else { $rec[$c.key] = '' }
         }
         $records.Add($rec)
     }
@@ -6710,6 +6723,7 @@ $script:WuVarRx = New-Object System.Text.RegularExpressions.Regex('\$\{([A-Za-z0
 $script:JxEnt = New-Object System.Text.RegularExpressions.Regex('&(lt|gt|amp|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);')
 # XML の文字参照（&lt; &amp; &#10; など）を文字に戻す
 function ConvertFrom-JxText([string]$s) {
+    if ($s.IndexOf([char]'&') -lt 0) { return $s }
     return $script:JxEnt.Replace($s, [System.Text.RegularExpressions.MatchEvaluator] {
             param($m)
             $e = $m.Groups[1].Value
@@ -6731,6 +6745,7 @@ function Get-WuProp([string]$block, [string]$name) {
 }
 # ${__P(名前,既定値)} → 既定値、${名前} → 共通変数の値（共通変数の値の中の参照も、10 回まで置き換える）
 function Get-WuResolved([string]$v, $uv) {
+    if (-not $v.Contains('${')) { return $v.Trim() }
     $pEval = [System.Text.RegularExpressions.MatchEvaluator] { param($m) [regex]::Replace($m.Groups[2].Value, '\\([$,\\])', '$1') }
     $vEval = [System.Text.RegularExpressions.MatchEvaluator] {
         param($m)
@@ -6770,6 +6785,7 @@ function Get-WuTargets([string]$text) {
     $targets = New-Object System.Collections.Generic.List[object]
     $unresolved = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $done = New-Object 'System.Collections.Generic.HashSet[string]'    # 調べ終えた接続先（JMX の書き方）
     foreach ($r in $reqs) {
         $v = @{}
         foreach ($k in $keys) { $v[$k] = $r[$k]; if (-not $v[$k]) { $v[$k] = $dflt[$k] } }
@@ -6778,6 +6794,7 @@ function Get-WuTargets([string]$text) {
         if (-not $src) { $src = 'http' }
         $src += '://' + $v.domain
         if ($v.port) { $src += ':' + $v.port }
+        if (-not $done.Add($src)) { continue }
         $hostName = Get-WuResolved $v.domain $uv
         if ($hostName.StartsWith('[', $script:Ord) -and $hostName.EndsWith(']', $script:Ord)) { $hostName = $hostName.Substring(1, $hostName.Length - 2) }
         if (-not $hostName -or $hostName.Contains('${') -or $hostName -cmatch '[\s/?#@,\[\]]') {    # , は warmup.ps1 が区切りとして読むため
@@ -6875,8 +6892,7 @@ function Write-GuiBat([string]$jmxPath, $cfg) {
         HEAP = (Get-BatValue ([string]$cfg['heap']) 'heap') }
     $text = $text.Replace("`r`n", "`n").Replace("`n", "`r`n")
     $path = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName((FullPath $jmxPath)), $stem + '_gui.bat')
-    $ascii = $true
-    foreach ($ch in $text.ToCharArray()) { if ([int]$ch -gt 127) { $ascii = $false; break } }
+    $ascii = -not [regex]::IsMatch($text, '[^\x00-\x7F]')
     if ($ascii) { $bytes = [System.Text.Encoding]::ASCII.GetBytes($text) }
     else { $bytes = [System.Text.Encoding]::GetEncoding(932).GetBytes($text) }
     Write-BytesFile $path $bytes
