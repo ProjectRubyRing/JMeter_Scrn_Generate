@@ -14,7 +14,7 @@ from pathlib import Path
 
 from support import (IS_WINDOWS, REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
                      free_port, newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
-                     update_rows,
+                     sheet_rows, update_rows,
                      write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
 JMETER = find_jmeter()
@@ -207,6 +207,67 @@ assert !expired('http://h/app/login', '/login')
         p = subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', os.pathsep.join([str(lib / '*'), str(lib / 'ext' / '*')]),
                             'groovy.ui.GroovyMain', 'session_check.groovy'], cwd=self.ws.dir, capture_output=True, timeout=60)
         self.assertEqual(p.returncode, 0, decode_output(p.stderr))
+
+    def test_add_vars_script(self):
+        """The addition keeps zero padding, and a value that is not an integer gives NOT_FOUND and a warning."""
+        root = ET.parse(self.jmx)
+        add = next(e for e in root.iter('JSR223PostProcessor') if '変数加算' in e.get('testname'))
+        self.assertEqual(add.findtext("stringProp[@name='parameters']"), 'NEXT_ID=ITEM_ID+1')
+        self.ws.path('add.groovy').write_text(add.findtext("stringProp[@name='script']"), encoding='utf-8')
+        self.ws.path('add_check.groovy').write_text("""
+class L { List w = []; void warn(String s) { w << s } }
+def log = new L()
+def script = new File('add.groovy')
+def run = { String rule, Map vars ->
+    new GroovyShell(new Binding(Parameters: rule, vars: vars, log: log, prev: [getSampleLabel: { 'S04-1_x' }])).evaluate(script)
+    vars.B
+}
+[['101', '+1', '102'], ['9', '+1', '10'], ['0', '+1', '1'], ['100', '-1', '99'],
+ ['00099', '+1', '00100'], ['099', '+1', '100'], ['0999', '+1', '1000'], ['099', '+901', '1000'], ['0100', '-1', '0099'], ['00', '+0', '00'],
+ ['7', '+001', '008'], ['0007', '+01', '0008'], ['07', '+0001', '0008'], ['12', '+000', '012'],
+ ['1', '-3', '-2'], ['0001', '-3', '-0002'], ['-5', '+2', '-3'], ['-005', '+10', '005'], [' 41 ', '+1', '42'],
+ ['0099999999999999999999', '+1', '0100000000000000000000']].each { a, n, want ->
+    def got = run('B=A' + n, [A: a])
+    assert got == want: a + n + ' -> ' + got
+}
+assert run('A=A+1', [A: '08', B: 'x']) == 'x'
+def same = [A: '08']; run('A=A+1', same); assert same.A == '09'; run('A=A+1', same); assert same.A == '10'
+assert log.w.isEmpty()
+[null, '', 'NOT_FOUND', '1.5', '1,000', 'A01', '12 34'].eachWithIndex { a, i ->
+    assert run('B=A+1', [A: a, B: 'old']) == 'NOT_FOUND'
+    assert log.w.size() == i + 1 && log.w[-1].startsWith('[変数加算] S04-1_x: A ')
+}
+assert log.w[0].contains('未設定')
+assert run('B=A', [A: '1', B: 'old']) == 'old' && log.w[-1].contains('パラメータ欄')
+""", encoding='utf-8')
+        lib = JMETER.parent.parent / 'lib'
+        p = subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', os.pathsep.join([str(lib / '*'), str(lib / 'ext' / '*')]),
+                            'groovy.ui.GroovyMain', 'add_check.groovy'], cwd=self.ws.dir, capture_output=True, timeout=60)
+        self.assertEqual(p.returncode, 0, decode_output(p.stderr))
+
+    def test_add_vars_is_used_by_the_next_screens(self):
+        """search (101) -> +1 -> detail 102 -> zero-padded number -> +1 -> next detail; a failed extraction is explained in the report."""
+        csv_path = self.ws.path('input', 'add.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        self.assertEqual(update_rows(csv_path, 'リクエスト名', '商品詳細', {
+            'URL': '/detail?id=${NEXT_ID}', '画面検証文字列': '商品102<', '変数加算': 'COUNT=NOTICE_COUNT+0001\nCOUNT=COUNT+1'}), 1)
+        add_rows_before(csv_path, '/logout', [
+            {'画面ID': 'SC06', '操作': '1 件目', 'リクエスト名': '伝票', 'メソッド': 'GET', 'URL': '/detail?id=00099', '画面検証文字列': '商品00099<',
+             '正規表現抽出': 'SLIP_NO=商品([0-9]+)<\nNONE=no such text ([0-9]+)', '変数加算': 'NEXT_SLIP_NO=SLIP_NO+1\nNONE_NEXT=NONE+1'},
+            {'画面ID': 'SC06', '操作': '次の伝票', 'リクエスト名': '次の伝票', 'メソッド': 'GET', 'URL': '/detail?id=${NEXT_SLIP_NO}', '画面検証文字列': '商品00100<'},
+            {'画面ID': 'SC06', '操作': '件数', 'リクエスト名': '件数', 'メソッド': 'GET', 'URL': '/detail?id=${COUNT}_${NONE_NEXT}',
+             '画面検証文字列': '商品0005_NOT_FOUND<'}])
+        code, out = self.ws.tool('generate', '-i', 'input/add.csv', '-s', 'input/scrn_definition_settings.csv', '-o', 'output', '-n', 'scrn_add.jmx')
+        self.assertEqual(code, 0, out)
+        d, _ = self.run_test(self.out / 'scrn_add.jmx', 'THREADS=2', 'LOOPS=2', *FAST)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('48', '0'), (d / 'scrn_result.log').read_text(encoding='utf-8')[-3000:])
+        log = (d / 'jmeter.log').read_text(encoding='utf-8')
+        self.assertEqual(log.count('[変数加算] '), 4)       # NONE only: 2 threads x 2 loops
+        self.assertIn('NONE の値が整数ではないため加算できません（「NOT_FOUND」）', log)
+        x, _ = self.report(d, 'scrn_add')
+        self.assertTrue(any('[変数加算]' in str(r) and '加算する変数の値が整数ではないため計算できませんでした' in str(r)
+                            for r in sheet_rows(x, 'ログ分析')))
 
     def test_throughput_timer_counts_only_requests(self):
         """The think time (Flow Control Action) must not use up the target number of requests; symbols in a password are kept."""

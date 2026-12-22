@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-22 00:11:58 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-22 03:41:35 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
 実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
@@ -1142,7 +1142,8 @@ Flow Control Action はサンプルを記録しないため、レポートの件
         </TransactionController>
         <hashTree>
           <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="S04-1_検索実行" enabled="true">
-            <stringProp name="TestPlan.comments">S04-1: POST http://localhost:8080/search（画面一覧 9 行目・No 5・処理区分 業務・種別 画面）</stringProp>
+            <stringProp name="TestPlan.comments">S04-1: POST http://localhost:8080/search（画面一覧 9 行目・No 5・処理区分 業務・種別 画面）
+抽出した ${ITEM_ID} に 1 を加算した値は、次の行から ${NEXT_ID} で使えます（変数加算の記入例）</stringProp>
             <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
               <collectionProp name="Arguments.arguments">
                 <elementProp name="keyword" elementType="HTTPArgument">
@@ -1194,6 +1195,55 @@ Flow Control Action はサンプルを記録しないため、レポートの件
               <stringProp name="HtmlExtractor.match_number">1</stringProp>
               <stringProp name="HtmlExtractor.extractor_impl">JSOUP</stringProp>
             </HtmlExtractor>
+            <hashTree/>
+            <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="[任意] S04-1 変数加算 NEXT_ID (JSR223 PostProcessor)" enabled="true">
+              <stringProp name="TestPlan.comments">[任意] ${ITEM_ID} の値に +1 を加算して ${NEXT_ID} に設定します（0 埋めの桁数を保ちます。値が整数でない場合は NOT_FOUND）。
+抽出の後に実行されます。パラメータ欄: 加算後の変数=加算する変数+数値（引く場合は -数値）</stringProp>
+              <stringProp name="scriptLanguage">groovy</stringProp>
+              <stringProp name="parameters">NEXT_ID=ITEM_ID+1</stringProp>
+              <stringProp name="filename"></stringProp>
+              <stringProp name="cacheKey">true</stringProp>
+              <stringProp name="script">// ============================================================
+// [任意] 変数加算（JSR223 PostProcessor。画面一覧の「変数加算」列）
+//  変数の値に数値を加算し、別の変数（同じ変数でも可）に設定します。抽出の後、後処理スクリプトの前に実行されます。
+//  パラメータ欄: 加算後の変数=加算する変数+数値（引く場合は -数値）
+//   ・0 埋めの値は桁数を保ちます（00099 に +1 → 00100）。桁が足りない場合は桁を増やします（999 に +1 → 1000）
+//   ・数値を 0 埋めで書くと、その桁数にそろえます（7 に +001 → 008）
+//   ・値が整数でない場合（未設定・NOT_FOUND など）は NOT_FOUND を設定し、jmeter.log に警告を書きます
+//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
+// ============================================================
+def rule = (Parameters ?: &apos;&apos;) =~ /\s*(\w+)\s*=\s*(\w+)\s*([+-])\s*([0-9]+)\s*/
+if (!rule.matches()) {
+    log.warn(&apos;[変数加算] &apos; + prev.getSampleLabel() + &apos;: パラメータ欄は「加算後の変数=加算する変数+数値」の形で書いてください: &apos; + Parameters)
+    return
+}
+String target = rule.group(1)
+String source = rule.group(2)
+boolean minus = rule.group(3) == &apos;-&apos;
+String number = rule.group(4)
+
+String text = vars.get(source)
+def value = (text ?: &apos;&apos;).trim() =~ /([+-]?)([0-9]+)/
+if (!value.matches()) {
+    String shown = text == null ? &apos;未設定&apos; : &apos;「&apos; + text.take(50).replaceAll(/\s+/, &apos; &apos;) + &apos;」&apos;
+    log.warn(&apos;[変数加算] &apos; + prev.getSampleLabel() + &apos;: &apos; + source + &apos; の値が整数ではないため加算できません（&apos; + shown + &apos;）。&apos; + target + &apos; は NOT_FOUND にします&apos;)
+    vars.put(target, &apos;NOT_FOUND&apos;)
+    return
+}
+BigInteger base = new BigInteger(value.group(2))
+BigInteger step = new BigInteger(number)
+BigInteger result = (value.group(1) == &apos;-&apos; ? base.negate() : base).add(minus ? step.negate() : step)
+
+// 0 埋めの桁数: 値と数値のうち、0 埋めで書かれているものの長いほう
+int width = 0
+[value.group(2), number].each { String s -&gt;
+    if (s.length() &gt; 1 &amp;&amp; s.startsWith(&apos;0&apos;)) {
+        width = Math.max(width, s.length())
+    }
+}
+vars.put(target, (result.signum() &lt; 0 ? &apos;-&apos; : &apos;&apos;) + result.abs().toString().padLeft(width, &apos;0&apos;))
+</stringProp>
+            </JSR223PostProcessor>
             <hashTree/>
             <ResponseAssertion guiclass="AssertionGui" testclass="ResponseAssertion" testname="[必須] S04-1 ステータス検証 200 (Response Assertion)" enabled="true">
               <stringProp name="TestPlan.comments">[必須] HTTP ステータス（リダイレクト後の最終の応答）が 200 であることを検証します。</stringProp>

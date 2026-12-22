@@ -647,6 +647,44 @@ class GenerateTest(unittest.TestCase):
         for cname in ['未使用ループ', '区分跨ぎ', '重複トランザクション']:
             self.assertNotIn(cname, names)
 
+    def test_add_vars_column(self):
+        """変数加算: one PostProcessor per line, after the extractors and before the post script; mistakes are reported with the row."""
+        csv_path = self.ws.path('input', 'add.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        self.assertEqual(update_rows(csv_path, 'リクエスト名', '検索実行', {
+            'JSON抽出': 'ROWS[*]=$.rows',
+            '変数加算': 'NEXT_ID=ITEM_ID+1\n${PREV_ID} = ${ITEM_ID} - 001\n ＮＯ２＝ITEM_ID＋１０\nNO3=NO2+-5\nBAD=ITEM_ID\nBAD=ITEM_ID+1.5\n'
+                        'BAD=ITEM_ID+${STEP}\nR=ROWS+1\nR1=ROWS_1+1',
+            '後処理スクリプト': "log.info(vars.get('NEXT_ID'))"}), 1)
+        add_rows_before(csv_path, '/logout', [{'No': '6a', '種別': 'デバッグ', '変数加算': 'X=ITEM_ID+1'}])
+        code, out = self.ws.tool('generate', '-i', 'input/add.csv', '-s', 'input/scrn_definition_settings.csv', '-o', 'out_add')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_add', 'scrn_test.jmx'))).getroot()
+        sampler = next(e for e in root.iter('hashTree') if any(k.get('testname', '').startswith('[任意] S04-1 変数加算') for k in e))
+        kids = [k for k in sampler if k.tag != 'hashTree']
+        adds = [k for k in kids if '変数加算' in k.get('testname')]
+        self.assertEqual([k.findtext("stringProp[@name='parameters']") for k in adds],
+                         ['NEXT_ID=ITEM_ID+1', 'PREV_ID=ITEM_ID-001', 'NO2=ITEM_ID+10', 'NO3=NO2-5', 'R=ROWS+1', 'R1=ROWS_1+1'])
+        self.assertEqual({k.tag for k in adds}, {'JSR223PostProcessor'})
+        tags = [k.tag for k in kids]
+        self.assertGreater(kids.index(adds[0]), max(i for i, t in enumerate(tags) if t in ('RegexExtractor', 'HtmlExtractor', 'JSONPostProcessor')))
+        self.assertEqual(kids[kids.index(adds[-1]) + 1].get('testname'), '[任意] S04-1 後処理 (JSR223 PostProcessor)')
+        warnings = [line for line in out.splitlines() if '変数加算' in line]
+        self.assertEqual(len([w for w in warnings if '（無視します）: BAD=' in w]), 3, out)
+        self.assertEqual(len([w for w in warnings if 'ROWS は全件抽出' in w and 'ROWS_1' in w]), 1, out)
+        self.assertEqual(len([w for w in warnings if 'URL のある行' in w]), 1, out)
+        self.assertEqual(len(warnings), 5, out)
+
+    def test_definition_without_add_vars_column_still_works(self):
+        rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
+        i = rows[0].index('変数加算')
+        write_csv(self.ws.path('input', 'old.csv'), [r[:i] + r[i + 1:] for r in rows])
+        code, out = self.ws.tool('generate', '-i', 'input/old.csv', '-s', 'input/scrn_definition_settings.csv', '-o', 'out_old')
+        self.assertEqual(code, 0, out)
+        names = [n for _, n, _ in jmx_elements(self.ws.path('out_old', 'scrn_test.jmx'))]
+        self.assertFalse([n for n in names if '変数加算' in n])
+        self.assertIn('[任意] S04-1 CSS抽出 SEARCH_ID (CSS Selector Extractor)', names)
+
     def test_extractor_match_number_and_thread_group_options(self):
         csv_path = self.ws.path('input', 'ext.csv')
         settings_path = self.ws.path('input', 'ext_settings.csv')

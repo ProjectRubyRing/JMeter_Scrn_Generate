@@ -48,7 +48,7 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 
 ## 画面定義（scrn_definition.xlsx）
 
-- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax / デバッグ）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・思考時間・デバッグサンプラー（`Y` / `前` / `後` / `前後` / `DISABLE`、または URL 空欄の単独行）などを指定できます。
+- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax / デバッグ）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・変数加算（`NEXT_ID=ITEM_ID+1`。0 埋めの桁数を保持）・思考時間・デバッグサンプラー（`Y` / `前` / `後` / `前後` / `DISABLE`、または URL 空欄の単独行）などを指定できます。
 - **ロジックコントローラ**: Loop / If / While / ForEach / Once Only / Simple / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Transaction / Include の各ロジックコントローラを定義します。「親コントローラID」による入れ子（ネスト）、`prop=変数名` による共通変数 / `-J` 連携、画面操作単位 / リクエスト単位の切替に対応しています。自動生成 JMX に手動で独自コントローラを追加する手順は [docs/JMeter_Manual_Controller_Guide.xlsx](docs/JMeter_Manual_Controller_Guide.xlsx)（Base64: `docs/JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
 - **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・開始遅延・同一ユーザー扱い・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
 - **差し込み要素**: 画面テストの要素を 1 行ずつ、区分（**必須** / **任意**）と差し込み（**ON** / **OFF** / **DISABLE**）で付け外しします。必須の要素を OFF / DISABLE にすると、generate が影響を警告します。
