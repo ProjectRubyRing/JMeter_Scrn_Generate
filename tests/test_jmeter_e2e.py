@@ -124,6 +124,12 @@ class JMeterE2ETest(unittest.TestCase):
             stats = m.stats()
         info = read_run_info(d)
         self.assertEqual((info['login_ng'], info['login_ok']), ('1', '1'))
+        # the last request of the login succeeded, but the screen operation contains the failed login
+        self.assertEqual((info['tx_ng'], info['req_ng']), ('1', '1'))
+        self.assertIn('\t画面操作\tNG\t', (d / 'scrn_result.log').read_text(encoding='utf-8'))
+        _, out = self.report(d, 'bad_login')
+        self.assertIn('総合判定: 不合格', out)
+        self.assertRegex(out, r'\[重大\] S02_SC01_ログイン_ログインボタン押下 エラー率')
         self.assertEqual(stats.get('req POST /login'), 2)
         self.assertEqual(stats.get('req GET /api/notice'), 2)
         self.assertEqual(stats.get('req GET /search'), 1)

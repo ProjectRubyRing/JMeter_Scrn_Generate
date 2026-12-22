@@ -57,6 +57,33 @@ class ReportTest(unittest.TestCase):
         self.assertIn('100 ms 以内に成功したのは 1 件（25.00%）です', out)
         self.assertIn('照合', out)
 
+    def test_interrupted_screen_operation_with_failed_request_is_an_error(self):
+        """JMeter writes success=true when the last request succeeded, even if an earlier one failed."""
+        message = 'Number of samples in transaction : 2, number of failing samples : '
+        rows = [[START + i, 10, 'S02_ログイン', '200' if n == '0' else '', message + n, 'true'] for i, n in enumerate(['0', '1', '10', '0'])]
+        requests = [[START, 5, 'S02-1_認証', 200, 'OK', 'true'], [START, 5, 'S02-1_認証', 200, 'OK', 'false']]
+        tags = ''.join('<sample t="%d" ts="%d" lb="%s" rc="%s" rm="%s" s="%s"/>' % (r[1], r[0], r[2], r[3], r[4], r[5])
+                       for r in rows + requests)
+        jtl = self.result / 'result.jtl'
+        log = self.result / 'scrn_result.log'
+        for kind in ('csv', 'xml', 'log'):
+            with self.subTest(kind=kind):
+                if kind == 'csv':
+                    write_csv(jtl, [HEADER] + rows + requests)
+                elif kind == 'xml':
+                    jtl.write_text('<testResults version="1.2">' + tags + '</testResults>', encoding='utf-8')
+                else:
+                    jtl.unlink()
+                    log.write_text(''.join('2026-01-01 12:00:00.00%d\t画面操作\tOK\t200\t10\t0\tS02_ログイン\t\tT 1-1\t%s\n' % (i, r[4])
+                                           for i, r in enumerate(rows)), encoding='utf-8')
+                # run_info.txt of an older JMX counted only success=false
+                (self.result / 'run_info.txt').write_text('tx_total=4\ntx_ng=0\n', encoding='utf-8')
+                out = self.report()
+                self.assertIn('画面操作 4 件 / エラー率 50.00%', out)
+                self.assertIn('総合判定: 不合格', out)
+                if kind != 'log':
+                    self.assertIn(['4 / 2', '4 / 2', '一致'], [r[1:4] for r in sheet_rows(self.book, '試験情報')])
+
     def test_screen_throughput_and_apdex(self):
         rows = [HEADER] + [[START + 1000 * i, 800, 'S01_検索', 200, TX + '0', 'true'] for i in range(4)]
         write_csv(self.result / 'result.jtl', rows)

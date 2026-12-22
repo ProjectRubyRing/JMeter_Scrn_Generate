@@ -329,7 +329,8 @@ public static class ScrnArr {
         public readonly List<InputLabel> Labels = new List<InputLabel>();
         public readonly List<InputThread> Threads = new List<InputThread>();
         readonly NameTable labelIds = new NameTable(), threadIds = new NameTable();
-        const string TransactionMessage = "Number of samples in transaction";
+        const string TransactionMessage = "Number of samples in transaction", FailingMessage = "number of failing samples : ";
+        public int Restored;    // success は true でも、失敗したリクエストを含むため失敗とした画面操作の件数
         static readonly long MaxTime = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
 
         static string Field(string[] fields, int i) {
@@ -348,6 +349,15 @@ public static class ScrnArr {
         static bool Size(string[] fields, int i, out long n) {
             n = 0;
             return i < 0 || Size(fields[i], out n);
+        }
+        // 画面操作の応答メッセージにある、失敗したリクエストの件数が 1 以上か。
+        // 途中で次の反復へ移ると、JMeter（Transaction Controller）は最後のリクエストの成否だけを success に書くため、件数でも判断する。
+        public static bool HasFailing(string message) {
+            if (!message.StartsWith(TransactionMessage, StringComparison.Ordinal)) return false;
+            int p = message.IndexOf(FailingMessage, StringComparison.Ordinal);
+            if (p < 0) return false;
+            p += FailingMessage.Length;
+            return p < message.Length && message[p] >= '1' && message[p] <= '9';
         }
         static bool IsSuccessCode(string code) {
             return code.Length == 3 && (code[0] == '2' || code[0] == '3')
@@ -407,6 +417,7 @@ public static class ScrnArr {
                 if (!ok && !string.Equals(f[Success], "false", StringComparison.OrdinalIgnoreCase)) return false;
             } else ok = IsSuccessCode(code);
             string thread = Field(f, Thread), url = Field(f, Url), message = Field(f, Message);
+            if (ok && HasFailing(message)) { ok = false; Restored++; }
             int li = LabelId(f[Label]);
             InputLabel l = Labels[li];
             if (l.Count == 0) l.Thread = thread;
@@ -472,6 +483,8 @@ public static class ScrnArr {
                 && !(ends[Url] - starts[Url] == 4 && string.CompareOrdinal(line, starts[Url], "null", 0, 4) == 0))) return false;
             if (!l.Tx && Message >= 0 && ends[Message] - starts[Message] >= TransactionMessage.Length
                 && string.CompareOrdinal(line, starts[Message], TransactionMessage, 0, TransactionMessage.Length) == 0) return false;
+            // 画面操作は、失敗したリクエストが 0 件（メッセージの末尾が「 0」）のときだけ、ここで成功とする
+            if (l.Tx && Message >= 0 && !(ends[Message] - starts[Message] > 2 && line[ends[Message] - 1] == '0' && line[ends[Message] - 2] == ' ')) return false;
             int ti = -1;
             if (Thread >= 0 && starts[Thread] < ends[Thread]) {
                 ti = threadIds.Find(line, starts[Thread], ends[Thread]);
@@ -624,6 +637,7 @@ public static class ScrnArr {
                                 continue;
                             }
                             if (s == null) ok = IsSuccessCode(code);
+                            if (ok && HasFailing(message)) { ok = false; Restored++; }
                         }
                         var d = new SampleDetail { Ts = time, El = elapsed, Ok = ok, Label = Attribute(x, "lb"), Code = code, Msg = message, Thread = Attribute(x, "tn") };
                         bool detail = details.Count < maxDetail, failures = detail || (collect && !ok);
@@ -726,6 +740,7 @@ public static class ScrnArr {
                 long time = date.ToUnixTimeMilliseconds();
                 if (time < 0 || time > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() - elapsed) { Bad++; continue; }
                 bool tx = f[1] == "画面操作", ok = f[2] == "OK";
+                if (tx && ok && f.Length > 9 && SampleInput.HasFailing(f[9])) ok = false;
                 if (tx) { TxTotal++; if (!ok) TxNg++; }
                 else { Total++; if (!ok) Ng++; }
                 if (all || (!tx && !ok && Ng <= details)) {
@@ -2411,7 +2426,7 @@ function Read-JMeterLog([string]$path) {
 # ============================================================================= 入力: 集計データ（JTL などから作る共通の形式）
 function New-Data {
     $D = @{
-        Source = ''; Format = ''; N = 0; Bad = 0; XmlIncomplete = $false; SourceCount = 1; UsedApiLog = $false
+        Source = ''; Format = ''; N = 0; Bad = 0; Restored = 0; XmlIncomplete = $false; SourceCount = 1; UsedApiLog = $false
         Ts = New-Object 'System.Collections.Generic.List[long]'; El = New-Object 'System.Collections.Generic.List[int]'
         Ok = New-Object 'System.Collections.Generic.List[bool]'; Li = New-Object 'System.Collections.Generic.List[int]'
         At = New-Object 'System.Collections.Generic.List[int]'; By = New-Object 'System.Collections.Generic.List[long]'
@@ -2551,6 +2566,7 @@ function Merge-SampleInput($D, $in, [int]$srcId, [bool]$nonHttpByUrl) {
     if ($previousCount -gt 0) { $in.MapThreads($previousCount, $ids) }
     $D.N = $D.Ts.Count
     $D.Bad += $in.Bad
+    $D.Restored += $in.Restored
 }
 function ParseJtlTime([string]$s) {
     $ts = 0L
@@ -5868,7 +5884,14 @@ function Complete-ReportBook($ctx) {
         } else {
             Add-CountCheck $checks '実行情報' 'リクエスト' $req $runInfo['req_total'] $runInfo['req_ng'] 'run_info.txt の req_total と req_ng を使います。'
             if ($screen -or $runInfo['tx_total'] -gt 0 -or $runInfo['tx_ng'] -gt 0) {
-                Add-CountCheck $checks '実行情報' '画面操作' $tx $runInfo['tx_total'] $runInfo['tx_ng'] 'run_info.txt の tx_total と tx_ng を使います。'
+                $txNg = $runInfo['tx_ng']
+                $txNote = 'run_info.txt の tx_total と tx_ng を使います。'
+                # 以前の版の JMX は、JMeter が成功と記録した途中終了の画面操作を tx_ng に数えていない
+                if ($DAll.Restored -gt 0 -and [string]$txNg -match '^[0-9]{1,15}$' -and [long]$txNg + $DAll.Restored -eq $tx.Err) {
+                    $txNg = [string]$tx.Err
+                    $txNote += 'tx_ng（' + $runInfo['tx_ng'] + ' 件）に、JMeter が成功と記録した途中終了の画面操作 ' + (N0 $DAll.Restored) + ' 件を加えています。'
+                }
+                Add-CountCheck $checks '実行情報' '画面操作' $tx $runInfo['tx_total'] $txNg $txNote
             }
         }
     }
@@ -6108,7 +6131,7 @@ $script:ItemDescs = @(
     @('サマリー', '*', '終了日時', '日時', '最後のリクエストの終了時刻（timeStamp + elapsed の最大値）です。', '', ''),
     @('サマリー', '*', '実行時間', '時間', '終了日時 − 開始日時です。', '', ''),
     @('サマリー', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の allThreads 列の最大値です。', '計画したスレッド数（THREADS）に達しているかを確認します。', 'allThreads 列が無い場合は「-」です。'),
-    @('サマリー', '*', '画面操作の総数', '件', '集計した画面操作（Transaction Controller の行）の件数です。主要指標では成功・エラーの内訳も表示します（画面操作のリクエストのどれかが失敗すると、その画面操作はエラー）。', '', ''),
+    @('サマリー', '*', '画面操作の総数', '件', '集計した画面操作（Transaction Controller の行）の件数です。主要指標では成功・エラーの内訳も表示します（画面操作のリクエストのどれかが失敗すると、その画面操作はエラー）。', '', 'JTL の success が true でも、応答メッセージの失敗件数（number of failing samples）が 1 以上ならエラーとして数えます。途中で次の反復へ移ると、JMeter は最後のリクエストの成否だけを success に書くためです。'),
     @('サマリー', '*', '総リクエスト数', '件', '集計したリクエストの件数（JTL の行数。1 行 = 1 リクエスト）です。主要指標では成功・エラーの内訳も表示します。', '', ''),
     @('サマリー', '*', '画面操作の件数', '件', '画面操作（Transaction Controller の行。S01_～）の件数と種類の数です。画面操作の応答時間は、その画面操作のリクエストの応答時間の合計（思考時間を含まない）です。', '', ''),
     @('サマリー', '*', 'リクエストの件数', '件', 'HTTP リクエストの行（S01-1_～）の件数と種類の数です（リダイレクト・埋め込みリソースの行は含めない）。', '', ''),
@@ -6711,7 +6734,7 @@ function Build-Guide {
     SetWs $sh 2 @(22, 26, 9, 50, 50, 8)
     $sh.FreezeRows = 5
     $tb = Guide-Table $sh $r @((Col '項目' '' '' 1 $true), (Col 'レポートの表記・ラベル' '' '' 1 $true), (Col '単位' '' 'c' 1 $true), (Col '意味・算出方法' '' '' 1 $true), (Col '見方・注意点' '' '' 2 $true)) @(
-        @('画面操作', 'S01_画面ID_画面名_操作（画面操作（ラベル））', '-', '利用者の 1 回の操作（画面の表示・ボタンの押下）。JMX の Transaction Controller（親サンプルを作らない設定）が、その中のリクエストが終わったときに 1 行を JTL に書きます。JTL の responseMessage が「Number of samples in transaction : N, number of failing samples : M」の行です。', 'サマリーの判定・画面別統計・応答時間分布の単位です。番号（S01・S02 …）は画面一覧の順番です。'),
+        @('画面操作', 'S01_画面ID_画面名_操作（画面操作（ラベル））', '-', '利用者の 1 回の操作（画面の表示・ボタンの押下）。JMX の Transaction Controller（親サンプルを作らない設定）が、その中のリクエストが終わったときに 1 行を JTL に書きます。JTL の responseMessage が「Number of samples in transaction : N, number of failing samples : M」の行です。M が 1 以上なら、success が true でもエラーとして数えます（ログインの失敗などで途中から次の反復へ移ると、JMeter は最後のリクエストの成否だけを success に書くため）。', 'サマリーの判定・画面別統計・応答時間分布の単位です。番号（S01・S02 …）は画面一覧の順番です。'),
         @('画面操作の応答時間', '画面別統計の「平均」「パーセンタイル」', 'ms', 'その画面操作の中のリクエストの応答時間の合計（リダイレクト・埋め込みリソースの取得・Ajax を含む）。思考時間（Flow Control Action の一時停止）とタイマー・前処理 / 後処理の時間は含みません（Transaction Controller の「タイマーを含める」をオフにしています）。', '利用者が操作してから画面が表示し終わるまでの待ち時間の目安です。JMeter はリクエスト・埋め込みリソースを順番に（埋め込みリソースは設定 embedded_parallel の本数で並列に）取得するため、ブラウザの表示時間と完全には一致しません。JavaScript の実行・描画の時間は含みません。'),
         @('画面操作のエラー', '画面別統計の「エラー」「エラー率」', '件・%', 'その画面操作のリクエスト（とサブリクエスト）のうち 1 つでも失敗した場合に、画面操作をエラーとします（JTL の success = false）。', 'エラーの原因はリクエストの単位で調べます（エラー分析シートはリクエストの単位）。'),
         @('リクエスト', 'S01-1_リクエスト名（リクエスト（ラベル））', '-', '画面一覧の 1 行の HTTP リクエスト（画面本体の HTML・フォームの送信・Ajax）。番号は「画面操作の番号-その中の順番」です。', 'リクエスト別統計・エラー分析・周期・スパイク分析の単位です。リクエストの応答時間は、そのリクエストのリダイレクトと埋め込みリソースの取得を含みます。'),
