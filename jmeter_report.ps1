@@ -51,14 +51,16 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-# JTL の読み込みと集計用の補助（C# 5。起動時に 1 回だけコンパイル）
+# 件数の多い処理（JTL の読み込み・集計、シートの XML の作成）の補助（C# 5。起動時に 1 回だけコンパイル）
 if (-not ('ScrnArr' -as [type])) {
-    Add-Type -TypeDefinition @'
+    $source = @'
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
 
 public static class ScrnArr {
     // 区切り文字の推定では先頭行だけを調べる。実際の読み込みでは引用符内の改行を含めて 1 件とする。
@@ -121,73 +123,285 @@ public static class ScrnArr {
         } catch (ArgumentOutOfRangeException) { return false; }
     }
 
-    public sealed class CsvLabel {
+    // ---- 読み込み（JTL の CSV・XML と結果ログで共通）
+    static readonly Regex Spaces = new Regex(@"\s+", RegexOptions.CultureInvariant);
+    static readonly Regex Numbers = new Regex("[0-9][0-9,.]*", RegexOptions.CultureInvariant);
+    // 改行・連続する空白を 1 つの空白にして 1 行にする（max 文字を超える分は … で省略）
+    public static string OneLine(string s, int max) {
+        if (string.IsNullOrEmpty(s)) return "";
+        bool plain = !char.IsWhiteSpace(s[0]) && !char.IsWhiteSpace(s[s.Length - 1]);
+        for (int i = 1; plain && i < s.Length; i++)
+            if (char.IsWhiteSpace(s[i]) && (s[i] != ' ' || s[i - 1] == ' ')) plain = false;
+        string t = plain ? s : Spaces.Replace(s, " ").Trim();
+        return max > 0 && t.Length > max ? t.Substring(0, max) + "…" : t;
+    }
+
+    static bool Has(string text, string pattern) {
+        return Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
+    // エラーを分類する（HTTP 5xx / 4xx / 3xx・検証エラー・応答時間超過・タイムアウト・接続エラー・名前解決 / TLS・その他）
+    public static string ErrorClass(string code, string message, string failure) {
+        // 画面テストの検証（jmeter_scrn_tool の JMX）: セッション切れ検出・エラー文字列検出（Response Assertion の「含まない」）
+        if (failure.Contains("セッション切れ")) return "ESES";
+        int status;
+        if (code.Length == 3 && int.TryParse(code, NumberStyles.None, Inv, out status)) {
+            if (status < 400 && Has(failure, "expected not to (contain|match|equal)")) return "EERR";
+            if (status >= 500) return "E5XX";
+            if (status >= 400) return "E4XX";
+            if (status >= 300 && failure.Length == 0) return "E3XX";
+            if (Has(failure, "lasted too long")) return "EDUR";
+            if (status >= 300) return "E3XX";
+            return failure.Length != 0 ? "EASR" : "EOTH";
+        }
+        string all = code + " " + message + " " + failure;
+        if (Has(all, "SocketTimeoutException|timed out|ConnectTimeout|TimeoutException")) return "ETMO";
+        if (Has(all, "ConnectException|Connection refused|NoHttpResponseException|failed to respond|Connection reset|SocketException|Broken pipe|BindException|NoRouteToHost|ConnectionClosed|Connection closed")) return "ECON";
+        if (Has(all, "UnknownHostException|SSL|TLS|Certificate|handshake")) return "ENET";
+        // 応答を受け取る前の例外（応答コード =「Non HTTP response code: 例外の名前」）は、検証の失敗メッセージがあっても
+        // 応答内容の検証エラーではない
+        if (code.StartsWith("Non HTTP response code", StringComparison.OrdinalIgnoreCase)) return "EOTH";
+        if (Has(failure, "lasted too long")) return "EDUR";
+        return failure.Length != 0 ? "EASR" : "EOTH";
+    }
+
+    // 種類ごとのエラー（分類 + 応答コード + メッセージ。数字は # に置き換えてまとめる）
+    public sealed class ErrorGroup {
+        public string Cls, Code, Msg, Fm;
+        public long Count, First = long.MaxValue, Last = long.MinValue;
+        public readonly Dictionary<int,long> ByLabel = new Dictionary<int,long>(), LFirst = new Dictionary<int,long>(), LLast = new Dictionary<int,long>();
+        public ErrorGroup Select(int[] map) {
+            var g = new ErrorGroup { Cls = Cls, Code = Code, Msg = Msg, Fm = Fm };
+            foreach (var pair in ByLabel) {
+                int label = map[pair.Key];
+                if (label < 0) continue;
+                g.ByLabel[label] = pair.Value;
+                g.Count += pair.Value;
+                g.LFirst[label] = LFirst[pair.Key];
+                g.LLast[label] = LLast[pair.Key];
+                g.First = Math.Min(g.First, LFirst[pair.Key]);
+                g.Last = Math.Max(g.Last, LLast[pair.Key]);
+            }
+            return g.Count > 0 ? g : null;
+        }
+    }
+    public sealed class ErrorSample {
+        public long Ts;
+        public int Li, El;
+        public string Code, Msg, Fm, Thread, Url, Cls;
+        // 取り出したラベルの分だけの写し（map: 元のラベルの番号 → 新しい番号。対象外は -1）。対象外なら null
+        public ErrorSample Select(int[] map) {
+            if (map[Li] < 0) return null;
+            var copy = (ErrorSample)MemberwiseClone();
+            copy.Li = map[Li];
+            return copy;
+        }
+    }
+    public sealed class ErrorTable {
+        // 同じ応答コード・メッセージのエラーは、分類と文字列の整形を 1 回だけ行う
+        sealed class Kind { public ErrorGroup Group; public string Msg, Fm; }
+        readonly Dictionary<string,object> groups;
+        readonly List<object> samples;
+        readonly int limit;
+        readonly Dictionary<string,Kind> kinds = new Dictionary<string,Kind>(StringComparer.Ordinal);
+        public ErrorTable(Dictionary<string,object> groups, List<object> samples, int limit) {
+            this.groups = groups; this.samples = samples; this.limit = limit;
+        }
+        Kind Find(string code, string message, string failure) {
+            string raw = code + '\u0001' + message + '\u0001' + failure;
+            Kind kind;
+            if (kinds.TryGetValue(raw, out kind)) return kind;
+            string cls = ErrorClass(code, message, failure);
+            kind = new Kind { Msg = OneLine(message, 200), Fm = OneLine(failure, 400) };
+            string text = Numbers.Replace(kind.Fm.Length != 0 ? kind.Fm : kind.Msg, "#");
+            if (text.Length > 120) text = text.Substring(0, 120);
+            string key = cls + '\u0001' + code + '\u0001' + text;
+            object found;
+            if (groups.TryGetValue(key, out found)) kind.Group = (ErrorGroup)found;
+            else groups.Add(key, kind.Group = new ErrorGroup { Cls = cls, Code = code, Msg = kind.Msg, Fm = kind.Fm });
+            if (kinds.Count >= 5000) kinds.Clear();
+            kinds.Add(raw, kind);
+            return kind;
+        }
+        public void Add(int label, long time, int elapsed, string code, string message, string failure, string thread, string url) {
+            Kind kind = Find(code, message, failure);
+            ErrorGroup g = kind.Group;
+            g.Count++;
+            g.First = Math.Min(g.First, time);
+            g.Last = Math.Max(g.Last, time);
+            long n;
+            g.ByLabel.TryGetValue(label, out n);
+            g.ByLabel[label] = n + 1;
+            if (!g.LFirst.TryGetValue(label, out n) || time < n) g.LFirst[label] = time;
+            if (!g.LLast.TryGetValue(label, out n) || time > n) g.LLast[label] = time;
+            if (samples.Count < limit) samples.Add(new ErrorSample {
+                Ts = time, Li = label, El = elapsed, Code = code, Msg = kind.Msg, Fm = kind.Fm, Thread = thread, Url = url, Cls = g.Cls });
+        }
+    }
+
+    // 名前 → 番号の表。行の一部を文字列として切り出さずに引ける
+    public sealed class NameTable {
+        readonly List<string> names = new List<string>();
+        readonly List<int> next = new List<int>();
+        int[] buckets = new int[256];       // 番号 + 1（0 は空）
+        public int Count { get { return names.Count; } }
+        static int Hash(string s, int start, int end) {
+            uint h = 2166136261;
+            for (int i = start; i < end; i++) h = (h ^ s[i]) * 16777619;
+            return (int)(h ^ (h >> 15));
+        }
+        public int Find(string s, int start, int end) {
+            for (int i = buckets[Hash(s, start, end) & (buckets.Length - 1)] - 1; i >= 0; i = next[i]) {
+                string name = names[i];
+                if (name.Length == end - start && string.CompareOrdinal(name, 0, s, start, name.Length) == 0) return i;
+            }
+            return -1;
+        }
+        public int Add(string name) {
+            if (names.Count == buckets.Length) {
+                buckets = new int[buckets.Length * 2];
+                for (int i = 0; i < names.Count; i++) Link(i, true);
+            }
+            names.Add(name);
+            Link(names.Count - 1, false);
+            return names.Count - 1;
+        }
+        void Link(int id, bool existing) {
+            string name = names[id];
+            int b = Hash(name, 0, name.Length) & (buckets.Length - 1);
+            if (existing) next[id] = buckets[b] - 1; else next.Add(buckets[b] - 1);
+            buckets[b] = id + 1;
+        }
+    }
+
+    public sealed class InputLabel {
         public string Name, Thread, Url = "", Api, Cont, Cat;
-        public bool Tx;
+        public bool Tx, NonHttp;
         public int Min = int.MaxValue, Max;
         public long Count, Errors, Connections, First = long.MaxValue, Last;
         public double Sum, Bytes, Sent, Latency, Connect;
         public readonly Dictionary<string,long> Codes = new Dictionary<string,long>();
+        // 同じ応答コードが続く間は、表を引かずに数える
+        string runCode;
+        long runCount;
+        public bool SameCode(string s, int start, int end) {
+            return runCode != null && runCode.Length == end - start && string.CompareOrdinal(runCode, 0, s, start, runCode.Length) == 0;
+        }
+        public void AddCode() { runCount++; }
+        public void AddCode(string code) {
+            if (!string.Equals(code, runCode)) { Flush(); runCode = code; }
+            runCount++;
+        }
+        public void Flush() {
+            if (runCount == 0) return;
+            long n;
+            Codes.TryGetValue(runCode, out n);
+            Codes[runCode] = n + runCount;
+            runCount = 0;
+        }
     }
-    public sealed class CsvThread {
+    public sealed class InputThread {
         public string Name;
         public int Max;
         public long Count;
     }
-    public sealed class CsvError {
-        public int Row;
-        public string Code, Message, Failure, Thread, Url;
+    // エラーの詳細（error_detail.xml・結果ログの 1 件）
+    public sealed class SampleDetail {
+        public long Ts;
+        public int El;
+        public bool Ok;
+        public string Label, Code, Msg, Thread, Url, Method, Query, ReqHeader, Sampler, Request, Response, RespHeader, Assertions;
     }
 
-    // 数値は検証後に既存の列に直接追加する。エラーの分類は XML と共通で、1 バッチ分だけ渡す。
-    public sealed class CsvInput {
+    // 1 件ずつの値は既存の列に直接追加し、ラベル・スレッドごとの合計は番号順の一覧に集める。
+    public sealed class SampleInput {
         public List<long> Ts, By, Sb;
-        public List<int> El, Li, At, Lt, Cn, St, Ph, Src, Th;
+        public List<int> El, Li, At, Lt, Cn, Src, Th;
         public List<bool> Ok;
+        public ErrorTable Errors;
         public int Source, Bad, MinCols;
         public int Timestamp, Elapsed, Label, Code, Message, Thread, Success, Failure, Bytes, Sent,
-                   GroupThreads, AllThreads, Url, Latency, Connect, Api, Container, Category, Stage, Phase;
+                   GroupThreads, AllThreads, Url, Latency, Connect;
         public string[] Pending;
-        public readonly List<CsvLabel> Labels = new List<CsvLabel>();
-        public readonly List<CsvThread> Threads = new List<CsvThread>();
-        public readonly List<CsvError> Errors = new List<CsvError>();
-        readonly Dictionary<string,int> labelIds = new Dictionary<string,int>(StringComparer.Ordinal);
-        readonly Dictionary<string,int> threadIds = new Dictionary<string,int>(StringComparer.Ordinal);
-        static readonly Dictionary<string,int> Phases = new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase) {
-            {"RAMP", 1}, {"SETTLE", 2}, {"EVAL", 3}, {"TRANS", 4}, {"END", 5}
-        };
+        // XML の読み取り結果。値の無い属性がある列は、平均・合計の対象にしない
+        public int Count;
+        public bool Truncated, HasUrl;
+        public bool HasSuccess = true, HasLatency = true, HasConnect = true, HasAllThreads = true, HasGroupThreads = true, HasSent = true, HasBytes = true;
+        public readonly List<InputLabel> Labels = new List<InputLabel>();
+        public readonly List<InputThread> Threads = new List<InputThread>();
+        readonly NameTable labelIds = new NameTable(), threadIds = new NameTable();
+        const string TransactionMessage = "Number of samples in transaction", FailingMessage = "number of failing samples : ";
+        public int Restored;    // success は true でも、失敗したリクエストを含むため失敗とした画面操作の件数
         static readonly long MaxTime = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
 
         static string Field(string[] fields, int i) {
             return i >= 0 && i < fields.Length ? fields[i] : "";
         }
+        static bool Number(string s, out int n) {
+            return int.TryParse(s, NumberStyles.Integer, Inv, out n) && n >= 0;
+        }
+        static bool Size(string s, out long n) {
+            return long.TryParse(s, NumberStyles.Integer, Inv, out n) && n >= 0;
+        }
         static bool Number(string[] fields, int i, out int n) {
             n = 0;
-            return i < 0 || (int.TryParse(fields[i], NumberStyles.Integer, Inv, out n) && n >= 0);
+            return i < 0 || Number(fields[i], out n);
         }
         static bool Size(string[] fields, int i, out long n) {
             n = 0;
-            return i < 0 || (long.TryParse(fields[i], NumberStyles.Integer, Inv, out n) && n >= 0);
+            return i < 0 || Size(fields[i], out n);
+        }
+        // 画面操作の応答メッセージにある、失敗したリクエストの件数が 1 以上か。
+        // 途中で次の反復へ移ると、JMeter（Transaction Controller）は最後のリクエストの成否だけを success に書くため、件数でも判断する。
+        public static bool HasFailing(string message) {
+            if (!message.StartsWith(TransactionMessage, StringComparison.Ordinal)) return false;
+            int p = message.IndexOf(FailingMessage, StringComparison.Ordinal);
+            if (p < 0) return false;
+            p += FailingMessage.Length;
+            return p < message.Length && message[p] >= '1' && message[p] <= '9';
+        }
+        static bool IsSuccessCode(string code) {
+            return code.Length == 3 && (code[0] == '2' || code[0] == '3')
+                && code[1] >= '0' && code[1] <= '9' && code[2] >= '0' && code[2] <= '9';
         }
 
         public int LabelId(string name) {
-            int id;
-            if (!labelIds.TryGetValue(name, out id)) {
-                id = Labels.Count;
-                labelIds.Add(name, id);
-                Labels.Add(new CsvLabel { Name = name });
+            int id = labelIds.Find(name, 0, name.Length);
+            if (id < 0) {
+                id = labelIds.Add(name);
+                Labels.Add(new InputLabel { Name = name });
             }
             return id;
         }
-        public int ThreadId(string name) {
-            int id;
-            if (!threadIds.TryGetValue(name, out id)) {
-                id = Threads.Count;
-                threadIds.Add(name, id);
-                Threads.Add(new CsvThread { Name = name });
+        int ThreadId(string name) {
+            if (name.Length == 0) return -1;
+            int id = threadIds.Find(name, 0, name.Length);
+            if (id < 0) {
+                id = threadIds.Add(name);
+                Threads.Add(new InputThread { Name = name });
             }
             return id;
         }
+        // 検証済みの 1 件を追加する（応答コードは呼び出し元で数える）
+        void Store(int li, int ti, long time, int elapsed, bool ok, int all, int group, long bytes, long sent, int latency, int connect) {
+            InputLabel l = Labels[li];
+            l.Count++; l.Sum += elapsed; l.Bytes += bytes; l.Sent += sent;
+            l.Latency += latency; l.Connect += connect;
+            if (connect > 0) l.Connections++;
+            if (!ok) l.Errors++;
+            l.Min = Math.Min(l.Min, elapsed); l.Max = Math.Max(l.Max, elapsed);
+            l.First = Math.Min(l.First, time); l.Last = Math.Max(l.Last, time + elapsed);
+            if (ti >= 0) {
+                Threads[ti].Count++;
+                Threads[ti].Max = Math.Max(Threads[ti].Max, group);
+            }
+            Ts.Add(time); El.Add(elapsed); Ok.Add(ok); Li.Add(li); Th.Add(ti); At.Add(all);
+            By.Add(bytes); Sb.Add(sent); Lt.Add(latency); Cn.Add(connect);
+            Src.Add(Source);
+        }
+        static bool HasValue(string url) {
+            return !string.IsNullOrWhiteSpace(url) && !string.Equals(url, "null", StringComparison.OrdinalIgnoreCase);
+        }
+
         bool Add(string[] f) {
             long time, bytes, sent;
             int elapsed, all, group, latency, connect;
@@ -201,47 +415,85 @@ public static class ScrnArr {
             if (Success >= 0) {
                 ok = string.Equals(f[Success], "true", StringComparison.OrdinalIgnoreCase);
                 if (!ok && !string.Equals(f[Success], "false", StringComparison.OrdinalIgnoreCase)) return false;
-            } else {
-                ok = code.Length == 3 && (code[0] == '2' || code[0] == '3')
-                    && code[1] >= '0' && code[1] <= '9' && code[2] >= '0' && code[2] <= '9';
-            }
-            int stage = 0, phase = 0;
-            if (Stage >= 0 && Phase >= 0 && f.Length > Stage && f.Length > Phase) {
-                if (!Number(f, Stage, out stage) || stage > 10000) stage = 0;
-                if (!Phases.TryGetValue(f[Phase], out phase)) phase = 6;
-            }
+            } else ok = IsSuccessCode(code);
             string thread = Field(f, Thread), url = Field(f, Url), message = Field(f, Message);
-            int ti = -1;
-            if (thread.Length != 0) {
-                ti = ThreadId(thread);
-                Threads[ti].Count++;
-                Threads[ti].Max = Math.Max(Threads[ti].Max, group);
-            }
+            if (ok && HasFailing(message)) { ok = false; Restored++; }
             int li = LabelId(f[Label]);
-            CsvLabel l = Labels[li];
-            if (l.Count == 0) {
-                l.Thread = thread;
-                l.Api = Field(f, Api); l.Cont = Field(f, Container); l.Cat = Field(f, Category);
+            InputLabel l = Labels[li];
+            if (l.Count == 0) l.Thread = thread;
+            if (l.Url.Length == 0 && HasValue(url)) l.Url = url;
+            if (message.StartsWith(TransactionMessage, StringComparison.Ordinal)) l.Tx = true;
+            l.AddCode(code);
+            Store(li, ThreadId(thread), time, elapsed, ok, all, group, bytes, sent, latency, connect);
+            if (!ok) Errors.Add(li, time, elapsed, code, message, Field(f, Failure), thread, url);
+            return true;
+        }
+
+        // 行の一部 → 0 以上の整数（数字だけでない・空・18 桁を超える場合は -1）
+        static long Digits(string s, int start, int end) {
+            if (start >= end || end - start > 18) return -1;
+            long n = 0;
+            for (int i = start; i < end; i++) {
+                int d = s[i] - '0';
+                if (d < 0 || d > 9) return -1;
+                n = n * 10 + d;
             }
-            if (l.Url.Length == 0 && !string.IsNullOrWhiteSpace(url)
-                && !string.Equals(url, "null", StringComparison.OrdinalIgnoreCase)) l.Url = url;
-            if (message.StartsWith("Number of samples in transaction", StringComparison.Ordinal)) l.Tx = true;
-            if (!ok) {
-                l.Errors++;
-                Errors.Add(new CsvError { Row = Ts.Count, Code = code, Message = message,
-                    Failure = Field(f, Failure), Thread = thread, Url = url });
+            return n;
+        }
+        int[] starts, ends;     // 列ごとの位置（調べていない列・無い列は 0 文字）
+        bool Take(string line, int column, long max, out long n) {
+            n = 0;
+            if (column < 0) return true;
+            n = Digits(line, starts[column], ends[column]);
+            return n >= 0 && n <= max;
+        }
+        // 成功した行（大半の行）を、列ごとの文字列を作らずに読む。初めてのラベル・スレッド、失敗した行、
+        // 通常と違う書き方の値があるときは、何も変えずに false を返し、1 列ずつ文字列にする Add に任せる。
+        bool AddPlain(string line, char delimiter) {
+            int count = 0, start = 0;
+            while (count < starts.Length && start <= line.Length) {
+                int end, next;
+                if (start < line.Length && line[start] == '"') {
+                    // 値の中に引用符・改行が無い、単純な引用符付きの列（Transaction Controller のメッセージなど）
+                    end = line.IndexOf('"', ++start);
+                    if (end < 0 || (end + 1 < line.Length && line[end + 1] != delimiter)) return false;
+                    next = end + 2;
+                } else {
+                    end = line.IndexOf(delimiter, start);
+                    if (end < 0) end = line.Length;
+                    next = end + 1;
+                }
+                starts[count] = start;
+                ends[count++] = end;
+                start = next;
             }
-            long count;
-            l.Codes.TryGetValue(code, out count);
-            l.Codes[code] = count + 1;
-            l.Count++; l.Sum += elapsed; l.Bytes += bytes; l.Sent += sent;
-            l.Latency += latency; l.Connect += connect;
-            if (connect > 0) l.Connections++;
-            l.Min = Math.Min(l.Min, elapsed); l.Max = Math.Max(l.Max, elapsed);
-            l.First = Math.Min(l.First, time); l.Last = Math.Max(l.Last, time + elapsed);
-            Ts.Add(time); El.Add(elapsed); Ok.Add(ok); Li.Add(li); Th.Add(ti); At.Add(all);
-            By.Add(bytes); Sb.Add(sent); Lt.Add(latency); Cn.Add(connect);
-            St.Add(stage); Ph.Add(phase); Src.Add(Source);
+            // 残りの列（sample_variables など）に引用符があれば、次の行へ続くことがある
+            if (count < MinCols || (start < line.Length && line.IndexOf('"', start) >= 0)) return false;
+            for (int i = count; i < starts.Length; i++) starts[i] = ends[i] = 0;
+            if (ends[Success] - starts[Success] != 4 || string.CompareOrdinal(line, starts[Success], "true", 0, 4) != 0) return false;
+            long time, elapsed, bytes, sent, all, group, latency, connect;
+            if (!Take(line, Timestamp, long.MaxValue, out time) || !Take(line, Elapsed, int.MaxValue, out elapsed) || time > MaxTime - elapsed
+                || !Take(line, Bytes, long.MaxValue, out bytes) || !Take(line, Sent, long.MaxValue, out sent)
+                || !Take(line, AllThreads, int.MaxValue, out all) || !Take(line, GroupThreads, int.MaxValue, out group)
+                || !Take(line, Latency, int.MaxValue, out latency) || !Take(line, Connect, int.MaxValue, out connect)) return false;
+            int li = labelIds.Find(line, starts[Label], ends[Label]);
+            if (li < 0) return false;
+            InputLabel l = Labels[li];
+            if (l.Count == 0 || (l.Url.Length == 0 && Url >= 0 && starts[Url] < ends[Url]
+                && !(ends[Url] - starts[Url] == 4 && string.CompareOrdinal(line, starts[Url], "null", 0, 4) == 0))) return false;
+            if (!l.Tx && Message >= 0 && ends[Message] - starts[Message] >= TransactionMessage.Length
+                && string.CompareOrdinal(line, starts[Message], TransactionMessage, 0, TransactionMessage.Length) == 0) return false;
+            // 画面操作は、失敗したリクエストが 0 件（メッセージの末尾が「 0」）のときだけ、ここで成功とする
+            if (l.Tx && Message >= 0 && !(ends[Message] - starts[Message] > 2 && line[ends[Message] - 1] == '0' && line[ends[Message] - 2] == ' ')) return false;
+            int ti = -1;
+            if (Thread >= 0 && starts[Thread] < ends[Thread]) {
+                ti = threadIds.Find(line, starts[Thread], ends[Thread]);
+                if (ti < 0) return false;
+            }
+            int from = Code >= 0 ? starts[Code] : 0, to = Code >= 0 ? ends[Code] : 0;
+            if (l.SameCode(line, from, to)) l.AddCode();
+            else l.AddCode(line.Substring(from, to - from));
+            Store(li, ti, time, (int)elapsed, true, (int)all, (int)group, bytes, sent, (int)latency, (int)connect);
             return true;
         }
 
@@ -249,7 +501,14 @@ public static class ScrnArr {
             for (int i = from; i < Th.Count; i++) if (Th[i] >= 0) Th[i] = ids[Th[i]];
         }
         public bool ReadBatch(TextReader reader, char delimiter, int limit) {
-            Errors.Clear();
+            if (starts == null) {
+                int columns = 0;
+                foreach (int i in new[] { Timestamp, Elapsed, Label, Code, Message, Thread, Success, Bytes, Sent, GroupThreads, AllThreads, Url, Latency, Connect })
+                    columns = Math.Max(columns, i + 1);
+                starts = new int[columns]; ends = new int[columns];
+            }
+            // success 列の無い行は、1 列ずつ文字列にして読む
+            bool plain = Success >= 0;
             int end = Ts.Count + limit;
             while (Ts.Count < end) {
                 string[] fields = Pending;
@@ -258,11 +517,181 @@ public static class ScrnArr {
                     string line = reader.ReadLine();
                     if (line == null) return false;
                     if (line.Length == 0) continue;
+                    if (plain && AddPlain(line, delimiter)) continue;
                     fields = ReadRecord(line, delimiter, reader);
                 }
                 if (!Add(fields)) Bad++;
             }
             return true;
+        }
+
+        // XML・結果ログの 1 件を追加する
+        void Add(long time, int elapsed, string label, bool ok, string code, string message, string failure, string thread,
+                int group, int all, long bytes, long sent, int latency, int connect, string url, bool nonHttp) {
+            int li = LabelId(label);
+            InputLabel l = Labels[li];
+            if (l.Count == 0) {
+                l.Thread = thread;
+                l.NonHttp = nonHttp;
+                if (message.StartsWith(TransactionMessage, StringComparison.Ordinal)) l.Tx = true;
+            }
+            // 最初のサンプルで URL が空だったラベルは、後のサンプルの URL で埋める（既にある URL は上書きしない）
+            if (l.Url.Length == 0) l.Url = url;
+            l.AddCode(code);
+            Store(li, ThreadId(thread), time, elapsed, ok, all, group, bytes, sent, latency, connect);
+            if (!ok) Errors.Add(li, time, elapsed, code, message, failure, thread, url);
+        }
+
+        static string Attribute(XmlReader x, string name) { return x.GetAttribute(name) ?? ""; }
+        static bool OptionalNumber(string s, out int n) { n = 0; return s == null || Number(s, out n); }
+        static bool OptionalSize(string s, out long n) { n = 0; return s == null || Size(s, out n); }
+        // 要素の文字列を読み、終了タグの次へ進む
+        static string ReadText(XmlReader x) {
+            if (x.IsEmptyElement) { x.Read(); return ""; }
+            int depth = x.Depth;
+            string first = null;
+            StringBuilder parts = null;
+            x.Read();
+            while (x.Depth > depth) {
+                if (x.NodeType == XmlNodeType.Text || x.NodeType == XmlNodeType.CDATA || x.NodeType == XmlNodeType.SignificantWhitespace) {
+                    if (first == null) first = x.Value;
+                    else { if (parts == null) parts = new StringBuilder(first); parts.Append(x.Value); }
+                }
+                x.Read();
+            }
+            x.Read();
+            return parts != null ? parts.ToString() : first ?? "";
+        }
+        static string ReadAssertion(XmlReader x) {
+            if (x.IsEmptyElement) { x.Read(); return null; }
+            int depth = x.Depth;
+            string name = null, message = null, failure = null, error = null;
+            x.Read();
+            while (x.Depth > depth) {
+                if (x.NodeType != XmlNodeType.Element) { x.Read(); continue; }
+                string tag = x.LocalName, text = ReadText(x);
+                if (tag == "name") name = name ?? text;
+                else if (tag == "failureMessage") message = message ?? text;
+                else if (tag == "failure") failure = failure ?? text;
+                else if (tag == "error") error = error ?? text;
+            }
+            x.Read();
+            if (!string.Equals(failure, "true", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(error, "true", StringComparison.OrdinalIgnoreCase)) return null;
+            return OneLine(name + ": " + message, 400);
+        }
+        // サンプルの終了タグまで読む（空の要素ならその位置のまま）。必要な子要素だけを文字列にし、入れ子のサンプル・本文は読み飛ばす。
+        // 終了タグを確認してから集計するため、次の要素の破損はこの 1 件に影響しない。
+        static void ReadSample(XmlReader x, SampleDetail d, bool url, bool failures, bool all) {
+            if (x.IsEmptyElement) return;
+            int depth = x.Depth;
+            var messages = new List<string>();
+            x.Read();
+            while (x.Depth > depth) {
+                if (x.NodeType != XmlNodeType.Element) { x.Read(); continue; }
+                string tag = x.LocalName;
+                if (url && d.Url == null && tag == "java.net.URL") d.Url = ReadText(x);
+                else if (failures && tag == "assertionResult") {
+                    string message = ReadAssertion(x);
+                    if (message != null) messages.Add(message);
+                } else if (!all) x.Skip();
+                else if (tag == "method" && d.Method == null) d.Method = ReadText(x);
+                else if (tag == "queryString" && d.Query == null) d.Query = OneLine(ReadText(x), 600);
+                else if (tag == "requestHeader" && d.ReqHeader == null) d.ReqHeader = OneLine(ReadText(x), 600);
+                else if (tag == "samplerData" && d.Sampler == null) d.Sampler = OneLine(ReadText(x), 600);
+                else if (tag == "responseData" && d.Response == null) d.Response = OneLine(ReadText(x), 600);
+                else if (tag == "responseHeader" && d.RespHeader == null) d.RespHeader = OneLine(ReadText(x), 300);
+                else x.Skip();
+            }
+            d.Assertions = string.Join(" / ", messages);
+        }
+        // collect = false は、詳細（先頭の maxDetail 件）と件数だけを読む
+        public void ReadXml(string path, bool collect, int maxDetail, List<object> details) {
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, CheckCharacters = false, IgnoreWhitespace = true };
+            using (XmlReader x = XmlReader.Create(path, settings)) {
+                try {
+                    bool more = x.Read();
+                    while (more) {
+                        if (x.NodeType != XmlNodeType.Element || x.Depth != 1 || (x.LocalName != "httpSample" && x.LocalName != "sample")) {
+                            more = x.Read();
+                            continue;
+                        }
+                        bool nonHttp = x.LocalName != "httpSample";
+                        string s = x.GetAttribute("s"), code = Attribute(x, "rc"), message = Attribute(x, "rm");
+                        long time, bytes = 0, sent = 0;
+                        int elapsed, latency = 0, connect = 0, group = 0, all = 0;
+                        string lt = x.GetAttribute("lt"), ct = x.GetAttribute("ct"), by = x.GetAttribute("by"), sby = x.GetAttribute("sby"),
+                               ng = x.GetAttribute("ng"), na = x.GetAttribute("na");
+                        if (!TryTimestamp(Attribute(x, "ts"), out time)) time = -1;
+                        bool hasElapsed = int.TryParse(Attribute(x, "t"), NumberStyles.Integer, Inv, out elapsed);
+                        bool ok = string.Equals(s, "true", StringComparison.OrdinalIgnoreCase);
+                        if (collect) {
+                            // 属性の省略は認める。値がある場合の条件は CSV の数値列とそろえる。
+                            if (!hasElapsed || time < 0 || elapsed < 0 || time > MaxTime - elapsed
+                                || (s != null && !ok && !string.Equals(s, "false", StringComparison.OrdinalIgnoreCase))
+                                || !OptionalSize(by, out bytes) || !OptionalSize(sby, out sent) || !OptionalNumber(lt, out latency)
+                                || !OptionalNumber(ct, out connect) || !OptionalNumber(ng, out group) || !OptionalNumber(na, out all)) {
+                                Bad++;
+                                x.Skip();
+                                more = !x.EOF;
+                                continue;
+                            }
+                            if (s == null) ok = IsSuccessCode(code);
+                            if (ok && HasFailing(message)) { ok = false; Restored++; }
+                        }
+                        var d = new SampleDetail { Ts = time, El = elapsed, Ok = ok, Label = Attribute(x, "lb"), Code = code, Msg = message, Thread = Attribute(x, "tn") };
+                        bool detail = details.Count < maxDetail, failures = detail || (collect && !ok);
+                        bool url = failures;
+                        if (collect && !url) {
+                            int id = labelIds.Find(d.Label, 0, d.Label.Length);
+                            url = id < 0 || Labels[id].Url.Length == 0;
+                        }
+                        ReadSample(x, d, url, failures, detail);
+                        d.Url = d.Url ?? ""; d.Assertions = d.Assertions ?? "";
+                        if (detail) {
+                            d.Method = d.Method ?? ""; d.Query = d.Query ?? ""; d.ReqHeader = d.ReqHeader ?? "";
+                            d.Sampler = d.Sampler ?? ""; d.Response = d.Response ?? ""; d.RespHeader = d.RespHeader ?? "";
+                            details.Add(d);
+                        }
+                        Count++;
+                        if (collect) {
+                            string target = string.Equals(d.Url, "null", StringComparison.OrdinalIgnoreCase) ? "" : d.Url;
+                            HasUrl |= target.Length != 0;
+                            HasLatency &= lt != null; HasConnect &= ct != null; HasBytes &= by != null; HasSent &= sby != null;
+                            HasGroupThreads &= ng != null; HasAllThreads &= na != null; HasSuccess &= s != null;
+                            Add(time, elapsed, d.Label, ok, code, message, d.Assertions, d.Thread, group, all, bytes, sent, latency, connect, target, nonHttp);
+                        }
+                        more = x.Read();
+                    }
+                } catch (XmlException) {
+                    // 強制終了などで </testResults> が無い場合は、読めたところまでを使う
+                    Truncated = true;
+                }
+            }
+        }
+
+        // 結果ログ（scrn_result.log）。collect = false は、件数の照合とエラーの詳細だけに使う
+        public void ReadLog(ResultLog counts, TextReader reader, bool collect, int maxDetail, List<object> details) {
+            foreach (LogRow row in counts.Read(reader, collect, maxDetail)) {
+                string[] f = row.Fields;
+                string message = f.Length > 9 ? f[9] : "", request = f[7];
+                int p = request.IndexOf(' ');
+                string url = p >= 0 ? request.Substring(p + 1) : "";
+                // メッセージ = 応答メッセージ / 検証名: 検証メッセージ / …
+                string failure = "", response = message;
+                p = message.IndexOf(" / ", StringComparison.Ordinal);
+                if (p >= 0) {
+                    response = message.Substring(0, p);
+                    if (!row.Ok) failure = message.Substring(p + 3);
+                }
+                if (!row.Ok && !row.IsTx && details.Count < maxDetail) details.Add(new SampleDetail {
+                    Ts = row.Time, El = row.Elapsed, Label = f[6], Code = f[3], Msg = message, Thread = f[8], Url = url, Method = "", Query = "", ReqHeader = "",
+                    Sampler = OneLine(row.Request, 600), Request = request, Response = OneLine(row.Response, 600), RespHeader = "", Assertions = OneLine(failure, 400) });
+                if (!collect) continue;
+                Add(row.Time, row.Elapsed, f[6], row.Ok, f[3], response, failure, f[8], 0, 0, row.Bytes, 0, 0, 0, url,
+                    row.IsTx || url.Length == 0 || string.Equals(url, "null", StringComparison.OrdinalIgnoreCase));
+                Labels[labelIds.Find(f[6], 0, f[6].Length)].Tx = row.IsTx;
+            }
         }
     }
 
@@ -311,6 +740,7 @@ public static class ScrnArr {
                 long time = date.ToUnixTimeMilliseconds();
                 if (time < 0 || time > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds() - elapsed) { Bad++; continue; }
                 bool tx = f[1] == "画面操作", ok = f[2] == "OK";
+                if (tx && ok && f.Length > 9 && SampleInput.HasFailing(f[9])) ok = false;
                 if (tx) { TxTotal++; if (!ok) TxNg++; }
                 else { Total++; if (!ok) Ng++; }
                 if (all || (!tx && !ok && Ng <= details)) {
@@ -321,6 +751,148 @@ public static class ScrnArr {
         }
     }
 
+
+    // ラベルの名前順。数字の続く部分は数値の大小で比べる（S01-2_ は S01-10_ より前、S99_ は S100_ より前）
+    public static int CompareLabels(string a, string b) {
+        int i = 0, j = 0;
+        while (i < a.Length && j < b.Length) {
+            if (IsDigit(a[i]) && IsDigit(b[j])) {
+                int a1 = DigitsEnd(a, i), b1 = DigitsEnd(b, j);
+                while (i < a1 - 1 && a[i] == '0') i++;
+                while (j < b1 - 1 && b[j] == '0') j++;
+                int d = a1 - i != b1 - j ? (a1 - i) - (b1 - j) : string.CompareOrdinal(a, i, b, j, a1 - i);
+                if (d != 0) return d;
+                i = a1; j = b1;
+            } else {
+                if (a[i] != b[j]) return a[i] - b[j];
+                i++; j++;
+            }
+        }
+        int rest = (a.Length - i) - (b.Length - j);
+        return rest != 0 ? rest : string.CompareOrdinal(a, b);
+    }
+    static bool IsDigit(char c) { return c >= '0' && c <= '9'; }
+    static int DigitsEnd(string s, int i) {
+        while (i < s.Length && IsDigit(s[i])) i++;
+        return i;
+    }
+
+    // ---- jmeter.log
+    public sealed class LogLine {
+        public DateTime Time;
+        public string Level, Logger, Message;
+    }
+    // 同じ内容（数字の違いは無視）の WARN / ERROR / FATAL
+    public sealed class LogGroup {
+        public string Level, Logger, Message, Msg, Detail = "", Sev, Advice;
+        public long Count;
+        public DateTime First, Last;
+    }
+    public sealed class LogSummary {
+        public DateTime Time;
+        public string Kind;
+        public long N, Err;
+        public int Sec;
+        public double Tps, Avg, Min, Max, ErrPct;
+        public int? Active, Started, Finished;
+    }
+    // 件数の多い行（WARN / ERROR・summariser）は読みながらまとめ、実行環境・開始と終了・停止の行だけを Read の戻り値で渡す。
+    public sealed class JMeterLog {
+        public long Lines;
+        public DateTime? First, Last;
+        public readonly Dictionary<string,long> Levels = new Dictionary<string,long>();
+        public readonly List<LogGroup> Groups = new List<LogGroup>();
+        public readonly List<LogSummary> Summaries = new List<LogSummary>();
+        public LogSummary Total;
+        public readonly List<string> Fatal = new List<string>();
+        const string OutOfMemory = "OutOfMemoryError（JMeter のメモリ不足）";
+        static readonly Regex SummaryLine = new Regex(@"^.*? ([+=])\s+(\d+) in (\d+):(\d+):(\d+) =\s*([\d.]+)/s Avg:\s*(\d+) Min:\s*(\d+) Max:\s*(\d+) Err:\s*(\d+) \(([\d.]+)%\)(?: Active: (\d+) Started: (\d+) Finished: (\d+))?", RegexOptions.CultureInvariant);
+        static readonly Regex Cookies = new Regex("^Existing CookieManager (.+?) superseded by (.+)$", RegexOptions.CultureInvariant);
+        static readonly Regex Notable = new Regex("^(Loading file: |Starting |All thread groups |Notifying test listeners |====|Command: )|stop|shut|Interrupting all threads", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        static readonly Regex Digits = new Regex(@"\d+", RegexOptions.CultureInvariant);
+        readonly Dictionary<string,LogGroup> index = new Dictionary<string,LogGroup>(StringComparer.Ordinal);
+
+        static int Number(string s, int start, int count) {
+            int n = 0;
+            for (int i = start; i < start + count; i++) {
+                if (s[i] < '0' || s[i] > '9') return -1;
+                n = n * 10 + s[i] - '0';
+            }
+            return n;
+        }
+        // 「2026-01-31 12:34:56,789 LEVEL ロガー: メッセージ」。ロガー名は空白を含むことがある（JSR223 要素の名前など）
+        static LogLine Parse(string s) {
+            if (s.Length < 28 || s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':' || s[19] != ',' || s[23] != ' ') return null;
+            int y = Number(s, 0, 4), mo = Number(s, 5, 2), d = Number(s, 8, 2), h = Number(s, 11, 2), mi = Number(s, 14, 2), se = Number(s, 17, 2), ms = Number(s, 20, 3);
+            if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo) || h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 59 || ms < 0) return null;
+            int end = s.IndexOf(' ', 24);
+            if (end < 0) return null;
+            string level = s.Substring(24, end - 24);
+            if (level != "INFO" && level != "WARN" && level != "ERROR" && level != "DEBUG" && level != "FATAL" && level != "TRACE") return null;
+            int colon = end + 2 < s.Length ? s.IndexOf(": ", end + 2, StringComparison.Ordinal) : -1;
+            if (colon < 0) return null;
+            return new LogLine { Time = new DateTime(y, mo, d, h, mi, se, ms), Level = level, Logger = s.Substring(end + 1, colon - end - 1), Message = s.Substring(colon + 2) };
+        }
+        static double Value(Group g) { return double.Parse(g.Value, Inv); }
+        static int? Count(Group g) { return g.Success ? int.Parse(g.Value, Inv) : (int?)null; }
+
+        public IEnumerable<LogLine> Read(TextReader reader) {
+            LogGroup current = null;        // 直前の WARN / ERROR（続く行 = スタックトレースなど）
+            string raw;
+            while ((raw = reader.ReadLine()) != null) {
+                Lines++;
+                LogLine line = Parse(raw);
+                if (line == null) {
+                    if (raw.Length == 0 || current == null) continue;
+                    if (current.Detail.Length == 0) current.Detail = OneLine(raw, 300);
+                    if (raw.IndexOf("OutOfMemoryError", StringComparison.OrdinalIgnoreCase) >= 0) Fatal.Add(OutOfMemory);
+                    continue;
+                }
+                current = null;
+                if (First == null) First = line.Time;
+                Last = line.Time;
+                long n;
+                Levels.TryGetValue(line.Level, out n);
+                Levels[line.Level] = n + 1;
+                string m = line.Message;
+                if (line.Logger.EndsWith("Summariser", StringComparison.OrdinalIgnoreCase)) Summarise(line);
+                if (line.Level == "WARN" || line.Level == "ERROR" || line.Level == "FATAL") {
+                    current = Group(line);
+                    if (Has(m, "OutOfMemoryError")) Fatal.Add(OutOfMemory);
+                    if (Has(m, "Uncaught exception")) Fatal.Add("Uncaught exception（JMeter 内部の例外）");
+                    if (Has(m, "BindException|Address already in use|Too many open files")) Fatal.Add(OneLine(m, 200));
+                }
+                if (line.Logger == "o.a.j.JMeter" || Notable.IsMatch(m)) yield return line;
+            }
+        }
+        LogGroup Group(LogLine line) {
+            string text = Digits.Replace(OneLine(line.Message, 400), "#");
+            if (text.Length > 140) text = text.Substring(0, 140);
+            // 数字が違う管理名を同一視すると、異なる設定への切り替えも「情報」に紛れる。
+            Match cookies = Cookies.Match(line.Message);
+            if (cookies.Success && cookies.Groups[1].Value == cookies.Groups[2].Value) text = "同名 " + text;
+            string key = line.Level + "|" + line.Logger + "|" + text;
+            LogGroup g;
+            if (!index.TryGetValue(key, out g)) {
+                g = new LogGroup { Level = line.Level, Logger = line.Logger, Message = line.Message, Msg = OneLine(line.Message, 300), First = line.Time };
+                index.Add(key, g);
+                Groups.Add(g);
+            }
+            g.Count++;
+            g.Last = line.Time;
+            return g;
+        }
+        void Summarise(LogLine line) {
+            Match m = SummaryLine.Match(line.Message);
+            if (!m.Success) return;
+            GroupCollection g = m.Groups;
+            var row = new LogSummary { Time = line.Time, Kind = g[1].Value, N = long.Parse(g[2].Value, Inv),
+                Sec = int.Parse(g[3].Value, Inv) * 3600 + int.Parse(g[4].Value, Inv) * 60 + int.Parse(g[5].Value, Inv),
+                Tps = Value(g[6]), Avg = Value(g[7]), Min = Value(g[8]), Max = Value(g[9]), Err = long.Parse(g[10].Value, Inv), ErrPct = Value(g[11]),
+                Active = Count(g[12]), Started = Count(g[13]), Finished = Count(g[14]) };
+            if (row.Kind == "+") Summaries.Add(row); else Total = row;
+        }
+    }
 
     // 読み込み済みのラベル別件数で配列を確保し、元の行順のまま一度の走査で分類する。
     public static int[][] Split(List<int> labels, int[] kinds, List<long> counts) {
@@ -444,8 +1016,329 @@ public static class ScrnArr {
         for (int i = 0; i < th.Length; i++) { int t = th[i]; if (t >= 0 && t < thTg.Count) { int g = thTg[t]; if (g >= 0 && g < nGroups) r[g]++; } }
         return r;
     }
+
+    // ---- xlsx: 文字の幅・折り返し・シートの XML
+    // 1 文字（UTF-16 の 1 単位）の幅。Excel の列幅の単位で、Meiryo UI 10pt を Excel で実測した値
+    static readonly double[] CharWidth = CharWidths();
+    static void SetWidth(double[] table, string chars, double width) {
+        foreach (char c in chars) table[c] = width;
+    }
+    static double[] CharWidths() {
+        var t = new double[65536];
+        for (int i = 0; i < t.Length; i++) {
+            if (i < 128) t[i] = i >= '0' && i <= '9' ? 1.054 : i >= 'A' && i <= 'Z' ? 1.1 : i >= 'a' && i <= 'z' ? 0.97 : 0.72;
+            else if (i >= 0xDC00 && i <= 0xDFFF) t[i] = 0.0;
+            else if (i >= 0xFF61 && i <= 0xFF9F) t[i] = 0.86;
+            else if (i >= 0x3040 && i <= 0x30FF) t[i] = 1.3;
+            else t[i] = 1.64;
+        }
+        SetWidth(t, "MW", 1.45); SetWidth(t, "I", 0.45); SetWidth(t, "J", 0.8); SetWidth(t, "mw", 1.5); SetWidth(t, "ijl", 0.37);
+        SetWidth(t, "ftr", 0.62); SetWidth(t, "scz", 0.8); SetWidth(t, " ", 0.564); SetWidth(t, ".,!", 0.59); SetWidth(t, "'", 0.37);
+        SetWidth(t, "/\"", 0.76); SetWidth(t, "?", 0.86); SetWidth(t, "{}", 0.97); SetWidth(t, "*$_\\", 1.054); SetWidth(t, "&", 1.15);
+        SetWidth(t, "=<>^#+~", 1.35); SetWidth(t, "@", 1.64); SetWidth(t, "%", 1.74);
+        SetWidth(t, "・「」『』", 0.86); SetWidth(t, "、。", 1.1); SetWidth(t, "≦≧", 1.35);
+        return t;
+    }
+    // Excel の折り返しを再現して行数を求める: 英数字の語はまとめて次の行へ送り（行より長い語は途中で分割）、
+    // 全角の文字は 1 文字ずつ折り返す。幅には 4% の余裕を見込む。
+    public static int WrapLines(string text, double width, double size) {
+        if (string.IsNullOrEmpty(text)) return 1;
+        double usable = Math.Max(1.0, width - 0.35), k = 1.04 * size / 10.0, line = 0, word = 0;
+        int lines = 1;
+        for (int i = 0; ; i++) {
+            char c = i < text.Length ? text[i] : '\n';
+            if (c == '\r') continue;
+            if (c < 0x80 && c != ' ' && c != '\n') { word += CharWidth[c] * k; continue; }
+            if (word > 0) {
+                if (line + word <= usable) line += word;
+                else if (word <= usable) { lines++; line = word; }
+                else { double total = line + word; lines += (int)Math.Floor(total / usable); line = total % usable; }
+                word = 0;
+            }
+            if (c == '\n') {
+                if (i >= text.Length) return lines;
+                lines++;
+                line = 0;
+                continue;
+            }
+            double w = CharWidth[c] * k;
+            if (c == ' ' || line + w <= usable) line += w;
+            else { lines++; line = w; }
+        }
+    }
+
+    // XML に書けるようにエスケープする（改行は \n にそろえ、書けない制御文字・対になっていないサロゲートは除く）
+    public static string Escape(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        StringBuilder o = null;
+        int done = 0;
+        for (int i = 0; i < s.Length; i++) {
+            char c = s[i];
+            if (c >= ' ' && c != '&' && c != '<' && c != '>' && c != '"' && c < '\uD800') continue;
+            string x = "";
+            if (c == '&') x = "&amp;";
+            else if (c == '<') x = "&lt;";
+            else if (c == '>') x = "&gt;";
+            else if (c == '"') x = "&quot;";
+            else if (c == '\t' || c == '\n') continue;
+            else if (c == '\r') { if (i + 1 >= s.Length || s[i + 1] != '\n') x = "\n"; }
+            else if (c >= '\uE000' && c < '\uFFFE') continue;
+            else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { i++; continue; }
+            if (o == null) o = new StringBuilder(s.Length + 16);
+            o.Append(s, done, i - done).Append(x);
+            done = i + 1;
+        }
+        return o == null ? s : o.Append(s, done, s.Length - done).ToString();
+    }
+
+    // 共有文字列（同じ文字列は同じ番号）
+    public sealed class SharedStrings {
+        readonly Dictionary<string,int> index = new Dictionary<string,int>(StringComparer.Ordinal);
+        readonly List<string> items = new List<string>();
+        long refs;
+        public int Add(string s) {
+            refs++;
+            int i;
+            if (!index.TryGetValue(s, out i)) { i = items.Count; index.Add(s, i); items.Add(s); }
+            return i;
+        }
+        public string ToXml() {
+            var o = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"");
+            o.Append(refs).Append("\" uniqueCount=\"").Append(items.Count).Append("\">");
+            foreach (string s in items) {
+                string x = Escape(s);
+                bool keep = x.Length > 0 && (char.IsWhiteSpace(x[0]) || char.IsWhiteSpace(x[x.Length - 1]) || x.IndexOf('\n') >= 0);
+                o.Append(keep ? "<si><t xml:space=\"preserve\">" : "<si><t>").Append(x).Append("</t></si>");
+            }
+            return o.Append("</sst>").ToString();
+        }
+    }
+
+    // 1 シートの内容（セルの値とスタイル名・結合・列幅・行の高さ）と、その XML。セルのキーは行 × 16384 + 列。
+    public sealed class SheetCells {
+        struct Cell { public object Value; public string Style; }
+        public struct Style {
+            public int Xf;          // styles.xml の番号
+            public bool Wrap;
+            public double Size, LineHeight;
+            public string Format;   // 表示形式（無ければ null）
+        }
+        readonly Dictionary<long,Cell> cells = new Dictionary<long,Cell>();
+        public readonly Dictionary<int,double> ColumnWidths = new Dictionary<int,double>(), RowHeights = new Dictionary<int,double>();  // 明示した幅・高さ
+        readonly List<int[]> merges = new List<int[]>();
+        readonly HashSet<string> mergeKeys = new HashSet<string>();
+        readonly Dictionary<long,int> mergedTo = new Dictionary<long,int>();    // 1 行の結合: 左端のセル → 右端の列
+        readonly HashSet<long> tallMerges = new HashSet<long>();                // 2 行以上の結合の左上（行の高さの計算の対象外）
+        public int MaxRow = 1, MaxCol = 1;
+        long[] keys;
+        int[] styleOf;
+        public string[] StyleNames;     // 行・列の順に初めて使われた順
+        Style[] styles;
+
+        static long Key(int r, int c) { return (long)r * 16384 + c; }
+        public void Set(int r, int c, object value, string style) {
+            cells[Key(r, c)] = new Cell { Value = value, Style = style };
+            if (r > MaxRow) MaxRow = r;
+            if (c > MaxCol) MaxCol = c;
+        }
+        // 結合セル: 値は左上、スタイル（罫線・塗り）は範囲内のすべてのセルに設定
+        public void SetRange(int r1, int c1, int r2, int c2, object value, string style) {
+            for (int r = r1; r <= r2; r++) for (int c = c1; c <= c2; c++) Set(r, c, r == r1 && c == c1 ? value : null, style);
+            // 同じ範囲を 2 回結合すると Excel が開けないファイルになるため、登録は 1 回だけ
+            if ((r2 <= r1 && c2 <= c1) || !mergeKeys.Add(r1 + "," + c1 + "," + r2 + "," + c2)) return;
+            merges.Add(new[] { r1, c1, r2, c2 });
+            if (r2 == r1) mergedTo[Key(r1, c1)] = c2; else tallMerges.Add(Key(r1, c1));
+        }
+        // 表の 1 行。values の要素が Hashtable の場合は、値（V）と強調（W = 警告色・WB = 警告色の太字・B = 太字・NV = アクセント）
+        public void AddRow(int r, int c, object[] values, int[] spans, string style, string[] formats, string tail) {
+            for (int k = 0; k < spans.Length; k++) {
+                object v = k < values.Length ? Unwrap(values[k]) : null;
+                string st = style + formats[k];
+                var marked = v as System.Collections.IDictionary;
+                if (marked != null) {
+                    if (marked.Contains("W")) st += ".w";
+                    if (marked.Contains("WB")) st += ".wb";
+                    if (marked.Contains("B")) st += ".b";
+                    if (marked.Contains("NV")) st += ".nvb";
+                    v = marked["V"];
+                }
+                SetRange(r, c, r, c + spans[k] - 1, v, st + tail);
+                c += spans[k];
+            }
+        }
+
+        static System.Reflection.PropertyInfo baseObject;
+        // PowerShell が値を包む PSObject は、中の値を使う
+        public static object Unwrap(object v) {
+            if (v == null || v.GetType().FullName != "System.Management.Automation.PSObject") return v;
+            if (baseObject == null) baseObject = v.GetType().GetProperty("BaseObject");
+            return baseObject.GetValue(v, null);
+        }
+        // 書き出しの準備。StyleNames の各スタイルを SetStyle で指定してから Write を呼ぶ
+        public void Prepare() {
+            keys = new long[cells.Count];
+            cells.Keys.CopyTo(keys, 0);
+            Array.Sort(keys);
+            styleOf = new int[keys.Length];
+            var names = new List<string>();
+            var index = new Dictionary<string,int>(StringComparer.Ordinal);
+            for (int i = 0; i < keys.Length; i++) {
+                string name = cells[keys[i]].Style;
+                int n;
+                if (!index.TryGetValue(name, out n)) { n = names.Count; index.Add(name, n); names.Add(name); }
+                styleOf[i] = n;
+            }
+            StyleNames = names.ToArray();
+            styles = new Style[StyleNames.Length];
+        }
+        public void SetStyle(int i, int xf, bool wrap, double size, double lineHeight, string format) {
+            styles[i] = new Style { Xf = xf, Wrap = wrap, Size = size, LineHeight = lineHeight, Format = string.IsNullOrEmpty(format) ? null : format };
+        }
+        double ColumnWidth(int c) {
+            double w;
+            return ColumnWidths.TryGetValue(c, out w) ? w : 8.09;       // 設定していない列は Excel の既定値
+        }
+        // 折り返しの行数の計算に使う、表示用の文字列
+        static string DisplayText(object v, string format) {
+            string s = v as string;
+            if (s != null) return s;
+            if (v is DateTime) return "2026/01/01 00:00:00";
+            double d = Convert.ToDouble(v, Inv);
+            if (format == "0.00%") return (d * 100).ToString("0.00", Inv) + "%";
+            return format != null ? d.ToString("#,##0.00", Inv) : d.ToString(Inv);
+        }
+        // 折り返し・大きい文字のセルがある行の高さ（明示した行はそのまま）
+        SortedDictionary<int,double> Heights() {
+            var heights = new SortedDictionary<int,double>(RowHeights);
+            for (int i = 0; i < keys.Length; i++) {
+                Style st = styles[styleOf[i]];
+                if (!st.Wrap && st.Size <= 10.5) continue;
+                long key = keys[i];
+                int r = (int)(key / 16384), c = (int)(key % 16384);
+                object v = st.Wrap ? Unwrap(cells[key].Value) : null;
+                if ((v == null && st.Size <= 10.5) || RowHeights.ContainsKey(r) || tallMerges.Contains(key)) continue;
+                double h = st.LineHeight;
+                if (v != null) {
+                    double w = 0;
+                    int last;
+                    if (!mergedTo.TryGetValue(key, out last)) last = c;
+                    for (int k = c; k <= last; k++) w += ColumnWidth(k);
+                    int lines = WrapLines(DisplayText(v, st.Format), w, st.Size);
+                    h *= lines;
+                    if (lines > 1) h += 2.4;
+                }
+                double old;
+                if (h > 14.41 && (!heights.TryGetValue(r, out old) || old < h)) heights[r] = h;
+            }
+            return heights;
+        }
+        public static string ColumnName(int c) {
+            string s = "";
+            for (; c > 0; c = (c - 1) / 26) s = (char)('A' + (c - 1) % 26) + s;
+            return s;
+        }
+        static void Row(StringBuilder o, int r, double height, bool open) {
+            o.Append("<row r=\"").Append(r).Append('"');
+            if (height > 0) o.Append(" ht=\"").Append(Math.Min(409.0, height).ToString("0.0", Inv)).Append("\" customHeight=\"1\"");
+            o.Append(open ? ">" : "/>");
+        }
+        public void Write(StringBuilder o, SharedStrings strings) {
+            var names = new Dictionary<int,string>();
+            int row = -1;
+            using (var heights = Heights().GetEnumerator()) {
+                bool more = heights.MoveNext();
+                for (int i = 0; i < keys.Length; i++) {
+                    int r = (int)(keys[i] / 16384), c = (int)(keys[i] % 16384);
+                    if (r != row) {
+                        if (row >= 0) o.Append("</row>");
+                        for (; more && heights.Current.Key < r; more = heights.MoveNext()) Row(o, heights.Current.Key, heights.Current.Value, false);
+                        double height = 0;
+                        if (more && heights.Current.Key == r) { height = heights.Current.Value; more = heights.MoveNext(); }
+                        Row(o, r, height, true);
+                        row = r;
+                    }
+                    string name;
+                    if (!names.TryGetValue(c, out name)) names.Add(c, name = ColumnName(c));
+                    o.Append("<c r=\"").Append(name).Append(r).Append("\" s=\"").Append(styles[styleOf[i]].Xf);
+                    object v = Unwrap(cells[keys[i]].Value);
+                    string s = v as string;
+                    if (s != null && s.Length != 0) {
+                        if (s.Length > 32000) s = s.Substring(0, 32000) + "…";
+                        o.Append("\" t=\"s\"><v>").Append(strings.Add(s)).Append("</v></c>");
+                        continue;
+                    }
+                    if (v is bool) { o.Append("\" t=\"b\"><v>").Append((bool)v ? '1' : '0').Append("</v></c>"); continue; }
+                    double d = v == null || s != null ? double.NaN : v is DateTime ? ((DateTime)v).ToOADate() : Convert.ToDouble(v, Inv);
+                    if (double.IsNaN(d) || double.IsInfinity(d)) o.Append("\"/>");
+                    else o.Append("\"><v>").Append(d.ToString("R", Inv)).Append("</v></c>");
+                }
+                if (row >= 0) o.Append("</row>");
+                for (; more; more = heights.MoveNext()) Row(o, heights.Current.Key, heights.Current.Value, false);
+            }
+        }
+        // 結合の XML。重なる結合は Excel が修復の対象にするため、先に登録したものだけを残す（安全策）
+        public string MergeXml() {
+            if (merges.Count == 0) return "";
+            var covered = new HashSet<long>();
+            var o = new StringBuilder();
+            int count = 0;
+            foreach (int[] m in merges) {
+                bool hit = false;
+                for (int r = m[0]; r <= m[2] && !hit; r++) for (int c = m[1]; c <= m[3] && !hit; c++) hit = covered.Contains(Key(r, c));
+                if (hit) continue;
+                for (int r = m[0]; r <= m[2]; r++) for (int c = m[1]; c <= m[3]; c++) covered.Add(Key(r, c));
+                o.Append("<mergeCell ref=\"").Append(ColumnName(m[1])).Append(m[0]).Append(':').Append(ColumnName(m[3])).Append(m[2]).Append("\"/>");
+                count++;
+            }
+            return "<mergeCells count=\"" + count + "\">" + o + "</mergeCells>";
+        }
+    }
+
+    // グラフの系列に埋め込む値（Excel が再計算する前の表示用）の XML。$null・NaN の点は省く
+    public static string ChartCache(System.Collections.IList values, bool text, string format) {
+        var o = new StringBuilder(text ? "<c:strCache>" : "<c:numCache><c:formatCode>" + Escape(format) + "</c:formatCode>");
+        o.Append("<c:ptCount val=\"").Append(values.Count).Append("\"/>");
+        for (int i = 0; i < values.Count; i++) {
+            object v = SheetCells.Unwrap(values[i]);
+            if (v == null) continue;
+            string s;
+            if (text) s = Escape(Convert.ToString(v, Inv));
+            else {
+                double d = Convert.ToDouble(v, Inv);
+                if (double.IsNaN(d) || double.IsInfinity(d)) continue;
+                s = d.ToString("R", Inv);
+            }
+            o.Append("<c:pt idx=\"").Append(i).Append("\"><c:v>").Append(s).Append("</c:v></c:pt>");
+        }
+        return o.Append(text ? "</c:strCache>" : "</c:numCache>").ToString();
+    }
+
+    // ---- 統計値
+    // 昇順の配列のパーセンタイル（JMeter の HTML レポートと同じ算出方法: 位置 = p × (件数 + 1) ÷ 100 で前後の値を直線補間）
+    public static double Percentile(Array sorted, int start, int count, double p) {
+        // 位置の整数部を引く際の桁落ちで、基準と同じ補間値を「超過」と判定しないようにする。
+        decimal pos = (decimal)p * (count + 1) / 100;
+        if (pos < 1) return Convert.ToDouble(sorted.GetValue(start), Inv);
+        if (pos >= count) return Convert.ToDouble(sorted.GetValue(start + count - 1), Inv);
+        int i = (int)decimal.Floor(pos);
+        decimal low = Convert.ToDecimal(sorted.GetValue(start + i - 1), Inv), high = Convert.ToDecimal(sorted.GetValue(start + i), Inv);
+        return (double)(low + (pos - i) * (high - low));
+    }
+    // 昇順に並んだ区間で、limit 以下の件数
+    public static int CountUpTo(int[] sorted, int start, int count, double limit) {
+        int low = 0, high = count;
+        while (low < high) {
+            int mid = (low + high) / 2;
+            if (sorted[start + mid] <= limit) low = mid + 1; else high = mid;
+        }
+        return low;
+    }
 }
 '@
+    # Windows PowerShell 5.1 は、既定で参照しないライブラリを指定する（PowerShell 7 は .NET の全ライブラリを参照する）
+    $options = @{}
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $options.ReferencedAssemblies = @('System.Core', 'System.Xml') }
+    Add-Type -TypeDefinition $source @options
 }
 
 $script:Version = '2.0.0'
@@ -453,7 +1346,6 @@ $script:ToolName = 'jmeter_report.ps1'
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $script:Ord = [System.StringComparison]::Ordinal
-$script:MaxEpochMs = [DateTimeOffset]::MaxValue.ToUnixTimeMilliseconds()
 $script:GuideName = 'JMeter_Report_Metrics_Guide'
 
 # ---- 配色（モノトーン基調）。文字色・アクセント・警告/注意の 3 色と、白・グレーの塗りだけを使う
@@ -468,7 +1360,6 @@ $script:CLine = 'C8C8C8'      # 罫線
 $script:FontName = 'Meiryo UI'
 
 # ============================================================================= 共通: 文字列・数値
-$script:BadXml = New-Object System.Text.RegularExpressions.Regex '[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]'
 
 # [INFO] の行を表示する
 function Write-Info([string]$m) { Write-Host ('[INFO] ' + $m) }
@@ -477,20 +1368,11 @@ function Write-Warn([string]$m) { Write-Host ('[WARN] ' + $m) -ForegroundColor Y
 # 利用者に伝える入力・操作の誤り（[ERROR] として表示）の例外を作る
 function New-ToolError([string]$m) { return (New-Object System.InvalidOperationException $m) }
 # XML に書けるようにエスケープする（書けない制御文字・対になっていないサロゲートは除く）
-function XEsc([string]$s) {
-    if ($null -eq $s) { return '' }
-    $t = $script:BadXml.Replace($s.Replace("`r`n", "`n").Replace("`r", "`n"), '')
-    return $t.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
-}
+function XEsc([string]$s) { return [ScrnArr]::Escape($s) }
 # 相対パス → 絶対パス（存在しないパスでもよい）
 function FullPath([string]$p) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) }
 # 改行・連続する空白を 1 つの空白にして 1 行にする（$max 文字を超える分は … で省略）
-function OneLine([string]$s, [int]$max = 300) {
-    if ($null -eq $s) { return '' }
-    $t = [regex]::Replace($s, '\s+', ' ').Trim()
-    if ($max -gt 0 -and $t.Length -gt $max) { $t = $t.Substring(0, $max) + '…' }
-    return $t
-}
+function OneLine([string]$s, [int]$max = 300) { return [ScrnArr]::OneLine($s, $max) }
 $script:NonZeroDigits = [char[]]'123456789'
 # 数値 → 表示形式（$fmt）の文字列。表示の桁で 0 に丸まる負の値は「-0.0」ではなく「0.0」と書く
 # （PowerShell 7 の .NET は -0.04 を '-0.0' と書き、Windows PowerShell 5.1 は '0.0' と書く。どちらでも同じ表示にする）
@@ -580,8 +1462,6 @@ function DurJa([double]$sec) {
 }
 # エポックミリ秒 → ローカル時刻の日時
 function FromEpoch([long]$ms) { return [DateTimeOffset]::FromUnixTimeMilliseconds($ms).ToLocalTime().DateTime }
-# ローカル時刻の日時 → エポックミリ秒
-function ToEpoch([datetime]$dt) { return (New-Object DateTimeOffset($dt)).ToUnixTimeMilliseconds() }
 # エポックミリ秒 → yyyy/MM/dd HH:mm:ss
 function DtText([long]$ms) { return (FromEpoch $ms).ToString('yyyy/MM/dd HH:mm:ss', $script:Inv) }
 function ParseD([string]$s) {
@@ -596,8 +1476,6 @@ function ParseD([string]$s) {
 }
 # 割り算（どちらかが $null、または 0 で割る場合は $null）
 function Div($a, $b) { if ($null -eq $a -or $null -eq $b -or [double]$b -eq 0) { return $null }; return [double]$a / [double]$b }
-# 2 つの値の大きい方（$null は無視する）
-function MaxOf($a, $b) { if ($null -eq $a) { return $b }; if ($null -eq $b) { return $a }; if ([double]$a -ge [double]$b) { return $a }; return $b }
 # 四捨五入（0.5 は 0 から遠い側。2.5 → 3、0.02625 を小数 4 桁で 0.0263）。
 # [Math]::Round の既定は偶数側で、2.5 秒が 2 秒、0.02625 件/秒が 0.0262 件/秒になる。
 # Z01 の String.format（%.4f / %.1f / %.0f）と実行計画の %.4f は、学校で習う四捨五入（Java の HALF_UP）なので、こちらに合わせる。
@@ -649,135 +1527,7 @@ function Read-AllText([string]$path) {
     return $t
 }
 
-# CSV ファイル全体（小さいファイル用: perf_*.csv・api_result.log）→ 行の配列（各行は string[]）
-function Read-CsvRows([string]$path, [char]$d = ',') {
-    $rows = New-Object System.Collections.Generic.List[object]
-    $enc = Get-TextEncoding $path
-    $sr = New-Object System.IO.StreamReader($path, $enc, $true)
-    try {
-        while ($null -ne ($line = $sr.ReadLine())) {
-            if ($line.Length -gt 0 -and $line[0] -eq [char]0xFEFF) { $line = $line.Substring(1) }
-            if ($line.Length -eq 0) { continue }
-            if ($line.IndexOf('"') -ge 0) {
-                $f = [ScrnArr]::SplitCsvQuoted($line, $d)
-                while ($null -eq $f) {
-                    $next = $sr.ReadLine()
-                    if ($null -eq $next) { break }
-                    $line = $line + "`n" + $next
-                    $f = [ScrnArr]::SplitCsvQuoted($line, $d)
-                }
-                if ($null -eq $f) { continue }
-            } else {
-                $f = $line.Split($d)
-            }
-            $rows.Add($f)
-        }
-    } finally {
-        $sr.Dispose()
-    }
-    return , $rows
-}
-# 見出し行 + データ行 → ハッシュテーブルの配列（列名で参照）
-function ConvertTo-Records($rows) {
-    $list = New-Object System.Collections.Generic.List[object]
-    if ($rows.Count -lt 1) { return , $list }
-    $head = $rows[0]
-    for ($r = 1; $r -lt $rows.Count; $r++) {
-        $f = $rows[$r]
-        $h = @{}
-        for ($k = 0; $k -lt $head.Length; $k++) {
-            $v = ''
-            if ($k -lt $f.Length) { $v = $f[$k] }
-            $h[$head[$k].Trim()] = $v
-        }
-        $list.Add($h)
-    }
-    return , $list
-}
 
-# ---- 文字の幅（Excel の列幅の単位。Meiryo UI 10pt を Excel で実測した値）と折り返しの行数
-$script:AsciiW = New-Object double[] 128
-for ($i = 0; $i -lt 128; $i++) { $script:AsciiW[$i] = 0.72 }
-for ($i = 48; $i -le 57; $i++) { $script:AsciiW[$i] = 1.054 }
-for ($i = 65; $i -le 90; $i++) { $script:AsciiW[$i] = 1.1 }
-for ($i = 97; $i -le 122; $i++) { $script:AsciiW[$i] = 0.97 }
-foreach ($pair in @(@('MW', 1.45), @('I', 0.45), @('J', 0.8), @('mw', 1.5), @('ijl', 0.37), @('ftr', 0.62), @('scz', 0.8), @(' ', 0.564), @('.,!', 0.59), @("'", 0.37),
-        @('/"', 0.76), @('?', 0.86), @('{}', 0.97), @('*$_\', 1.054), @('&', 1.15), @('=<>^#+~', 1.35), @('@', 1.64), @('%', 1.74), @('[]()-:;|', 0.72))) {
-    foreach ($ch in ([string]$pair[0]).ToCharArray()) { $script:AsciiW[[int]$ch] = [double]$pair[1] }
-}
-# 1 文字の幅（Excel の列幅の単位。Meiryo UI 10pt の実測値）
-function Get-CharWidth([int]$c) {
-    if ($c -lt 0x80) { return $script:AsciiW[$c] }
-    if ($c -ge 0xFF61 -and $c -le 0xFF9F) { return 0.86 }
-    if ($c -ge 0x3040 -and $c -le 0x30FF) {
-        if ($c -eq 0x30FB) { return 0.86 }
-        return 1.3
-    }
-    if ($c -eq 0x3001 -or $c -eq 0x3002) { return 1.1 }
-    if ($c -ge 0x300C -and $c -le 0x300F) { return 0.86 }
-    if ($c -eq 0x2266 -or $c -eq 0x2267) { return 1.35 }
-    if ($c -ge 0xDC00 -and $c -le 0xDFFF) { return 0.0 }
-    return 1.64
-}
-# 文字列の幅（フォントサイズ $sz に比例）
-function Get-TextWidth([string]$s, [double]$sz = 10) {
-    if ([string]::IsNullOrEmpty($s)) { return 0.0 }
-    $w = 0.0
-    foreach ($ch in $s.ToCharArray()) { $w += Get-CharWidth ([int]$ch) }
-    return $w * $sz / 10.0
-}
-# すべての文字（UTF-16 の 1 単位）の幅の表（Get-CharWidth と同じ値）。折り返しの計算で 1 文字ごとに関数を呼ぶと遅いため、最初に使うときに作る
-$script:CharW = $null
-function Initialize-CharWidths {
-    $t = New-Object double[] 65536
-    for ($i = 0; $i -lt 65536; $i++) { $t[$i] = 1.64 }
-    for ($i = 0; $i -lt 128; $i++) { $t[$i] = $script:AsciiW[$i] }
-    for ($i = 0xFF61; $i -le 0xFF9F; $i++) { $t[$i] = 0.86 }
-    for ($i = 0x3040; $i -le 0x30FF; $i++) { $t[$i] = 1.3 }
-    $t[0x30FB] = 0.86
-    $t[0x3001] = 1.1; $t[0x3002] = 1.1
-    for ($i = 0x300C; $i -le 0x300F; $i++) { $t[$i] = 0.86 }
-    $t[0x2266] = 1.35; $t[0x2267] = 1.35
-    for ($i = 0xDC00; $i -le 0xDFFF; $i++) { $t[$i] = 0.0 }
-    $script:CharW = $t
-    return , $t
-}
-function Get-WrapLines([string]$text, [double]$width, [double]$sz = 10) {
-    # Excel の折り返しを再現して行数を求める: 英数字の語はまとめて次の行へ送り（行より長い語は途中で分割）、
-    # 全角の文字は 1 文字ずつ折り返す。幅には 4% の余裕を見込む。
-    if ([string]::IsNullOrEmpty($text)) { return 1 }
-    $usable = [Math]::Max(1.0, $width - 0.35)
-    $k = 1.04 * $sz / 10.0
-    $cw = $script:CharW
-    if ($null -eq $cw) { $cw = Initialize-CharWidths }
-    $spW = $cw[32] * $k
-    $n = 0
-    foreach ($para in $text.Replace("`r", '').Split([char]10)) {
-        $lines = 1
-        $cur = 0.0
-        $word = 0.0
-        foreach ($ch in $para.ToCharArray()) {
-            $c = [int]$ch
-            if ($c -lt 0x80 -and $c -ne 0x20) { $word += $cw[$c] * $k; continue }
-            if ($word -gt 0) {
-                if ($cur + $word -le $usable) { $cur += $word }
-                elseif ($word -le $usable) { $lines++; $cur = $word }
-                else { $tot = $cur + $word; $lines += [int][Math]::Floor($tot / $usable); $cur = $tot % $usable }
-                $word = 0.0
-            }
-            if ($c -eq 0x20) { $cur += $spW; continue }
-            $w = $cw[$c] * $k
-            if ($cur + $w -le $usable) { $cur += $w } else { $lines++; $cur = $w }
-        }
-        if ($word -gt 0) {
-            if ($cur + $word -le $usable) { $cur += $word }
-            elseif ($word -le $usable) { $lines++ }
-            else { $tot = $cur + $word; $lines += [int][Math]::Floor($tot / $usable) }
-        }
-        $n += $lines
-    }
-    return $n
-}
 $script:LineH = @{ 8 = 11.4; 9 = 12.6; 10 = 14.4; 11 = 15.0; 12 = 16.2; 14 = 18.6; 16 = 22.8; 18 = 24.6; 20 = 27.0; 22 = 30.0; 24 = 31.8; 28 = 38.4 }
 # フォントサイズ → 1 行の高さ（ポイント。Excel の実測値、無いサイズは 1.36 倍）
 function Get-LineH([double]$sz) {
@@ -970,15 +1720,10 @@ function New-Book([string]$title) {
 }
 # ブックにシートを追加する（セル・列幅・行の高さ・結合・リンク・グラフ・固定行などの入れ物）
 function New-Sheet($book, [string]$name) {
+    $cells = [ScrnArr+SheetCells]::new()
     $sh = @{
         Name = $name
-        Cells = New-Object 'System.Collections.Generic.Dictionary[long,object]'
-        ColW = New-Object 'System.Collections.Generic.Dictionary[int,double]'
-        RowH = New-Object 'System.Collections.Generic.Dictionary[int,double]'
-        Merges = New-Object System.Collections.Generic.List[object]
-        MergeKeys = New-Object 'System.Collections.Generic.HashSet[string]'
-        MergeW = New-Object 'System.Collections.Generic.Dictionary[long,int]'
-        MergeSkip = New-Object 'System.Collections.Generic.HashSet[long]'
+        Cells = $cells; ColW = $cells.ColumnWidths; RowH = $cells.RowHeights
         Links = New-Object System.Collections.Generic.List[object]
         Charts = New-Object System.Collections.Generic.List[object]
         DataBars = New-Object System.Collections.Generic.List[object]
@@ -987,32 +1732,15 @@ function New-Sheet($book, [string]$name) {
         Items = New-Object System.Collections.Generic.List[object]; Sec = ''; SecKey = ''
         FreezeRows = 0; FreezeCols = 0
         Filter = $null; PrintRows = $null; TabColor = $null; Zoom = 90
-        MaxRow = 1; MaxCol = 1; Landscape = $true
+        Landscape = $true
     }
     $book.Sheets.Add($sh)
     return $sh
 }
-# セルのキー（行 × 16384 + 列）
-function Key([int]$r, [int]$c) { return [long]$r * 16384 + $c }
 # セルに値とスタイル名を設定する（値: 文字列・数値・真偽値・日時・$null）
-function SetC($sh, [int]$r, [int]$c, $v, [string]$st = 'n') {
-    $sh.Cells[[long]$r * 16384 + $c] = @($v, $st)
-    if ($r -gt $sh.MaxRow) { $sh.MaxRow = $r }
-    if ($c -gt $sh.MaxCol) { $sh.MaxCol = $c }
-}
-function SetM($sh, [int]$r1, [int]$c1, [int]$r2, [int]$c2, $v, [string]$st = 'n') {
-    # 結合セル: 値は左上、スタイル（罫線・塗り）は範囲内のすべてのセルに設定
-    for ($r = $r1; $r -le $r2; $r++) {
-        for ($c = $c1; $c -le $c2; $c++) {
-            if ($r -eq $r1 -and $c -eq $c1) { SetC $sh $r $c $v $st } else { SetC $sh $r $c $null $st }
-        }
-    }
-    # 同じ範囲を 2 回結合すると Excel が開けないファイルになるため、登録は 1 回だけ
-    if (($r2 -gt $r1 -or $c2 -gt $c1) -and $sh.MergeKeys.Add([string]::Format('{0},{1},{2},{3}', $r1, $c1, $r2, $c2))) {
-        $sh.Merges.Add(@($r1, $c1, $r2, $c2))
-        if ($r2 -eq $r1) { $sh.MergeW[(Key $r1 $c1)] = $c2 } else { [void]$sh.MergeSkip.Add((Key $r1 $c1)) }
-    }
-}
+function SetC($sh, [int]$r, [int]$c, $v, [string]$st = 'n') { $sh.Cells.Set($r, $c, $v, $st) }
+# 結合セルに値とスタイル名を設定する
+function SetM($sh, [int]$r1, [int]$c1, [int]$r2, [int]$c2, $v, [string]$st = 'n') { $sh.Cells.SetRange($r1, $c1, $r2, $c2, $v, $st) }
 # 列幅を設定する
 function SetW($sh, [int]$c, [double]$w) { $sh.ColW[$c] = $w }
 # 列 $c1 から順に列幅を設定する
@@ -1042,64 +1770,6 @@ function Set-MinWidth($sh, [int]$c1, [int]$c2, [double]$min) {
     for ($c = $c1; $c -le $c2; $c++) { SetW $sh $c ((Get-ColWidth $sh $c) + $add) }
 }
 
-# セルの値 → 折り返しの行数の計算に使う表示用の文字列
-function Get-CellText($v, [string]$st) {
-    if ($null -eq $v) { return '' }
-    if ($v -is [string]) { return $v }
-    if ($v -is [datetime]) { return '2026/01/01 00:00:00' }
-    $s = Resolve-Style $st
-    $d = [double]$v
-    if ($s.nf -eq '0.00%') { return ($d * 100).ToString('0.00', $script:Inv) + '%' }
-    if ($s.nf) { return $d.ToString('#,##0.00', $script:Inv) }
-    return $d.ToString($script:Inv)
-}
-function Get-RowHeights($sh) {
-    # 折り返し・大きい文字のセルがある行の高さを計算する（明示した行はそのまま）
-    # スタイルごとの（折り返し・文字の大きさ・1 行の高さ）は表にして、セルごとに関数を呼ばない。折り返さない 10.5pt 以下のセルは
-    # 行の高さに影響しないため、先に読み飛ばす（結果は 1 セルずつ計算する場合と同じ）
-    $need = @{}
-    $stc = @{}
-    $cells = $sh.Cells
-    foreach ($key in $cells.Keys) {
-        $e = $cells[$key]
-        $stn = [string]$e[1]
-        $si = $stc[$stn]
-        if ($null -eq $si) { $s = Resolve-Style $stn; $si = @([bool]$s.wrap, [double]$s.sz, (Get-LineH $s.sz)); $stc[$stn] = $si }
-        $isWrap = ($si[0] -and $null -ne $e[0])
-        if (-not $isWrap -and $si[1] -le 10.5) { continue }
-        $r = [int][Math]::Floor($key / 16384)
-        if ($sh.RowH.ContainsKey($r)) { continue }
-        if ($sh.MergeSkip.Contains($key)) { continue }
-        $lh = $si[2]
-        if ($isWrap) {
-            $c = [int]($key % 16384)
-            $w = Get-ColWidth $sh $c
-            if ($sh.MergeW.ContainsKey($key)) { $w = 0.0; for ($k = $c; $k -le $sh.MergeW[$key]; $k++) { $w += Get-ColWidth $sh $k } }
-            $lines = Get-WrapLines (Get-CellText $e[0] $stn) $w $si[1]
-            $h = $lines * $lh
-            if ($lines -gt 1) { $h += 2.4 }
-        } else {
-            $h = $lh
-        }
-        if ($h -gt 14.41) {
-            if (-not $need.ContainsKey($r) -or $need[$r] -lt $h) { $need[$r] = $h }
-        }
-    }
-    foreach ($r in $sh.RowH.Keys) { $need[$r] = $sh.RowH[$r] }
-    return $need
-}
-# 共有文字列（sst）の入れ物を作る
-function New-Sst { return @{ Map = New-Object 'System.Collections.Generic.Dictionary[string,int]'; Items = New-Object System.Collections.Generic.List[string]; Refs = 0 } }
-# 共有文字列の番号（同じ文字列は同じ番号）
-function Get-SstIndex($sst, [string]$s) {
-    $sst.Refs++
-    $i = 0
-    if ($sst.Map.TryGetValue($s, [ref]$i)) { return $i }
-    $i = $sst.Items.Count
-    $sst.Map[$s] = $i
-    $sst.Items.Add($s)
-    return $i
-}
 # シートの XML（表示設定・列幅・行とセル・フィルタ・結合・データバー・リンク・印刷設定・グラフへの参照）を作る
 function Get-SheetXml($sh, $sst, $styles, [int]$sheetNo, [bool]$selected, [bool]$hasDrawing) {
     $o = New-Object System.Text.StringBuilder
@@ -1108,7 +1778,7 @@ function Get-SheetXml($sh, $sst, $styles, [int]$sheetNo, [bool]$selected, [bool]
     [void]$o.Append('<sheetPr>')
     if ($sh.TabColor) { [void]$o.Append('<tabColor rgb="FF' + $sh.TabColor + '"/>') }
     [void]$o.Append('<pageSetUpPr fitToPage="1"/></sheetPr>')
-    [void]$o.Append('<dimension ref="A1:' + (CRef $sh.MaxRow $sh.MaxCol) + '"/>')
+    [void]$o.Append('<dimension ref="A1:' + (CRef $sh.Cells.MaxRow $sh.Cells.MaxCol) + '"/>')
     $sel = ''
     if ($selected) { $sel = ' tabSelected="1"' }
     [void]$o.Append('<sheetViews><sheetView showGridLines="0"' + $sel + ' zoomScale="' + $sh.Zoom + '" zoomScaleNormal="' + $sh.Zoom + '" workbookViewId="0">')
@@ -1140,93 +1810,17 @@ function Get-SheetXml($sh, $sst, $styles, [int]$sheetNo, [bool]$selected, [bool]
         [void]$o.Append('</cols>')
     }
     [void]$o.Append('<sheetData>')
-    $keys = New-Object System.Collections.Generic.List[long]
-    foreach ($k in $sh.Cells.Keys) { $keys.Add($k) }
-    $keys.Sort()
-    $heights = Get-RowHeights $sh
-    $hrows = New-Object System.Collections.Generic.List[int]
-    foreach ($r in $heights.Keys) { $hrows.Add([int]$r) }
-    $hrows.Sort()
-    $hi = 0
-    $curRow = -1
-    # セルごとに関数を呼ばないよう、スタイルの番号・列の文字・共有文字列の番号は表から引く（無いときだけ関数で登録する）
-    $xfMap = $styles.XfIx
-    $colNames = @{}
-    $sstMap = $sst.Map
-    $sstItems = $sst.Items
     $cells = $sh.Cells
-    foreach ($k in $keys) {
-        $r = [int][Math]::Floor($k / 16384)
-        if ($r -ne $curRow) {
-            if ($curRow -ge 0) { [void]$o.Append('</row>') }
-            while ($hi -lt $hrows.Count -and $hrows[$hi] -lt $r) {
-                $hr = $hrows[$hi]
-                [void]$o.Append('<row r="' + $hr + '" ht="' + ([Math]::Min(409.0, [double]$heights[$hr])).ToString('0.0', $script:Inv) + '" customHeight="1"/>')
-                $hi++
-            }
-            $attr = ' r="' + $r + '"'
-            if ($hi -lt $hrows.Count -and $hrows[$hi] -eq $r) {
-                $attr += ' ht="' + ([Math]::Min(409.0, [double]$heights[$r])).ToString('0.0', $script:Inv) + '" customHeight="1"'
-                $hi++
-            }
-            [void]$o.Append('<row' + $attr + '>')
-            $curRow = $r
-        }
-        $c = [int]($k % 16384)
-        $e = $cells[$k]
-        $v = $e[0]
-        $stn = [string]$e[1]
-        $s = $xfMap[$stn]
-        if ($null -eq $s) { $s = Get-XfIndex $styles $stn }
-        $cn = $colNames[$c]
-        if ($null -eq $cn) { $cn = ColName $c; $colNames[$c] = $cn }
-        $ref = $cn + $r
-        if ($null -eq $v -or ($v -is [string] -and $v.Length -eq 0)) {
-            [void]$o.Append('<c r="' + $ref + '" s="' + $s + '"/>')
-        } elseif ($v -is [string]) {
-            $txt = $v
-            if ($txt.Length -gt 32000) { $txt = $txt.Substring(0, 32000) + '…' }
-            # Get-SstIndex と同じ処理（参照の数を数え、初めての文字列は登録する）
-            $sst.Refs++
-            $si0 = 0
-            if (-not $sstMap.TryGetValue($txt, [ref]$si0)) { $si0 = $sstItems.Count; $sstMap[$txt] = $si0; $sstItems.Add($txt) }
-            [void]$o.Append('<c r="' + $ref + '" s="' + $s + '" t="s"><v>' + $si0 + '</v></c>')
-        } elseif ($v -is [bool]) {
-            $b = 0
-            if ($v) { $b = 1 }
-            [void]$o.Append('<c r="' + $ref + '" s="' + $s + '" t="b"><v>' + $b + '</v></c>')
-        } else {
-            if ($v -is [datetime]) { $d = $v.ToOADate() } else { $d = [double]$v }
-            if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) {
-                [void]$o.Append('<c r="' + $ref + '" s="' + $s + '"/>')
-            } else {
-                [void]$o.Append('<c r="' + $ref + '" s="' + $s + '"><v>' + $d.ToString('R', $script:Inv) + '</v></c>')
-            }
-        }
+    $cells.Prepare()
+    for ($i = 0; $i -lt $cells.StyleNames.Length; $i++) {
+        $name = $cells.StyleNames[$i]
+        $s = Resolve-Style $name
+        $cells.SetStyle($i, (Get-XfIndex $styles $name), $s.wrap, $s.sz, (Get-LineH $s.sz), $s.nf)
     }
-    if ($curRow -ge 0) { [void]$o.Append('</row>') }
-    while ($hi -lt $hrows.Count) {
-        $hr = $hrows[$hi]
-        [void]$o.Append('<row r="' + $hr + '" ht="' + ([Math]::Min(409.0, [double]$heights[$hr])).ToString('0.0', $script:Inv) + '" customHeight="1"/>')
-        $hi++
-    }
+    $cells.Write($o, $sst)
     [void]$o.Append('</sheetData>')
     if ($sh.Filter) { [void]$o.Append('<autoFilter ref="' + $sh.Filter + '"/>') }
-    if ($sh.Merges.Count -gt 0) {
-        # 重なる結合は Excel が修復の対象にするため、先に登録したものだけを残す（安全策）
-        $covered = New-Object 'System.Collections.Generic.HashSet[long]'
-        $okMerges = New-Object System.Collections.Generic.List[object]
-        foreach ($m in $sh.Merges) {
-            $hit = $false
-            for ($mr = $m[0]; $mr -le $m[2] -and -not $hit; $mr++) { for ($mc = $m[1]; $mc -le $m[3]; $mc++) { if ($covered.Contains((Key $mr $mc))) { $hit = $true; break } } }
-            if ($hit) { continue }
-            for ($mr = $m[0]; $mr -le $m[2]; $mr++) { for ($mc = $m[1]; $mc -le $m[3]; $mc++) { [void]$covered.Add((Key $mr $mc)) } }
-            $okMerges.Add($m)
-        }
-        [void]$o.Append('<mergeCells count="' + $okMerges.Count + '">')
-        foreach ($m in $okMerges) { [void]$o.Append('<mergeCell ref="' + (CRef $m[0] $m[1]) + ':' + (CRef $m[2] $m[3]) + '"/>') }
-        [void]$o.Append('</mergeCells>')
-    }
+    [void]$o.Append($cells.MergeXml())
     $prio = 1
     foreach ($db in $sh.DataBars) {
         [void]$o.Append('<conditionalFormatting sqref="' + $db[0] + '"><cfRule type="dataBar" priority="' + $prio + '"><dataBar><cfvo type="num" val="0"/><cfvo type="max"/><color rgb="FF' + $db[1] + '"/></dataBar></cfRule></conditionalFormatting>')
@@ -1269,25 +1863,6 @@ function Chart-TitleXml([string]$text, [int]$sz, [string]$color) {
         '<a:latin typeface="' + $script:FontName + '"/><a:ea typeface="' + $script:FontName + '"/></a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" sz="' + $sz + '" b="1"><a:solidFill><a:srgbClr val="' + $color + '"/></a:solidFill>' +
         '<a:latin typeface="' + $script:FontName + '"/><a:ea typeface="' + $script:FontName + '"/></a:rPr><a:t>' + (XEsc $text) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
 }
-# グラフの系列に埋め込む値のキャッシュ（Excel が再計算する前の表示用）の XML
-function Chart-CacheXml($values, [bool]$isStr, [string]$fmt) {
-    $o = New-Object System.Text.StringBuilder
-    if ($isStr) { [void]$o.Append('<c:strCache>') } else { [void]$o.Append('<c:numCache><c:formatCode>' + (XEsc $fmt) + '</c:formatCode>') }
-    [void]$o.Append('<c:ptCount val="' + @($values).Count + '"/>')
-    $i = 0
-    foreach ($v in $values) {
-        if ($null -ne $v) {
-            if ($isStr) { [void]$o.Append('<c:pt idx="' + $i + '"><c:v>' + (XEsc ([string]$v)) + '</c:v></c:pt>') }
-            else {
-                $d = [double]$v
-                if (-not ([double]::IsNaN($d) -or [double]::IsInfinity($d))) { [void]$o.Append('<c:pt idx="' + $i + '"><c:v>' + $d.ToString('R', $script:Inv) + '</c:v></c:pt>') }
-            }
-        }
-        $i++
-    }
-    if ($isStr) { [void]$o.Append('</c:strCache>') } else { [void]$o.Append('</c:numCache>') }
-    return $o.ToString()
-}
 function Get-ChartXml($ch) {
     # $ch: Type（line / col / colStack / bar）, Title, CatRef, Cats（文字列の配列）, Series（Name, NameRef, Ref, Values, Color, Dash）, YTitle, YFmt, XTitle
     $o = New-Object System.Text.StringBuilder
@@ -1312,7 +1887,7 @@ function Get-ChartXml($ch) {
     foreach ($s in $ch.Series) {
         [void]$o.Append('<c:ser><c:idx val="' + $i + '"/><c:order val="' + $i + '"/>')
         if ($s.NameRef) {
-            [void]$o.Append('<c:tx><c:strRef><c:f>' + (XEsc $s.NameRef) + '</c:f>' + (Chart-CacheXml @($s.Name) $true '') + '</c:strRef></c:tx>')
+            [void]$o.Append('<c:tx><c:strRef><c:f>' + (XEsc $s.NameRef) + '</c:f>' + [ScrnArr]::ChartCache(@($s.Name), $true, '') + '</c:strRef></c:tx>')
         } else {
             [void]$o.Append('<c:tx><c:v>' + (XEsc $s.Name) + '</c:v></c:tx>')
         }
@@ -1327,8 +1902,8 @@ function Get-ChartXml($ch) {
         } else {
             [void]$o.Append('<c:spPr><a:solidFill><a:srgbClr val="' + $color + '"/></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr><c:invertIfNegative val="0"/>')
         }
-        [void]$o.Append('<c:cat><c:strRef><c:f>' + (XEsc $ch.CatRef) + '</c:f>' + (Chart-CacheXml $ch.Cats $true '') + '</c:strRef></c:cat>')
-        [void]$o.Append('<c:val><c:numRef><c:f>' + (XEsc $s.Ref) + '</c:f>' + (Chart-CacheXml $s.Values $false 'General') + '</c:numRef></c:val>')
+        [void]$o.Append('<c:cat><c:strRef><c:f>' + (XEsc $ch.CatRef) + '</c:f>' + [ScrnArr]::ChartCache(@($ch.Cats), $true, '') + '</c:strRef></c:cat>')
+        [void]$o.Append('<c:val><c:numRef><c:f>' + (XEsc $s.Ref) + '</c:f>' + [ScrnArr]::ChartCache(@($s.Values), $false, 'General') + '</c:numRef></c:val>')
         if ($type -eq 'line') { [void]$o.Append('<c:smooth val="0"/>') }
         [void]$o.Append('</c:ser>')
         $i++
@@ -1409,7 +1984,7 @@ function Get-DrawingXml($sh, [int]$firstChartNo) {
 # ============================================================================= xlsx: ブックの保存（ZIP）
 function Save-Book($book, [string]$path) {
     $styles = New-StyleTable
-    $sst = New-Sst
+    $sst = [ScrnArr+SharedStrings]::new()
     $parts = New-Object System.Collections.Generic.List[object]
     $ct = New-Object System.Text.StringBuilder
     [void]$ct.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n")
@@ -1459,17 +2034,6 @@ function Save-Book($book, [string]$path) {
     [void]$ct.Append('<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>')
     [void]$ct.Append('<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>')
     [void]$ct.Append('</Types>')
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + $sst.Refs + '" uniqueCount="' + $sst.Items.Count + '">')
-    foreach ($s in $sst.Items) {
-        $x = XEsc $s
-        if ($x.Length -gt 0 -and ([char]::IsWhiteSpace($x[0]) -or [char]::IsWhiteSpace($x[$x.Length - 1]) -or $x.IndexOf("`n") -ge 0)) {
-            [void]$sb.Append('<si><t xml:space="preserve">' + $x + '</t></si>')
-        } else {
-            [void]$sb.Append('<si><t>' + $x + '</t></si>')
-        }
-    }
-    [void]$sb.Append('</sst>')
     $wb = New-Object System.Text.StringBuilder
     [void]$wb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n")
     [void]$wb.Append('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
@@ -1508,7 +2072,7 @@ function Save-Book($book, [string]$path) {
     $all.Add(@('xl/_rels/workbook.xml.rels', $wr.ToString()))
     foreach ($p in $parts) { $all.Add($p) }
     $all.Add(@('xl/styles.xml', (Get-StylesXml $styles)))
-    $all.Add(@('xl/sharedStrings.xml', $sb.ToString()))
+    $all.Add(@('xl/sharedStrings.xml', $sst.ToXml()))
     $ms = New-Object System.IO.MemoryStream
     try {
         $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
@@ -1767,10 +2331,8 @@ $script:CookieManagerNote = 'HTTPSamplerBase.setCookieManager が設定済みの
 function Get-LogAdvice([string]$level, [string]$msg) {
     # よく出るメッセージの意味と影響（ログ分析シートの「説明・影響」）
     if ($msg -match 'OutOfMemoryError') { return @('重大', 'JMeter（負荷をかける側）のメモリ不足です。結果が欠けている可能性があります。ヒープ（HEAP）を増やすか、リスナーを減らして再実行してください。') }
-    if ($msg -match 'PERF \[入力エラー\]') { return @('重大', 'perf 構成の入力値（プロパティ）に誤りがあり、API を送信せずに停止しました。メッセージの項目を修正してください。') }
     if ($msg -match 'Uncaught exception') { return @('重大', 'JMeter 内部で予期しない例外が発生しました。直後の行のスタックトレースを確認してください。') }
-    if ($msg -match 'BindException|Address already in use|Too many open files') { return @('重大', '負荷をかける側のポート・ファイルの上限に達しています（接続を使い切っている）。KeepAlive の設定や OS の上限を確認してください。') }
-    if ($msg -match 'PERF \[警告\]') { return @('警告', 'perf 構成の入力値に関する警告です。意図した設定か確認してください。') }
+    if ($msg -match 'BindException|Address already in use|Too many open files') { return @('重大', 'JMeter（負荷をかける側）のマシンで、使えるポートまたは同時に開けるファイルの数が上限に達しています。KeepAlive（接続の再利用）の設定と、OS の上限を確認してください。') }
     if ($msg -match '^\[セッション切れ検出\]') { return @('警告', 'セッション切れ検出（差し込み要素 session_check）が、ログイン画面に戻された応答・タイムアウトの文言を検出しました。セッションのタイムアウト時間・同じユーザーの同時ログイン・ロードバランサの振り分け（スティッキーセッション）を確認してください。') }
     if ($msg -match '^\[ログイン失敗\]') { return @('警告', 'ログインの行の検証（画面検証文字列・期待ステータス）が失敗しました。テストデータ（ユーザー・パスワード）・CSRF トークン（token_carry）・同時ログインの制限を確認してください。') }
     if ($msg -match '^\[画面テスト\]|^\[結果ログ\]') { return @('情報', 'jmeter_scrn_tool の JMX のテスト開始処理・終了処理・結果ログ出力のメッセージです。') }
@@ -1804,134 +2366,73 @@ function Get-WarnSummary($log) {
     }
     return $text + '「ログ分析」を参照してください。'
 }
-# jmeter.log を読み、実行環境・WARN / ERROR（同じ内容はまとめる）・summariser の行・PERF の行を取り出す
+# jmeter.log を読み、実行環境・WARN / ERROR（同じ内容はまとめる）・summariser の行・開始と終了・停止の記録を取り出す
 function Read-JMeterLog([string]$path) {
-    $text = Read-AllText $path
     $log = @{ Path = $path; Version = ''; Java = ''; Os = ''; MaxMem = $null; Cpu = ''; Encoding = ''; Jmx = ''; Host = ''
         Props = New-Object System.Collections.Specialized.OrderedDictionary; PropFiles = New-Object System.Collections.Generic.List[string]
-        Levels = [ordered]@{ ERROR = 0; WARN = 0; INFO = 0; DEBUG = 0 }; Groups = New-Object System.Collections.Generic.List[object]
-        Summ = New-Object System.Collections.Generic.List[object]; SummTotal = $null; Perf = New-Object System.Collections.Generic.List[string]
-        ThreadGroups = New-Object System.Collections.Generic.List[object]; First = $null; Last = $null; Started = $null; EndOfTest = $null
-        ApiNg = 0; TestEnd = ''; Fatal = New-Object System.Collections.Generic.List[string]; Lines = 0; Stopped = $false; StopKind = '' }
-    $gmap = @{}
-    # ロガー名は空白を含むことがある（JSR223 要素: o.a.j.e.J.[任意] API03 後処理 (JSR223 PostProcessor)）
-    $rx = New-Object System.Text.RegularExpressions.Regex '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) (TRACE|DEBUG|INFO|WARN|ERROR|FATAL) (.+?): (.*)$'
-    $rxSum = New-Object System.Text.RegularExpressions.Regex '^.*? ([+=])\s+(\d+) in (\d+):(\d+):(\d+) =\s*([\d.]+)/s Avg:\s*(\d+) Min:\s*(\d+) Max:\s*(\d+) Err:\s*(\d+) \(([\d.]+)%\)(?: Active: (\d+) Started: (\d+) Finished: (\d+))?'
-    $cur = $null
-    $curIsPerf = $false
-    $cont = 0
-    foreach ($raw in $text.Split([char]10)) {
-        $line = $raw.TrimEnd([char]13)
-        $log.Lines++
-        $m = $rx.Match($line)
-        if (-not $m.Success) {
-            if ($line.Length -eq 0) { continue }
-            if ($curIsPerf) { $log.Perf.Add($line.TrimEnd()) }
-            if ($null -ne $cur) {
-                if ($cont -lt 3) {
-                    if (-not $cur.Detail) { $cur.Detail = OneLine $line 300 }
-                    $cont++
-                }
-                if ($line -match 'OutOfMemoryError') { $log.Fatal.Add('OutOfMemoryError（JMeter のメモリ不足）') }
+        Levels = [ordered]@{ ERROR = 0; WARN = 0; INFO = 0; DEBUG = 0 }
+        ThreadGroups = New-Object System.Collections.Generic.List[object]; Started = $null; EndOfTest = $null
+        TestEnd = ''; Stopped = $false; StopKind = '' }
+    $reader = [ScrnArr+JMeterLog]::new()
+    $sr = New-Object System.IO.StreamReader($path, (Get-TextEncoding $path), $true, 1048576)
+    try {
+        foreach ($line in $reader.Read($sr)) {
+            $t = $line.Time
+            $lg = $line.Logger
+            $msg = $line.Message
+            if ($lg -eq 'o.a.j.JMeter') {
+                if ($msg -match '^Version (\S+)') { $log.Version = $Matches[1] }
+                elseif ($msg -match '^java\.version=(.*)$') { $log.Java = $Matches[1] }
+                elseif ($msg -match '^os\.name=(.*)$') { $log.Os = $Matches[1] }
+                elseif ($msg -match '^Max memory\s*=\s*(\d+)') { $log.MaxMem = [double]$Matches[1] }
+                elseif ($msg -match '^Available Processors\s*=\s*(\d+)') { $log.Cpu = $Matches[1] }
+                elseif ($msg -match '^file\.encoding=(.*)$') { $log.Encoding = $Matches[1] }
+                elseif ($msg -match '^IP: (\S+) Name: (\S+)') { $log.Host = $Matches[2] }
+                elseif ($msg -match '^Setting (?:JMeter|Global) property: ([^=]+)=(.*)$') { $log.Props[$Matches[1]] = $Matches[2] }
+                elseif ($msg -match '^Loading additional properties from: (.*)$') { $log.PropFiles.Add($Matches[1].Trim()) }
             }
-            continue
-        }
-        $cur = $null
-        $curIsPerf = $false
-        $cont = 0
-        $t = [datetime]::ParseExact($m.Groups[1].Value + '.' + $m.Groups[2].Value, 'yyyy-MM-dd HH:mm:ss.fff', $script:Inv)
-        if ($null -eq $log.First) { $log.First = $t }
-        $log.Last = $t
-        $lvl = $m.Groups[3].Value
-        $lg = $m.Groups[4].Value
-        $msg = $m.Groups[5].Value
-        if ($log.Levels.Contains($lvl)) { $log.Levels[$lvl] = [int]$log.Levels[$lvl] + 1 } else { $log.Levels[$lvl] = 1 }
-        if ($lg -eq 'o.a.j.JMeter') {
-            if ($msg -match '^Version (\S+)') { $log.Version = $Matches[1] }
-            elseif ($msg -match '^java\.version=(.*)$') { $log.Java = $Matches[1] }
-            elseif ($msg -match '^os\.name=(.*)$') { $log.Os = $Matches[1] }
-            elseif ($msg -match '^Max memory\s*=\s*(\d+)') { $log.MaxMem = [double]$Matches[1] }
-            elseif ($msg -match '^Available Processors\s*=\s*(\d+)') { $log.Cpu = $Matches[1] }
-            elseif ($msg -match '^file\.encoding=(.*)$') { $log.Encoding = $Matches[1] }
-            elseif ($msg -match '^IP: (\S+) Name: (\S+)') { $log.Host = $Matches[2] }
-            elseif ($msg -match '^Setting (?:JMeter|Global) property: ([^=]+)=(.*)$') { $log.Props[$Matches[1]] = $Matches[2] }
-            elseif ($msg -match '^Loading additional properties from: (.*)$') { $log.PropFiles.Add($Matches[1].Trim()) }
-        }
-        if ($msg.StartsWith('Loading file: ')) { $log.Jmx = $msg.Substring(14).Trim() }
-        elseif ($msg -match '^Starting (\d+) threads for group (.*)\.$') { $log.ThreadGroups.Add(@{ Name = $Matches[2]; Threads = [int]$Matches[1]; Ramp = $null; Time = $t }) }
-        elseif ($msg -match '^Starting thread group\.\.\. number=\d+ threads=\d+ ramp-up=(\d+)') { if ($log.ThreadGroups.Count -gt 0) { $log.ThreadGroups[$log.ThreadGroups.Count - 1].Ramp = [int]$Matches[1] } }
-        elseif ($msg.StartsWith('All thread groups have been started')) { $log.Started = $t }
-        elseif ($msg.StartsWith('Notifying test listeners of end of test')) { $log.EndOfTest = $t }
-        # 停止操作・停止条件による終了。JMeter 5.6.3 のログ: shutdown.sh / shutdown.cmd =「Command: Shutdown received from …」、
-        # stoptest.sh / stoptest.cmd =「Command: StopTestNow received from …」、エラー時の動作のテスト停止 =「Shutdown Test detected by thread」、
-        # 即時停止 =「Stop Test Now detected by thread」、GUI の 停止 =「Stopping test」、GUI の シャットダウン =「Shutting test down」。
-        # 予定どおりの終了（持続時間の終わり）は「Stopping because end time detected by thread」のため含めない
-        elseif ($msg -match '^Command: (Shutdown|StopTestNow) received|(Shutdown Test|Stop Test Now|Stop Test) detected by thread|^Stopping test$|^Shutting test down$|Stopping the test|Shutdown hook|stopTest|Interrupting all threads') {
-            $log.Stopped = $true
-            $kind = '停止操作'
-            if ($msg -eq 'Stopping test') { $kind = 'GUI の「停止」' }
-            elseif ($msg -eq 'Shutting test down') { $kind = 'GUI の「シャットダウン」' }
-            elseif ($msg -match '^Command: Shutdown received') { $kind = 'シャットダウン（shutdown コマンド）' }
-            elseif ($msg -match '^Command: StopTestNow received') { $kind = '即時停止（stoptest コマンド）' }
-            elseif ($msg -match 'Shutdown Test detected by thread|Stop Test detected by thread') { $kind = 'エラー時の動作（テストの停止）' }
-            elseif ($msg -match 'Stop Test Now detected by thread') { $kind = 'エラー時の動作（テストの即時停止）' }
-            if (-not $log.StopKind -or $log.StopKind -eq '停止操作') { $log.StopKind = $kind }
-        }
-        if ($lg -like '*Summariser') {
-            $sm = $rxSum.Match($msg)
-            if ($sm.Success) {
-                $row = @{ Time = $t; Kind = $sm.Groups[1].Value; N = [long]$sm.Groups[2].Value
-                    Sec = [int]$sm.Groups[3].Value * 3600 + [int]$sm.Groups[4].Value * 60 + [int]$sm.Groups[5].Value
-                    Tps = [double]::Parse($sm.Groups[6].Value, $script:Inv); Avg = [double]$sm.Groups[7].Value; Min = [double]$sm.Groups[8].Value
-                    Max = [double]$sm.Groups[9].Value; Err = [long]$sm.Groups[10].Value; ErrPct = [double]::Parse($sm.Groups[11].Value, $script:Inv)
-                    Active = $null; Started = $null; Finished = $null }
-                if ($sm.Groups[12].Success) { $row.Active = [int]$sm.Groups[12].Value; $row.Started = [int]$sm.Groups[13].Value; $row.Finished = [int]$sm.Groups[14].Value }
-                if ($row.Kind -eq '+') { $log.Summ.Add($row) } else { $log.SummTotal = $row }
+            if ($msg.StartsWith('Loading file: ')) { $log.Jmx = $msg.Substring(14).Trim() }
+            elseif ($msg -match '^Starting (\d+) threads for group (.*)\.$') { $log.ThreadGroups.Add(@{ Name = $Matches[2]; Threads = [int]$Matches[1]; Ramp = $null; Time = $t }) }
+            elseif ($msg -match '^Starting thread group\.\.\. number=\d+ threads=\d+ ramp-up=(\d+)') { if ($log.ThreadGroups.Count -gt 0) { $log.ThreadGroups[$log.ThreadGroups.Count - 1].Ramp = [int]$Matches[1] } }
+            elseif ($msg.StartsWith('All thread groups have been started')) { $log.Started = $t }
+            elseif ($msg.StartsWith('Notifying test listeners of end of test')) { $log.EndOfTest = $t }
+            # 停止操作・停止条件による終了。JMeter 5.6.3 のログ: shutdown.sh / shutdown.cmd =「Command: Shutdown received from …」、
+            # stoptest.sh / stoptest.cmd =「Command: StopTestNow received from …」、エラー時の動作のテスト停止 =「Shutdown Test detected by thread」、
+            # 即時停止 =「Stop Test Now detected by thread」、GUI の 停止 =「Stopping test」、GUI の シャットダウン =「Shutting test down」。
+            # 予定どおりの終了（持続時間の終わり）は「Stopping because end time detected by thread」のため含めない
+            elseif ($msg -match '^Command: (Shutdown|StopTestNow) received|(Shutdown Test|Stop Test Now|Stop Test) detected by thread|^Stopping test$|^Shutting test down$|Stopping the test|Shutdown hook|stopTest|Interrupting all threads') {
+                $log.Stopped = $true
+                $kind = '停止操作'
+                if ($msg -eq 'Stopping test') { $kind = 'GUI の「停止」' }
+                elseif ($msg -eq 'Shutting test down') { $kind = 'GUI の「シャットダウン」' }
+                elseif ($msg -match '^Command: Shutdown received') { $kind = 'シャットダウン（shutdown コマンド）' }
+                elseif ($msg -match '^Command: StopTestNow received') { $kind = '即時停止（stoptest コマンド）' }
+                elseif ($msg -match 'Shutdown Test detected by thread|Stop Test detected by thread') { $kind = 'エラー時の動作（テストの停止）' }
+                elseif ($msg -match 'Stop Test Now detected by thread') { $kind = 'エラー時の動作（テストの即時停止）' }
+                if (-not $log.StopKind -or $log.StopKind -eq '停止操作') { $log.StopKind = $kind }
             }
+            if ($msg.StartsWith('==== テスト終了') -or $msg.StartsWith('==== 画面テスト終了')) { $log.TestEnd = $msg }
         }
-        if ($msg.IndexOf('PERF') -ge 0) {
-            $log.Perf.Add(('[' + $t.ToString('HH:mm:ss', $script:Inv) + '] ' + $msg).TrimEnd())
-            $curIsPerf = $true
-        }
-        if ($msg.StartsWith('==== テスト終了') -or $msg.StartsWith('==== 画面テスト終了')) { $log.TestEnd = $msg }
-        if ($lvl -eq 'WARN' -or $lvl -eq 'ERROR' -or $lvl -eq 'FATAL') {
-            if ($msg.StartsWith('[API NG]')) { $log.ApiNg++ }
-            $norm = [regex]::Replace((OneLine $msg 400), '\d+', '#')
-            if ($norm.Length -gt 140) { $norm = $norm.Substring(0, 140) }
-            # 数字が違う管理名を同一視すると、異なる設定への切り替えも「情報」に紛れる。
-            if ($msg -cmatch '^Existing CookieManager (.+?) superseded by (.+)$' -and $Matches[1] -ceq $Matches[2]) {
-                $norm = '同名 ' + $norm
-            }
-            $gk = $lvl + '|' + $lg + '|' + $norm
-            if (-not $gmap.ContainsKey($gk)) {
-                $adv = Get-LogAdvice $lvl $msg
-                $g = @{ Level = $lvl; Logger = $lg; Msg = (OneLine $msg 300); Count = 0; First = $t; Last = $t; Detail = ''; Sev = $adv[0]; Advice = $adv[1] }
-                $gmap[$gk] = $g
-                $log.Groups.Add($g)
-            }
-            $g = $gmap[$gk]
-            $g.Count++
-            $g.Last = $t
-            $cur = $g
-            if ($msg -match 'OutOfMemoryError') { $log.Fatal.Add('OutOfMemoryError（JMeter のメモリ不足）') }
-            if ($msg -match 'PERF \[入力エラー\]') { $log.Fatal.Add((OneLine $msg 200)) }
-            if ($msg -match 'Uncaught exception') { $log.Fatal.Add('Uncaught exception（JMeter 内部の例外）') }
-            if ($msg -match 'BindException|Address already in use|Too many open files') { $log.Fatal.Add((OneLine $msg 200)) }
-        }
+    } finally {
+        $sr.Dispose()
     }
+    foreach ($level in $reader.Levels.Keys) { $log.Levels[$level] = $reader.Levels[$level] }
+    foreach ($g in $reader.Groups) { $g.Sev, $g.Advice = Get-LogAdvice $g.Level $g.Message }
+    $log.Lines = $reader.Lines; $log.First = $reader.First; $log.Last = $reader.Last
+    $log.Groups = $reader.Groups; $log.Summ = $reader.Summaries; $log.SummTotal = $reader.Total; $log.Fatal = $reader.Fatal
     return $log
 }
 
 # ============================================================================= 入力: 集計データ（JTL などから作る共通の形式）
 function New-Data {
     $D = @{
-        Source = ''; Format = ''; N = 0; Bad = 0; XmlIncomplete = $false; SourceCount = 1; UsedApiLog = $false
+        Source = ''; Format = ''; N = 0; Bad = 0; Restored = 0; XmlIncomplete = $false; SourceCount = 1; UsedApiLog = $false
         Ts = New-Object 'System.Collections.Generic.List[long]'; El = New-Object 'System.Collections.Generic.List[int]'
         Ok = New-Object 'System.Collections.Generic.List[bool]'; Li = New-Object 'System.Collections.Generic.List[int]'
         At = New-Object 'System.Collections.Generic.List[int]'; By = New-Object 'System.Collections.Generic.List[long]'
         Sb = New-Object 'System.Collections.Generic.List[long]'; Lt = New-Object 'System.Collections.Generic.List[int]'
-        Cn = New-Object 'System.Collections.Generic.List[int]'; St = New-Object 'System.Collections.Generic.List[int]'
-        Ph = New-Object 'System.Collections.Generic.List[int]'; Src = New-Object 'System.Collections.Generic.List[int]'
+        Cn = New-Object 'System.Collections.Generic.List[int]'; 
+        Src = New-Object 'System.Collections.Generic.List[int]'
         Labels = New-Object System.Collections.Generic.List[string]; LabelIx = New-Object 'System.Collections.Generic.Dictionary[string,int]'
         LInfo = New-Object System.Collections.Generic.List[object]
         LN = New-Object 'System.Collections.Generic.List[long]'; LErr = New-Object 'System.Collections.Generic.List[long]'
@@ -1956,14 +2457,12 @@ function New-Data {
     }
     return $D
 }
-$script:PhaseNames = @('', 'RAMP', 'SETTLE', 'EVAL', 'TRANS', 'END', 'OTHER')
-$script:PhaseJa = @{ 'RAMP' = '立ち上がり（RAMP）'; 'SETTLE' = '安定待ち（SETTLE）'; 'EVAL' = '評価区間（EVAL）'; 'TRANS' = '段階間の増加（TRANS）'; 'END' = '終了後（END）'; 'OTHER' = 'その他' }
 # ラベル（API）を追加し、ラベルごとの集計値を 0 で初期化する。戻り値はラベルの番号
 function Add-Label($D, [string]$lb) {
     $li = $D.Labels.Count
     $D.Labels.Add($lb)
     $D.LabelIx[$lb] = $li
-    $D.LInfo.Add(@{ Url = ''; Thread = ''; Api = ''; Cont = ''; Cat = ''; NonHttp = $false; Tx = $false; Kind = 'req'; Parent = -1 })
+    $D.LInfo.Add(@{ Url = ''; Thread = ''; NonHttp = $false; Tx = $false; Kind = 'req'; Parent = -1 })
     foreach ($k in @('LN', 'LErr', 'LCnPos', 'LLast')) { $D[$k].Add(0) }
     $D.LFirst.Add([long]::MaxValue)
     foreach ($k in @('LSum', 'LBy', 'LSb', 'LLt', 'LCn')) { $D[$k].Add(0.0) }
@@ -2011,102 +2510,63 @@ $script:ErrClasses = [ordered]@{
     'EERR' = 'エラー画面・エラー文字列の検出'; 'EASR' = '画面検証エラー（期待した画面・文字列でない）'; 'EDUR' = '応答時間超過（検証）'; 'ETMO' = 'タイムアウト'; 'ECON' = '接続エラー'
     'ENET' = '名前解決・TLS エラー'; 'EOTH' = 'その他'
 }
-# エラーを分類する（HTTP 5xx / 4xx / 3xx・検証エラー・応答時間超過・タイムアウト・接続エラー・名前解決 / TLS・その他）
-function Get-ErrorClass([string]$code, [string]$msg, [string]$fm) {
-    $all = $code + ' ' + $msg + ' ' + $fm
-    # 画面テストの検証（jmeter_scrn_tool の JMX）: セッション切れ検出・エラー文字列検出（Response Assertion の「含まない」）
-    if ($fm -match 'セッション切れ') { return 'ESES' }
-    if ($code -match '^[0-9]{3}$' -and [int]$code -lt 400 -and $fm -match 'expected not to contain|expected not to match|expected not to equal') { return 'EERR' }
-    if ($code -match '^[0-9]{3}$') {
-        $c = [int]$code
-        if ($c -ge 500) { return 'E5XX' }
-        if ($c -ge 400) { return 'E4XX' }
-        if ($c -ge 300 -and -not $fm) { return 'E3XX' }
-        if ($fm -match 'lasted too long') { return 'EDUR' }
-        if ($c -ge 300) { return 'E3XX' }
-        if ($fm) { return 'EASR' }
-        return 'EOTH'
+# $D の列に 1 件ずつ追加する読み込み用の入れ物を作る（登録済みのラベルは同じ番号を使う）
+function New-SampleInput($D, [int]$srcId) {
+    $in = [ScrnArr+SampleInput]@{
+        Source = $srcId; Errors = [ScrnArr+ErrorTable]::new($D.Errors, $D.ErrSamples, $D.MaxErrSamples)
+        Ts = $D.Ts; El = $D.El; Ok = $D.Ok; Li = $D.Li; At = $D.At; By = $D.By; Sb = $D.Sb
+        Lt = $D.Lt; Cn = $D.Cn; Src = $D.Src; Th = $D.Th
     }
-    if ($all -match 'SocketTimeoutException|timed out|ConnectTimeout|TimeoutException') { return 'ETMO' }
-    if ($all -match 'ConnectException|Connection refused|NoHttpResponseException|failed to respond|Connection reset|SocketException|Broken pipe|BindException|NoRouteToHost|ConnectionClosed|Connection closed') { return 'ECON' }
-    if ($all -match 'UnknownHostException|SSL|TLS|Certificate|handshake') { return 'ENET' }
-    # 応答を受け取る前の例外（応答コード =「Non HTTP response code: 例外の名前」）は、検証の失敗メッセージがあっても応答内容の
-    # 検証エラーではない（perf 構成の共通_応答コード検証は、応答の無い結果を含む 2xx 以外のすべてに失敗のメッセージを付ける）
-    if ($code -match '^Non HTTP response code') { return 'EOTH' }
-    if ($fm -match 'lasted too long') { return 'EDUR' }
-    if ($fm) { return 'EASR' }
-    return 'EOTH'
+    foreach ($name in $D.Labels) { [void]$in.LabelId($name) }
+    return $in
 }
-# エラー 1 件を種類ごと（分類 + 応答コード + メッセージ。数字は # に置き換えてまとめる）に集計し、例として先頭の数件を残す
-function Add-ErrorSample($D, [int]$li, [long]$ts, [int]$el, [string]$code, [string]$msg, [string]$fm, [string]$tn, [string]$url) {
-    $cls = Get-ErrorClass $code $msg $fm
-    $fm1 = OneLine $fm 400
-    $basis = $fm1
-    if (-not $basis) { $basis = OneLine $msg 200 }
-    $norm = [regex]::Replace($basis, '[0-9][0-9,.]*', '#')
-    if ($norm.Length -gt 120) { $norm = $norm.Substring(0, 120) }
-    $key = $cls + [char]1 + $code + [char]1 + $norm
-    $g = $null
-    if (-not $D.Errors.TryGetValue($key, [ref]$g)) {
-        $g = @{ Cls = $cls; Code = $code; Msg = (OneLine $msg 200); Fm = $fm1; Count = 0; First = $ts; Last = $ts; ByLabel = New-Object 'System.Collections.Generic.Dictionary[int,long]'
-            LFirst = New-Object 'System.Collections.Generic.Dictionary[int,long]'; LLast = New-Object 'System.Collections.Generic.Dictionary[int,long]' }
-        $D.Errors[$key] = $g
+# 読み込んだラベル・スレッドごとの合計を $D に加える。$nonHttpByUrl: URL の列が無い種類の行を「HTTP 以外」とする（CSV）
+function Merge-SampleInput($D, $in, [int]$srcId, [bool]$nonHttpByUrl) {
+    $previousCount = $D.N
+    for ($k = 0; $k -lt $in.Labels.Count; $k++) {
+        $l = $in.Labels[$k]
+        if ($l.Count -eq 0) { continue }
+        $l.Flush()
+        if ($k -eq $D.Labels.Count) {
+            [void](Add-Label $D $l.Name)
+            $info = $D.LInfo[$k]
+            $info.Thread = $l.Thread
+            $info.NonHttp = if ($nonHttpByUrl) { -not $l.Url } else { $l.NonHttp }
+        }
+        $info = $D.LInfo[$k]
+        if (-not $info.Url -and $l.Url) {
+            $info.Url = $l.Url
+            if ($nonHttpByUrl) { $info.NonHttp = $false }
+        }
+        if ($l.Tx) { $info.Tx = $true }
+        $D.LN[$k] += $l.Count; $D.LErr[$k] += $l.Errors; $D.LSum[$k] += $l.Sum
+        $D.LBy[$k] += $l.Bytes; $D.LSb[$k] += $l.Sent; $D.LLt[$k] += $l.Latency
+        $D.LCn[$k] += $l.Connect; $D.LCnPos[$k] += $l.Connections
+        $D.LMin[$k] = [Math]::Min($D.LMin[$k], $l.Min); $D.LMax[$k] = [Math]::Max($D.LMax[$k], $l.Max)
+        $D.LFirst[$k] = [Math]::Min($D.LFirst[$k], $l.First); $D.LLast[$k] = [Math]::Max($D.LLast[$k], $l.Last)
+        foreach ($code in $l.Codes.Keys) {
+            $D.LCodes[$k][$code] += $l.Codes[$code]
+            $D.Codes[$code] += $l.Codes[$code]
+        }
     }
-    $g.Count++
-    if ($ts -lt $g.First) { $g.First = $ts }
-    if ($ts -gt $g.Last) { $g.Last = $ts }
-    $c = 0
-    if ($g.ByLabel.TryGetValue($li, [ref]$c)) { $g.ByLabel[$li] = $c + 1 } else { $g.ByLabel[$li] = 1 }
-    $t0 = 0L
-    if (-not $g.LFirst.TryGetValue($li, [ref]$t0) -or $ts -lt $t0) { $g.LFirst[$li] = $ts }
-    if (-not $g.LLast.TryGetValue($li, [ref]$t0) -or $ts -gt $t0) { $g.LLast[$li] = $ts }
-    if ($D.ErrSamples.Count -lt $D.MaxErrSamples) {
-        $D.ErrSamples.Add(@{ Ts = $ts; Li = $li; El = $el; Code = $code; Msg = (OneLine $msg 200); Fm = $fm1; Thread = $tn; Url = $url; Cls = $cls })
+    # 送信元ごとに同名のスレッドを区別する。初回は読み込み順と登録順が等しく、変換は不要。
+    $thMap = Get-ThreadMap $D $srcId
+    $ids = [int[]]::new($in.Threads.Count)
+    if (-not $D.TgSrcMax.ContainsKey($srcId)) { $D.TgSrcMax[$srcId] = @{} }
+    $srcTgMax = $D.TgSrcMax[$srcId]
+    for ($k = 0; $k -lt $in.Threads.Count; $k++) {
+        $thread = $in.Threads[$k]
+        if (-not $thMap.ContainsKey($thread.Name)) { [void](Add-Thread $D $thMap $thread.Name) }
+        $ids[$k] = $thMap[$thread.Name]
+        $gi = $D.ThTg[$ids[$k]]
+        $D.TgN[$gi] += $thread.Count
+        $D.TgMax[$gi] = [Math]::Max($D.TgMax[$gi], $thread.Max)
+        $srcTgMax[$gi] = [Math]::Max([int]$srcTgMax[$gi], $thread.Max)
     }
-}
-# 1 件追加（XML の JTL・結果ログから読む場合。CSV の JTL は Read-JtlCsv の中で同じ処理を行う）
-function Add-Sample($D, [long]$ts, [int]$el, [string]$lb, [bool]$ok, [string]$code, [string]$msg, [string]$fm, [string]$tn, [int]$gt, [int]$at,
-    [long]$by, [long]$sb, [int]$lt, [int]$cn, [string]$url, $nonHttp = $null, [int]$srcId = 0) {
-    $li = 0
-    if (-not $D.LabelIx.TryGetValue($lb, [ref]$li)) {
-        $li = Add-Label $D $lb
-        $D.LInfo[$li].Url = $url
-        $D.LInfo[$li].Thread = $tn
-        if ($null -ne $nonHttp) { $D.LInfo[$li].NonHttp = [bool]$nonHttp } else { $D.LInfo[$li].NonHttp = (-not $url -or $url -eq 'null') }
-        if ($msg -and $msg.StartsWith('Number of samples in transaction', $script:Ord)) { $D.LInfo[$li].Tx = $true }
-    } elseif ([string]::IsNullOrEmpty([string]$D.LInfo[$li].Url) -and -not [string]::IsNullOrEmpty($url)) {
-        # 最初のサンプルで URL が空だったラベルは、後のサンプルの URL で埋める（既にある URL は上書きしない）
-        $D.LInfo[$li].Url = $url
-    }
-    $D.Ts.Add($ts); $D.El.Add($el); $D.Ok.Add($ok); $D.Li.Add($li); $D.At.Add($at); $D.By.Add($by); $D.Sb.Add($sb); $D.Lt.Add($lt); $D.Cn.Add($cn)
-    $D.St.Add(0); $D.Ph.Add(0); $D.Src.Add($srcId)
-    $D.LN[$li] += 1; $D.LSum[$li] += $el
-    if ($el -lt $D.LMin[$li]) { $D.LMin[$li] = $el }
-    if ($el -gt $D.LMax[$li]) { $D.LMax[$li] = $el }
-    $D.LBy[$li] += $by; $D.LSb[$li] += $sb; $D.LLt[$li] += $lt; $D.LCn[$li] += $cn
-    if ($cn -gt 0) { $D.LCnPos[$li] += 1 }
-    if ($ts -lt $D.LFirst[$li]) { $D.LFirst[$li] = $ts }
-    if (($ts + $el) -gt $D.LLast[$li]) { $D.LLast[$li] = $ts + $el }
-    if (-not $ok) { $D.LErr[$li] += 1; Add-ErrorSample $D $li $ts $el $code $msg $fm $tn $url }
-    $cd = $D.LCodes[$li]
-    $c = 0
-    if ($cd.TryGetValue($code, [ref]$c)) { $cd[$code] = $c + 1 } else { $cd[$code] = 1 }
-    if ($D.Codes.TryGetValue($code, [ref]$c)) { $D.Codes[$code] = $c + 1 } else { $D.Codes[$code] = 1 }
-    $ti = -1
-    if ($tn) {
-        $thMap = Get-ThreadMap $D $srcId
-        $ti0 = $thMap[$tn]
-        if ($null -eq $ti0) { $ti = Add-Thread $D $thMap $tn } else { $ti = [int]$ti0 }
-        $gi = $D.ThTg[$ti]
-        $D.TgN[$gi] += 1
-        if ($gt -gt $D.TgMax[$gi]) { $D.TgMax[$gi] = $gt }
-        $tgm = $D.TgSrcMax[$srcId]
-        if ($null -eq $tgm) { $tgm = @{}; $D.TgSrcMax[$srcId] = $tgm }
-        $prevM = $tgm[$gi]
-        if ($null -eq $prevM -or $gt -gt [int]$prevM) { $tgm[$gi] = $gt }
-    }
-    $D.Th.Add($ti)
-    $D.N++
+    if ($previousCount -gt 0) { $in.MapThreads($previousCount, $ids) }
+    $D.N = $D.Ts.Count
+    $D.Bad += $in.Bad
+    $D.Restored += $in.Restored
 }
 function ParseJtlTime([string]$s) {
     $ts = 0L
@@ -2122,7 +2582,7 @@ function Update-SampleFields($D, [long]$previousCount, $fields) {
     }
 }
 
-# ---- JTL（CSV）。列の判別と他形式との統合は PowerShell、行ごとの検証と集計は CsvInput で行う。
+# ---- JTL（CSV）。列の判別と他形式との統合は PowerShell、行ごとの検証と集計は SampleInput で行う。
 function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
     $enc = Get-TextEncoding $path 4194304
     $sr = New-Object System.IO.StreamReader($path, $enc, $true, 1048576)
@@ -2161,77 +2621,29 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
         $iTs = & $gx 'timeStamp'; $iEl = & $gx 'elapsed'; $iLb = & $gx 'label'; $iRc = & $gx 'responseCode'; $iRm = & $gx 'responseMessage'
         $iTn = & $gx 'threadName'; $iOk = & $gx 'success'; $iFm = & $gx 'failureMessage'; $iBy = & $gx 'bytes'; $iSb = & $gx 'sentBytes'
         $iGt = & $gx 'grpThreads'; $iAt = & $gx 'allThreads'; $iUrl = & $gx 'URL'; $iLt = & $gx 'Latency'; $iCn = & $gx 'Connect'
-        $iApi = & $gx 'API_ID'; $iCont = & $gx 'CONTAINER'; $iCat = & $gx 'CATEGORY'; $iStg = & $gx 'STAGE_NO'; $iPh = & $gx 'PHASE'
         if ($iLb -lt 0) { throw (New-ToolError ('JTL に label 列がありません: ' + $path)) }
-        $D.Has.Url = $D.Has.Url -or ($iUrl -ge 0); $D.Has.Perf = $D.Has.Perf -or ($iStg -ge 0 -and $iPh -ge 0); $D.Has.Success = $D.Has.Success -and ($iOk -ge 0)
+        $D.Has.Url = $D.Has.Url -or ($iUrl -ge 0); $D.Has.Success = $D.Has.Success -and ($iOk -ge 0)
         # 途中で書き込みが止まった行（宣言された必須・数値列が足りない行）は読み込まない
         $minCols = 1
         foreach ($ix0 in @($iTs, $iEl, $iLb, $iOk, $iRc, $iBy, $iSb, $iAt, $iGt, $iLt, $iCn)) { if ($ix0 + 1 -gt $minCols) { $minCols = $ix0 + 1 } }
-        $csv = [ScrnArr+CsvInput]@{
-            Timestamp = $iTs; Elapsed = $iEl; Label = $iLb; Code = $iRc; Message = $iRm
-            Thread = $iTn; Success = $iOk; Failure = $iFm; Bytes = $iBy; Sent = $iSb
-            GroupThreads = $iGt; AllThreads = $iAt; Url = $iUrl; Latency = $iLt; Connect = $iCn
-            Api = $iApi; Container = $iCont; Category = $iCat; Stage = $iStg; Phase = $iPh
-            MinCols = $minCols; Pending = $pending; Source = $srcId
-            Ts = $D.Ts; El = $D.El; Ok = $D.Ok; Li = $D.Li; At = $D.At; By = $D.By; Sb = $D.Sb
-            Lt = $D.Lt; Cn = $D.Cn; St = $D.St; Ph = $D.Ph; Src = $D.Src; Th = $D.Th
-        }
+        $csv = New-SampleInput $D $srcId
+        $csv.Timestamp = $iTs; $csv.Elapsed = $iEl; $csv.Label = $iLb; $csv.Code = $iRc; $csv.Message = $iRm
+        $csv.Thread = $iTn; $csv.Success = $iOk; $csv.Failure = $iFm; $csv.Bytes = $iBy; $csv.Sent = $iSb
+        $csv.GroupThreads = $iGt; $csv.AllThreads = $iAt; $csv.Url = $iUrl; $csv.Latency = $iLt; $csv.Connect = $iCn
+        $csv.MinCols = $minCols; $csv.Pending = $pending
         $previousCount = $D.N
-        foreach ($name in $D.Labels) { [void]$csv.LabelId($name) }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         do {
             $more = $csv.ReadBatch($sr, $dlm, 25000)
-            foreach ($failure in $csv.Errors) {
-                $i = $failure.Row
-                Add-ErrorSample $D $D.Li[$i] $D.Ts[$i] $D.El[$i] $failure.Code $failure.Message $failure.Failure $failure.Thread $failure.Url
-            }
             $rows = $D.Ts.Count - $previousCount
             if ($more -and ($rows % 250000) -eq 0) { Write-Info ([string]::Format($script:Inv, 'JTL 読み込み中: {0:N0} 件（{1:N0} 秒）', $rows, $sw.Elapsed.TotalSeconds)) }
         } while ($more)
 
-        for ($k = 0; $k -lt $csv.Labels.Count; $k++) {
-            $l = $csv.Labels[$k]
-            if ($l.Count -eq 0) { continue }
-            if ($k -eq $D.Labels.Count) {
-                [void](Add-Label $D $l.Name)
-                $info = $D.LInfo[$k]
-                $info.Thread = $l.Thread; $info.Api = $l.Api; $info.Cont = $l.Cont; $info.Cat = $l.Cat
-                $info.NonHttp = $iUrl -ge 0 -and -not $l.Url
-            }
-            $info = $D.LInfo[$k]
-            if (-not $info.Url -and $l.Url) { $info.Url = $l.Url; $info.NonHttp = $false }
-            if ($l.Tx) { $info.Tx = $true }
-            $D.LN[$k] += $l.Count; $D.LErr[$k] += $l.Errors; $D.LSum[$k] += $l.Sum
-            $D.LBy[$k] += $l.Bytes; $D.LSb[$k] += $l.Sent; $D.LLt[$k] += $l.Latency
-            $D.LCn[$k] += $l.Connect; $D.LCnPos[$k] += $l.Connections
-            $D.LMin[$k] = [Math]::Min($D.LMin[$k], $l.Min); $D.LMax[$k] = [Math]::Max($D.LMax[$k], $l.Max)
-            $D.LFirst[$k] = [Math]::Min($D.LFirst[$k], $l.First); $D.LLast[$k] = [Math]::Max($D.LLast[$k], $l.Last)
-            foreach ($code in $l.Codes.Keys) {
-                $D.LCodes[$k][$code] += $l.Codes[$code]
-                $D.Codes[$code] += $l.Codes[$code]
-            }
-        }
-        # 送信元ごとに同名のスレッドを区別する。初回は読み込み順と登録順が等しく、変換は不要。
-        $thMap = Get-ThreadMap $D $srcId
-        $ids = [int[]]::new($csv.Threads.Count)
-        if (-not $D.TgSrcMax.ContainsKey($srcId)) { $D.TgSrcMax[$srcId] = @{} }
-        $srcTgMax = $D.TgSrcMax[$srcId]
-        for ($k = 0; $k -lt $csv.Threads.Count; $k++) {
-            $thread = $csv.Threads[$k]
-            if (-not $thMap.ContainsKey($thread.Name)) { [void](Add-Thread $D $thMap $thread.Name) }
-            $ids[$k] = $thMap[$thread.Name]
-            $gi = $D.ThTg[$ids[$k]]
-            $D.TgN[$gi] += $thread.Count
-            $D.TgMax[$gi] = [Math]::Max($D.TgMax[$gi], $thread.Max)
-            $srcTgMax[$gi] = [Math]::Max([int]$srcTgMax[$gi], $thread.Max)
-        }
-        if ($previousCount -gt 0) { $csv.MapThreads($previousCount, $ids) }
-        $D.N = $D.Ts.Count
+        Merge-SampleInput $D $csv $srcId ($iUrl -ge 0)
         Update-SampleFields $D $previousCount @{
             Latency = ($iLt -ge 0); Connect = ($iCn -ge 0); Threads = ($iAt -ge 0)
             GrpThreads = ($iGt -ge 0); Sent = ($iSb -ge 0); Bytes = ($iBy -ge 0)
         }
-        $D.Bad += $csv.Bad
         if (-not $D.Format) { $D.Format = 'CSV' } elseif ($D.Format -notlike '*CSV*') { $D.Format += ' / CSV' }
     } finally {
         $sr.Dispose()
@@ -2239,146 +2651,27 @@ function Read-JtlCsv([string]$path, $D, [int]$srcId = 0) {
 }
 
 # ---- XML（JTL を XML で保存した場合・error_detail.xml）
-# サンプル要素の上にあるリーダーから、直下の子要素 java.net.URL の文字列だけを読む。
-# 入れ子のサンプル・本文・ヘッダは読み飛ばす。戻ったとき、リーダーはサンプルの終了タグの上にある（ReadSubtree を閉じた位置）。
-function Read-XmlSampleUrl([System.Xml.XmlReader]$xr, [bool]$needUrl) {
-    $url = ''
-    $sub = $xr.ReadSubtree()
-    try {
-        [void]$sub.Read()
-        # URL が既知のときも終了タグまで確認してから集計する。次の要素の破損はこの 1 件に影響させない。
-        if (-not $needUrl) { $sub.Skip(); return '' }
-        $more = $sub.Read()
-        while ($more) {
-            if ($sub.NodeType -eq [System.Xml.XmlNodeType]::Element -and $sub.Depth -eq 1) {
-                if ($sub.LocalName -eq 'java.net.URL') {
-                    $url = $sub.ReadElementContentAsString()
-                    $more = -not $sub.EOF
-                    continue
-                }
-                $sub.Skip()
-                $more = -not $sub.EOF
-                continue
-            }
-            $more = $sub.Read()
-        }
-    } finally {
-        $sub.Dispose()
-    }
-    return $url
-}
+# $D が $null のときは、詳細（先頭の $maxDetail 件）と件数だけを読む
 function Read-SampleXml([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
-    $res = @{ Count = 0; Details = New-Object System.Collections.Generic.List[object]; Truncated = $false }
-    $settings = New-Object System.Xml.XmlReaderSettings
-    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
-    $settings.CheckCharacters = $false
-    $settings.IgnoreWhitespace = $true
-    $previousCount = $D.N
-    $hasLt = $true; $hasCn = $true; $hasAt = $true; $hasGt = $true; $hasSb = $true; $hasBy = $true; $hasUrl = $false
-    $xr = [System.Xml.XmlReader]::Create($path, $settings)
-    try {
-        $more = $xr.Read()
-        while ($more) {
-            if ($xr.NodeType -eq [System.Xml.XmlNodeType]::Element -and $xr.Depth -eq 1 -and ($xr.LocalName -eq 'httpSample' -or $xr.LocalName -eq 'sample')) {
-                $isNonHttp = ($xr.LocalName -ne 'httpSample')
-                $a = @{}
-                foreach ($nm in @('t', 'lt', 'ct', 'ts', 's', 'lb', 'rc', 'rm', 'tn', 'by', 'sby', 'ng', 'na')) { $a[$nm] = $xr.GetAttribute($nm) }
-                $ts = 0L
-                if (-not [ScrnArr]::TryTimestamp([string]$a.ts, [ref]$ts)) { $ts = -1L }
-                $el = 0
-                $hasElapsed = [int]::TryParse([string]$a.t, [ref]$el)
-                if ($null -ne $D) {
-                    # 属性の省略は認める。値がある場合の条件は CSV の数値列とそろえる。
-                    $by = 0L; $sb = 0L; $lt = 0; $cn = 0; $ng = 0; $na = 0
-                    $valid = ($hasElapsed -and $ts -ge 0 -and $el -ge 0 -and $ts -le ($script:MaxEpochMs - $el) -and
-                        ($null -eq $a.s -or $a.s -eq 'true' -or $a.s -eq 'false') -and
-                        ($null -eq $a.by -or ([long]::TryParse($a.by, [ref]$by) -and $by -ge 0)) -and
-                        ($null -eq $a.sby -or ([long]::TryParse($a.sby, [ref]$sb) -and $sb -ge 0)) -and
-                        ($null -eq $a.lt -or ([int]::TryParse($a.lt, [ref]$lt) -and $lt -ge 0)) -and
-                        ($null -eq $a.ct -or ([int]::TryParse($a.ct, [ref]$cn) -and $cn -ge 0)) -and
-                        ($null -eq $a.ng -or ([int]::TryParse($a.ng, [ref]$ng) -and $ng -ge 0)) -and
-                        ($null -eq $a.na -or ([int]::TryParse($a.na, [ref]$na) -and $na -ge 0)))
-                }
-                if ($null -ne $D -and -not $valid) {
-                    $D.Bad++
-                    $xr.Skip()
-                    $more = -not $xr.EOF
-                    continue
-                }
-                $ok = ([string]$a.s -eq 'true')
-                if ($null -eq $a.s -and $null -ne $D) {
-                    $ok = ([string]$a.rc -cmatch '^[23][0-9][0-9]$')
-                }
-                $want = ($res.Details.Count -lt $maxDetail) -or ($null -ne $D -and -not $ok)
-                $fmText = ''
-                if ($want) {
-                    $doc = New-Object System.Xml.XmlDocument
-                    $subXr = $xr.ReadSubtree()
-                    try { $doc.Load($subXr) } finally { $subXr.Dispose() }
-                    $root = $doc.DocumentElement
-                    $fm = New-Object System.Collections.Generic.List[string]
-                    foreach ($ar in $root.SelectNodes('assertionResult')) {
-                        $isF = ($ar.SelectSingleNode('failure') -and $ar.SelectSingleNode('failure').InnerText -eq 'true') -or ($ar.SelectSingleNode('error') -and $ar.SelectSingleNode('error').InnerText -eq 'true')
-                        if ($isF) {
-                            $nmN = $ar.SelectSingleNode('name')
-                            $fmN = $ar.SelectSingleNode('failureMessage')
-                            $t1 = ''
-                            if ($nmN) { $t1 = $nmN.InnerText }
-                            $t2 = ''
-                            if ($fmN) { $t2 = $fmN.InnerText }
-                            $fm.Add((OneLine ($t1 + ': ' + $t2) 400))
-                        }
-                    }
-                    $get = { param($n) $x = $root.SelectSingleNode($n); if ($x) { return $x.InnerText }; return '' }
-                    $url = & $get 'java.net.URL'
-                    $fmText = $fm -join ' / '
-                    if ($res.Details.Count -lt $maxDetail) {
-                        $res.Details.Add(@{ Ts = $ts; El = $el; Ok = $ok; Label = [string]$a.lb; Code = [string]$a.rc; Msg = [string]$a.rm; Thread = [string]$a.tn
-                                Url = $url; Method = (& $get 'method'); Query = (OneLine (& $get 'queryString') 600); ReqHeader = (OneLine (& $get 'requestHeader') 600)
-                                Sampler = (OneLine (& $get 'samplerData') 600); Response = (OneLine (& $get 'responseData') 600); RespHeader = (OneLine (& $get 'responseHeader') 300)
-                                Assertions = $fmText })
-                    }
-                } else {
-                    $url = ''
-                    if (-not $xr.IsEmptyElement) {
-                        $li0 = 0
-                        $needUrl = $null -ne $D -and (-not $D.LabelIx.TryGetValue([string]$a.lb, [ref]$li0) -or -not $D.LInfo[$li0].Url)
-                        $url = Read-XmlSampleUrl $xr $needUrl
-                    }
-                }
-                $res.Count++
-                if ($null -ne $D) {
-                    if ($null -eq $a.lt) { $hasLt = $false }
-                    if ($null -eq $a.ct) { $hasCn = $false }
-                    if ($null -eq $a.na) { $hasAt = $false }
-                    if ($null -eq $a.ng) { $hasGt = $false }
-                    if ($null -eq $a.sby) { $hasSb = $false }
-                    if ($null -eq $a.by) { $hasBy = $false }
-                    if ($null -eq $a.s) { $D.Has.Success = $false }
-                    if ($url -eq 'null') { $url = '' }
-                    if ($url) { $hasUrl = $true }
-                    Add-Sample $D $ts $el ([string]$a.lb) $ok ([string]$a.rc) ([string]$a.rm) $fmText ([string]$a.tn) $ng $na $by $sb $lt $cn $url $isNonHttp $srcId
-                }
-                $more = $xr.Read()
-                continue
-            }
-            $more = $xr.Read()
-        }
-    } catch [System.Xml.XmlException] {
-        # 強制終了などで </testResults> が無い場合は、読めたところまでを使う
-        $res.Truncated = $true
-        if ($null -ne $D) { $D.XmlIncomplete = $true }
-    } finally {
-        $xr.Dispose()
-    }
-    if ($null -ne $D) {
+    $details = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $D) {
+        $xml = [ScrnArr+SampleInput]::new()
+        $xml.ReadXml($path, $false, $maxDetail, $details)
+    } else {
+        $previousCount = $D.N
+        $xml = New-SampleInput $D $srcId
+        $xml.ReadXml($path, $true, $maxDetail, $details)
+        Merge-SampleInput $D $xml $srcId $false
+        if ($xml.Truncated) { $D.XmlIncomplete = $true }
         if (-not $D.Format) { $D.Format = 'XML' } elseif ($D.Format -notlike '*XML*') { $D.Format += ' / XML' }
         Update-SampleFields $D $previousCount @{
-            Latency = $hasLt; Connect = $hasCn; Threads = $hasAt; GrpThreads = $hasGt; Sent = $hasSb; Bytes = $hasBy
+            Latency = $xml.HasLatency; Connect = $xml.HasConnect; Threads = $xml.HasAllThreads
+            GrpThreads = $xml.HasGroupThreads; Sent = $xml.HasSent; Bytes = $xml.HasBytes
         }
-        $D.Has.Url = $D.Has.Url -or $hasUrl
+        $D.Has.Success = $D.Has.Success -and $xml.HasSuccess
+        $D.Has.Url = $D.Has.Url -or $xml.HasUrl
     }
-    return $res
+    return @{ Count = $xml.Count; Details = $details; Truncated = $xml.Truncated }
 }
 
 # ---- HTML レポートの statistics.json
@@ -2429,30 +2722,10 @@ function Read-JmxInfo([string]$jmxPath, [string]$resultDir) {
 }
 
 # ============================================================================= 分析: 統計値
-# 昇順の配列のパーセンタイル（JMeter の HTML レポートと同じ算出方法: 位置 = p × (件数 + 1) ÷ 100 で前後の値を直線補間）
-function Get-LinearPct($a, [int]$start, [int]$len, [double]$p) {
+# 昇順の配列のパーセンタイル（件数が 0 のときは $null）
+function PctOf($a, [int]$start, [int]$len, [double]$p) {
     if ($len -le 0) { return $null }
-    # 位置の整数部を引く際の桁落ちで、基準と同じ補間値を「超過」と判定しないようにする。
-    $pos = [decimal]$p * ($len + 1) / 100
-    if ($pos -lt 1) { return [double]$a[$start] }
-    if ($pos -ge $len) { return [double]$a[$start + $len - 1] }
-    $ip = [int][decimal]::Floor($pos)
-    $lo = [decimal]$a[$start + $ip - 1]
-    $hi = [decimal]$a[$start + $ip]
-    return [double]($lo + ($pos - $ip) * ($hi - $lo))
-}
-function PctOf([int[]]$a, [int]$start, [int]$len, [double]$p) {
-    return (Get-LinearPct $a $start $len $p)
-}
-function UpperCount([int[]]$a, [int]$start, [int]$len, [double]$v) {
-    # 昇順に並んだ区間で、v 以下の件数
-    $lo = 0
-    $hi = $len
-    while ($lo -lt $hi) {
-        $mid = [int][Math]::Floor(($lo + $hi) / 2)
-        if ($a[$start + $mid] -le $v) { $lo = $mid + 1 } else { $hi = $mid }
-    }
-    return $lo
+    return [ScrnArr]::Percentile($a, $start, $len, $p)
 }
 # リクエスト向けのプロパティは画面操作の合計時間には適用しない。
 function Set-ApdexThresholds($D, $props, [bool]$screen) {
@@ -2506,7 +2779,7 @@ function Get-Dist([int[]]$a, [int]$start, [int]$len) {
     $r = New-Object long[] ($script:DistBins.Count + 1)
     $prev = 0
     for ($k = 0; $k -lt $script:DistBins.Count; $k++) {
-        $c = UpperCount $a $start $len $script:DistBins[$k]
+        $c = [ScrnArr]::CountUpTo($a, $start, $len, $script:DistBins[$k])
         $r[$k] = $c - $prev
         $prev = $c
     }
@@ -2529,15 +2802,15 @@ function Set-PctStats($s, [int[]]$vals, [int]$start, [int]$len, [double]$pct, [d
     $s.P99 = PctOf $vals $start $len 99
     $s.P999 = PctOf $vals $start $len 99.9
     $s.Pct = PctOf $vals $start $len $pct
-    $s.Within = (UpperCount $vals $start $len $limit) / [double]$len
+    $s.Within = [ScrnArr]::CountUpTo($vals, $start, $len, $limit) / [double]$len
     if ($s.Med -gt 0) { $s.Tail = $s.P99 / $s.Med }
     $s.Dist = Get-Dist $vals $start $len
 }
 
-# 集計データから、全体・API 別の統計値、時系列（一定間隔ごと）、定常状態の前半 / 後半の比較、エラーの集中、perf 構成のステージ別を求める
+# 集計データから、全体・ラベル別の統計値、時系列（一定間隔ごと）、定常状態の前半 / 後半の比較、エラーの集中を求める
 function Get-Analysis($D, $opt) {
     $A = @{ N = [int]$D.N; L = $D.Labels.Count; Empty = ($D.N -eq 0); Labels = New-Object System.Collections.Generic.List[object]
-        Total = (New-Stat); Buckets = $null; Thirds = $null; Burst = $null; Stage = $null; Findings = New-Object System.Collections.Generic.List[object] }
+        Total = (New-Stat); Buckets = $null; Thirds = $null; Burst = $null; Findings = New-Object System.Collections.Generic.List[object] }
     if ($A.Empty) { return $A }
     $n = $A.N
     $L = $A.L
@@ -2571,7 +2844,7 @@ function Get-Analysis($D, $opt) {
     [Array]::Copy($elA, $all, $n)
     [Array]::Sort($all)
     Set-PctStats $T $all 0 $n $pct $limit
-    # ---- API（ラベル）ごと: ラベル番号で並べ替え → ラベルごとの区間を昇順に並べ替えてパーセンタイルを求める
+    # ---- ラベルごと: ラベル番号で並べ替え → ラベルごとの区間を昇順に並べ替えてパーセンタイルを求める
     if ($L -eq 1) {
         $vals = $all
     } else {
@@ -2584,7 +2857,6 @@ function Get-Analysis($D, $opt) {
     }
     $all = $null
     $pos = 0
-    $plan = $opt.Plan
     $labelMeans = New-Object double[] $L
     $labelM2 = New-Object double[] $L
     $labelOnTime = New-Object long[] $L
@@ -2606,8 +2878,6 @@ function Get-Analysis($D, $opt) {
             $s.AvgBytes = $D.LBy[$k] / $c; $s.AvgLat = $D.LLt[$k] / $c; $s.AvgCon = $D.LCn[$k] / $c; $s.CnRatio = $D.LCnPos[$k] / [double]$c
             Set-PctStats $s $vals $pos $c $pct $limit
         }
-        $s.Cat = [string]$info.Cat
-        $s.Cont = [string]$info.Cont
         $s.Api = [string]$info.Api
         $s.Group = ''
         $tg = [regex]::Match([string]$info.Thread, '^(.*) \d+-\d+$')
@@ -2615,7 +2885,6 @@ function Get-Analysis($D, $opt) {
         $s.Kind = 'HTTP'
         if ($info.NonHttp) { $s.Kind = 'HTTP 以外' }
         if ($info.Kind -eq 'tx') { $s.Kind = '画面操作' } elseif ($info.Kind -eq 'sub') { $s.Kind = 'サブリクエスト' }
-        if ($s.Cat) { $s.Kind = $s.Cat }
         $s.Interval = $null
         if ($plan) { foreach ($pa in $plan.Apis) { if ($pa.Label -eq $s.Label) { $s.Interval = $pa.IntervalSec; $s.PlanThreads = $pa.Threads } } }
         $A.Labels.Add($s)
@@ -2657,7 +2926,7 @@ function Get-Analysis($D, $opt) {
         $zsecSlowEl = New-Object double[] $zNSec; $zsecSlowCn = New-Object double[] $zNSec; $zsecSlowLt = New-Object double[] $zNSec
         $zlabSlow = New-Object long[] ([Math]::Max(1, $L)); $zlabSlowNew = New-Object long[] ([Math]::Max(1, $L))
         $zlabSlowEl = New-Object double[] ([Math]::Max(1, $L)); $zlabSlowCn = New-Object double[] ([Math]::Max(1, $L)); $zlabSlowLt = New-Object double[] ([Math]::Max(1, $L))
-        # 秒 × API の件数・遅延の件数（スパイク中の API 別の割合に使う。大きすぎる場合は省く）
+        # 秒 × ラベル の件数・遅延の件数（スパイク中の ラベル別の割合に使う。大きすぎる場合は省く）
         $zSecLab = ([long]$zNSec * $L -le 4000000)
         if ($zSecLab) { $zsecLabN = New-Object int[] ($zNSec * $L); $zsecLabSlow = New-Object int[] ($zNSec * $L) }
         # スレッドごとの直前の新規接続・遅延の時刻 → 間隔（ミリ秒）
@@ -2746,7 +3015,7 @@ function Get-Analysis($D, $opt) {
         if ($effMs -lt 1.0) { $effMs = 1.0 }
         $eff = $effMs / 1000.0
         $o = @{ Start = $start; N = $c; Err = $bErr[$b]; Avg = $null; P90 = $null; P95 = $null; Max = $null; Thr = $bThr[$b]; Tps = $c / $eff; Rx = $bBy[$b] / 1024 / $eff
-            Tx = $bSb[$b] / 1024 / $eff; Con = $null; Lat = $null; ErrRate = $null; Eff = $eff; Phase = '' }
+            Tx = $bSb[$b] / 1024 / $eff; Con = $null; Lat = $null; ErrRate = $null; Eff = $eff }
         if ($c -gt 0) {
             $o.Avg = $bSum[$b] / $c; $o.Max = $bMax[$b]; $o.P90 = PctOf $bv $pos $c 90; $o.P95 = PctOf $bv $pos $c 95; $o.Con = $bCn[$b] / $c; $o.Lat = $bLt[$b] / $c
             $o.ErrRate = $bErr[$b] / [double]$c
@@ -2765,14 +3034,9 @@ function Get-Analysis($D, $opt) {
     $A.Buckets = $bucketList
     $A.BucketSec = $bs
     $A.PerLabelSeries = $perLabel
-    # ---- 定常状態の前半と後半の比較（standard: スレッド数が最大の 90% 以上の区間 / perf: 評価区間）
+    # ---- 定常状態の前半と後半の比較（定常状態 = スレッド数が最大の 90% 以上の区間）
     $A.Thirds = New-Object System.Collections.Generic.List[object]
-    if ($opt.EvalWindows -and $opt.EvalWindows.Count -gt 0) {
-        foreach ($w in $opt.EvalWindows) {
-            $r = Compare-Thirds $bucketList $w.StartMs $w.EndMs $bms
-            if ($r) { $r.Name = 'ステージ' + $w.Stage + ' 評価区間'; $A.Thirds.Add($r) }
-        }
-    } elseif (-not $opt.IsPerf -and $bucketList.Count -ge 8) {
+    if ($bucketList.Count -ge 8) {
         $peak = 0
         foreach ($o in $bucketList) { if ($o.Thr -gt $peak) { $peak = $o.Thr } }
         $from = -1; $to = -1
@@ -2809,7 +3073,7 @@ function Get-Analysis($D, $opt) {
     }
     return $A
 }
-# 区間（定常状態・評価区間）の最初の 1/3 と最後の 1/3 で、平均応答時間とスループットを比べる（劣化の検出）
+# 定常状態の最初の 1/3 と最後の 1/3 で、平均応答時間とスループットを比べる（劣化の検出）
 function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
     $duration = $toMs - $fromMs
     if ($duration -lt 60000) { return $null }
@@ -2842,7 +3106,7 @@ function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
         Labels = New-Object System.Collections.Generic.List[object] }
     if ($f[0] -gt 0) { $r.RtRatio = $l[0] / $f[0] }
     if ($f[1] -gt 0) { $r.TpsRatio = $l[1] / $f[1] }
-    # API 別の前半・後半（どの API が遅くなったか）
+    # ラベル別の前半・後半（どのラベル が遅くなったか）
     $b0 = $bucketList[$firstIdx[0]]
     if ($b0.ContainsKey('LabelN')) {
         $nLab = $b0.LabelN.Length
@@ -2863,7 +3127,7 @@ function Compare-Thirds($bucketList, [long]$fromMs, [long]$toMs, [long]$bms) {
 }
 
 # ============================================================================= 分析: 周期・スパイク（1 秒単位の遅延の集中・周期・原因の切り分け）
-# 遅延サンプルの基準（API ごとの ms）: -SlowThreshold の指定、または「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」
+# 遅延サンプルの基準（ラベルごとの ms）: -SlowThreshold の指定、または「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」
 function Get-SlowThresholds($A, $opt) {
     $thr = New-Object long[] ([Math]::Max(1, $A.L))
     $fixed = [int]$opt.SlowMs
@@ -2884,9 +3148,9 @@ function Get-Quantiles($list) {
     [Array]::Sort($a)
     $n = $a.Length
     $r.N = $n
-    $r.P10 = Get-LinearPct $a 0 $n 10
-    $r.P50 = Get-LinearPct $a 0 $n 50
-    $r.P90 = Get-LinearPct $a 0 $n 90
+    $r.P10 = PctOf $a 0 $n 10
+    $r.P50 = PctOf $a 0 $n 50
+    $r.P90 = PctOf $a 0 $n 90
     $r.Arr = $a
     return $r
 }
@@ -2908,7 +3172,7 @@ function Get-StartGapMs([long[]]$arr, [long]$from, [long]$to) {
     return $mx
 }
 # 1 秒ごとの集計（Get-Analysis の $A.Sec）から、遅延の集中（スパイク）・周期・原因の手掛かりを求める
-#   遅延サンプル = 応答時間が API ごとの基準（Get-SlowThresholds）以上のリクエスト
+#   遅延サンプル = 応答時間が ラベルごとの基準（Get-SlowThresholds）以上のリクエスト
 #   スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。
 #                  λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒
 #   スパイク     = スパイクの秒の連なり（間の 1 秒の空きまでは同じスパイク）。山 = スパイクの中で遅延サンプルが最も多い秒
@@ -2923,7 +3187,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         Period = $null; PeriodShare = $null; PeriodMatched = 0; IntervalMedian = $null; IntervalTop = (New-Object System.Collections.Generic.List[object])
         PhaseSec = $null; PhaseShare = $null; PhaseCount = 0; SummSlot = $null; SummSlotShare = $null; StallEvents = 0; GapBase = $null; GapSpike = $null; Util = $null; Window = $null
         Ttl = [double]$opt.Ttl; TtlSrc = [string]$opt.TtlSrc; SummInt = [int]$opt.SummInt; Gran = [double]$opt.Gran; GranSrc = [string]$opt.GranSrc
-        Labels = (New-Object System.Collections.Generic.List[object]); Groups = (New-Object System.Collections.Generic.List[object]) }
+        Labels = (New-Object System.Collections.Generic.List[object]) }
     $secN = $z.SecN; $secSlow = $z.SecSlow
     # ---- 遅延サンプル（全体）とスパイクの秒
     $slowTot = 0L; $slowNew = 0L; $slowEl = 0.0; $cnPos = 0.0; $sumEl = 0.0
@@ -2964,7 +3228,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         if ($null -ne $cur -and ($q - $cur.E) -le 2) { $cur.E = $q } else { $cur = @{ S = $q; E = $q }; $R.Events.Add($cur) }
     }
     $nEv = $R.Events.Count
-    # スパイクごとの集計と、スパイク中（各スパイクの最初～最後の秒）の API 別の件数・遅延の件数
+    # スパイクごとの集計と、スパイク中（各スパイクの最初～最後の秒）の ラベル別の件数・遅延の件数
     $labSpN = New-Object long[] ([Math]::Max(1, $L)); $labSpSlow = New-Object long[] ([Math]::Max(1, $L))
     $inSp = New-Object bool[] $nSec
     $slowInSp = 0L; $slowInSpEl = 0.0; $spMax = 0
@@ -2989,7 +3253,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
             }
         }
         $slowInSp += $ns; $slowInSpEl += $se
-        # スパイク中の遅延サンプルの最大（API ごとの基準のため、最大のリクエストが遅延サンプルとは限らない）
+        # スパイク中の遅延サンプルの最大（ラベルごとの基準のため、最大のリクエストが遅延サンプルとは限らない）
         if ($smx -gt $spMax) { $spMax = $smx }
         $ev.N = $nn; $ev.Slow = $ns; $ev.SlowNew = $nsNew; $ev.Max = $mx; $ev.SlowMax = $smx; $ev.Peak = $pk
         $ev.PeakMs = [long]$z.Base + [long]$pk * 1000
@@ -2998,17 +3262,14 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         $ev.SlowAvg = $null; $ev.SlowCn = $null; $ev.SlowWait = $null; $ev.NewShare = $null
         if ($ns -gt 0) { $ev.SlowAvg = $se / $ns; $ev.SlowCn = $sc / $ns; $ev.SlowWait = ($sl - $sc) / $ns; $ev.NewShare = $nsNew / [double]$ns }
         $ev.Gap = $null; $ev.StartGap = $null; $ev.Stall = $false
-        # 遅延の多い API（上位 3 つ）と、遅延のあった API・集計グループ
+        # 遅延の多いラベル（上位 3 つ）と、遅延のあったラベルの数
         $ev.Top = New-Object System.Collections.Generic.List[object]
         $ev.NLab = 0
-        $ev.Groups = New-Object System.Collections.Generic.List[string]
         if ($labCnt) {
             $used = @{}
             for ($k = 0; $k -lt $L; $k++) {
                 if ($labCnt[$k] -le 0) { continue }
                 $ev.NLab++
-                $g0 = [string]$D.LInfo[$k].Cont
-                if ($g0 -and $g0 -ne '-' -and -not $ev.Groups.Contains($g0)) { $ev.Groups.Add($g0) }
             }
             for ($t3 = 0; $t3 -lt 3; $t3++) {
                 $bestK = -1; $bestV = 0L
@@ -3190,7 +3451,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
         $R.TtlMatch = ($R.IvNew.N -ge 10 -and $R.IvNew.P50 -ge $R.TtlLo -and $R.IvNew.P50 -le $R.TtlHi)
     }
     $R.IvNew.Arr = $null; $R.IvSlow.Arr = $null
-    # ---- API 別: 遅延の件数・割合、遅延と通常の平均の差（増分）の内訳（接続・処理待ち・受信）、新規接続の割合、スパイク中・外の遅延の割合
+    # ---- ラベル別: 遅延の件数・割合、遅延と通常の平均の差（増分）の内訳（接続・処理待ち・受信）、新規接続の割合、スパイク中・外の遅延の割合
     $wN = 0.0; $wE = 0.0; $wC = 0.0; $wW = 0.0; $wR = 0.0
     for ($k = 0; $k -lt $L; $k++) {
         $nk = [double]$D.LN[$k]
@@ -3215,7 +3476,7 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
             if ($row.SpN -gt 0) { $row.SpRate = $row.SpSlow / [double]$row.SpN }
             $outN = $nk - $row.SpN
             if ($outN -gt 0) { $row.OutRate = ($sk - $row.SpSlow) / $outN }
-            # スパイクで遅延した API: スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上
+            # スパイクで遅延したラベル: スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上
             if ($nEv -gt 0 -and $row.SpN -ge 5) { $row.Part = ($null -ne $row.SpRate -and $row.SpRate -ge 0.1 -and ($null -eq $row.OutRate -or $row.SpRate -ge 3 * $row.OutRate)) }
         }
         $R.Labels.Add($row)
@@ -3232,26 +3493,6 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
     }
     # 新規接続の遅延: 遅延サンプルの半数以上が新規接続で、全体の新規接続の割合の 2 倍以上
     $R.ConnSlow = ($R.HasConnect -and $slowTot -ge 20 -and $null -ne $R.NewSlow -and $R.NewSlow -ge 0.5 -and $R.NewSlow -ge 2 * $R.NewAll)
-    # ---- 集計グループ別（perf 構成の CONTAINER。2 つ以上ある場合）
-    $grp = [ordered]@{}
-    foreach ($row in $R.Labels) {
-        $g0 = [string]$D.LInfo[$row.Ix].Cont
-        if (-not $g0 -or $g0 -eq '-') { continue }
-        if (-not $grp.Contains($g0)) { $grp[$g0] = @{ Name = $g0; N = 0L; Slow = 0L; SpN = 0L; SpSlow = 0L; Labels = (New-Object System.Collections.Generic.List[string]); SpRate = $null; OutRate = $null; Part = $null } }
-        $gr = $grp[$g0]
-        $gr.N += $row.N; $gr.Slow += $row.Slow; $gr.SpN += $row.SpN; $gr.SpSlow += $row.SpSlow
-        $gr.Labels.Add([string]$D.Labels[$row.Ix])
-    }
-    if ($grp.Count -ge 2 -and $z.SecLab) {
-        # 集計グループの名前の順（JTL の行の順に左右されない）
-        foreach ($gr in @($grp.Values | Sort-Object -Property @{ Expression = { [string]$_.Name } })) {
-            if ($gr.SpN -gt 0) { $gr.SpRate = $gr.SpSlow / [double]$gr.SpN }
-            $outN = $gr.N - $gr.SpN
-            if ($outN -gt 0) { $gr.OutRate = ($gr.Slow - $gr.SpSlow) / [double]$outN }
-            if ($nEv -gt 0 -and $gr.SpN -ge 5) { $gr.Part = ($null -ne $gr.SpRate -and $gr.SpRate -ge 0.1 -and ($null -eq $gr.OutRate -or $gr.SpRate -ge 3 * $gr.OutRate)) }
-            $R.Groups.Add($gr)
-        }
-    }
     # ---- 1 秒ごとの推移を示す 10 分間（スパイクの山が最も多く入る 10 分間。全体が 10 分以内なら全体）
     $win = 600
     if ($nEv -gt 0) {
@@ -3274,8 +3515,6 @@ function Get-SpikeAnalysis($A, $D, $opt, $z) {
     return $R
 }
 
-# ============================================================================= 分析: perf 構成の集計 CSV
-
 # ============================================================================= 分析: 問題点・総合判定
 function Add-Finding($A, [string]$sev, [string]$area, [string]$target, [string]$text, [string]$action) {
     $A.Findings.Add(@{ Sev = $sev; Area = $area; Target = $target; Text = $text; Action = $action })
@@ -3294,7 +3533,7 @@ $script:ClassAdvice = @{
     'ENET' = '名前解決または TLS（証明書・プロトコル）のエラーです。HOST の設定・DNS・証明書を確認してください。'
     'EOTH' = 'エラーのメッセージ（エラー分析シート）を確認してください。応答コードが「Non HTTP response code: 例外の名前」の場合は、応答を受け取る前に失敗しています（URISyntaxException・IllegalArgumentException は、URL に置換されていない変数 ${…} や URL に使えない文字がある場合に発生します）。'
 }
-# その API で最も件数の多いエラーの種類
+# そのラベル で最も件数の多いエラーの種類
 function Get-TopErrorOfLabel($D, [int]$li) {
     $best = $null
     $bc = 0L
@@ -3333,12 +3572,9 @@ function Get-Findings($A, $D, $ctx) {
     $elim = [double]$opt.ErrLimit
     $T = $A.Total
     if ($A.Empty) {
-        # 確認先は、このレポートに出力するものだけを案内する（jmeter.log が無ければログ分析シートに内容は無く、PERF のログは perf 構成だけ）
+        # 確認先は、このレポートに出力するものだけを案内する（jmeter.log が無ければログ分析シートに内容は無い）
         $where = 'jmeter.log（JMeter の -j で出力したログ）の ERROR のメッセージ'
-        if ($ctx.Log) {
-            $where = 'ログ分析シートの ERROR のメッセージ'
-            if ($ctx.Log.Perf.Count -gt 0) { $where = 'ログ分析シートの ERROR / PERF のメッセージ' }
-        }
+        if ($ctx.Log) { $where = 'ログ分析シートの ERROR のメッセージ' }
         if ($D.Bad -gt 0) {
             Add-Finding $A '重大' 'データ' '全体' ('結果ファイルから読み込めるリクエストがありません。読み込めない行が ' + (N0 $D.Bad) + ' 行ありました（見出しのない JTL で列の対応が取れない、途中で切れた行、数値でない応答時間など）。集計には含めていません。') 'JTL の 1 行目が見出し（timeStamp と elapsed）か、見出しがない場合は JMeter の既定の列順かを確認してください。'
         } else {
@@ -3347,17 +3583,17 @@ function Get-Findings($A, $D, $ctx) {
     } else {
         # ---- エラー率
         if ($T.ErrPct -gt $elim) {
-            Add-Finding $A '重大' 'エラー' '全体' ('全体のエラー率が ' + (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件 / ' + (N0 $T.N) + ' 件）で、基準（' + $elim + '% 以下）を超えています。') ('エラー分析シートで、エラーの種類・発生した' + $U + '・時間帯を確認し、原因を取り除いてから再試験してください。')
+            Add-Finding $A '重大' 'エラー' '全体' ('エラー率が ' + (Pc $T.ErrRate) + '（' + (N0 $T.N) + ' 件中 ' + (N0 $T.Err) + ' 件）で、基準（' + $elim + '% 以下）を超えています。') ('エラー分析シートで、エラーの種類・発生した' + $U + '・時間帯を確認し、原因を取り除いてから再試験してください。')
         } elseif ($T.Err -gt 0) {
-            Add-Finding $A '警告' 'エラー' '全体' ('エラーが ' + (N0 $T.Err) + ' 件（' + (Pc $T.ErrRate) + '）発生しています（基準の ' + $elim + '% 以下は満たしています）。') 'エラーの原因が試験データ・試験環境によるものか、システムの問題かを切り分けてください。'
+            Add-Finding $A '警告' 'エラー' '全体' ('エラーが ' + (N0 $T.Err) + ' 件（エラー率 ' + (Pc $T.ErrRate) + '）発生しています。基準の ' + $elim + '% 以下は満たしています。') 'エラーの原因が試験データ・試験環境によるものか、システムの問題かを切り分けてください。'
         } else {
-            Add-Finding $A '情報' 'エラー' '全体' ('エラーは 0 件でした（全 ' + (N0 $T.N) + ' 件が成功）。') '-'
+            Add-Finding $A '情報' 'エラー' '全体' ('エラーはありませんでした（' + (N0 $T.N) + ' 件すべてが成功）。') '-'
         }
         $cntApi = 0
         foreach ($s in $A.Labels) {
             if ($s.N -gt 0 -and $s.ErrPct -gt $elim -and $cntApi -lt 15) {
                 if ($ctx.Screen) { $g = Get-TopErrorOfScreen $ctx.DReq $s.Label } else { $g = Get-TopErrorOfLabel $D $s.Ix }
-                $txt = 'エラー率 ' + (Pc $s.ErrRate) + '（' + (N0 $s.Err) + ' / ' + (N0 $s.N) + ' 件）。'
+                $txt = 'エラー率が ' + (Pc $s.ErrRate) + '（' + (N0 $s.N) + ' 件中 ' + (N0 $s.Err) + ' 件）で、基準（' + $elim + '% 以下）を超えています。'
                 $act = '-'
                 if ($g) { $txt += '主なエラー: ' + (Get-ErrorTitle $g); $act = $script:ClassAdvice[$g.Cls] }
                 Add-Finding $A '重大' 'エラー' $s.Label $txt $act
@@ -3365,15 +3601,15 @@ function Get-Findings($A, $D, $ctx) {
             }
         }
         # エラーの種類ごとの説明（画面操作の行は原因を持たないため、画面テストではリクエストのエラーで分類する）
-        $errSrc = $D; $errTot = [double]$T.Err; $errWho = 'エラー全体'
-        if ($ctx.Screen -and $ctx.DReq) { $errSrc = $ctx.DReq; $errTot = [double]$ctx.AReq.Total.Err; $errWho = 'リクエストのエラー全体' }
+        $errSrc = $D; $errTot = [double]$T.Err; $errWho = 'エラー'
+        if ($ctx.Screen -and $ctx.DReq) { $errSrc = $ctx.DReq; $errTot = [double]$ctx.AReq.Total.Err; $errWho = 'リクエストのエラー' }
         $byCls = [ordered]@{}
         foreach ($g in $errSrc.Errors.Values) { if ($byCls.Contains($g.Cls)) { $byCls[$g.Cls] += $g.Count } else { $byCls[$g.Cls] = $g.Count } }
         foreach ($cls in $script:ErrClasses.Keys) {
             if (-not $byCls.Contains($cls) -or $errTot -le 0) { continue }
             $sev = '注意'
             if ($cls -eq 'E5XX' -or $cls -eq 'ETMO' -or $cls -eq 'ECON' -or $cls -eq 'ESES') { $sev = '警告' }
-            Add-Finding $A $sev 'エラー' $script:ErrClasses[$cls] ($script:ErrClasses[$cls] + ' が ' + (N0 $byCls[$cls]) + ' 件（' + $errWho + 'の ' + (Pc ($byCls[$cls] / $errTot) 1) + '）発生しています。') $script:ClassAdvice[$cls]
+            Add-Finding $A $sev 'エラー' $script:ErrClasses[$cls] $(if ($byCls[$cls] -eq $errTot) { $errWho + ' ' + (N0 $errTot) + ' 件のすべてを占めています。' } else { $errWho + ' ' + (N0 $errTot) + ' 件のうち ' + (N0 $byCls[$cls]) + ' 件（' + (Pc ($byCls[$cls] / $errTot) 1) + '）を占めています。' }) $script:ClassAdvice[$cls]
         }
         # ---- 画面テスト: セッション・ログイン（run_info.txt のテスト終了処理の件数）・埋め込みリソース
         $ri = $ctx.RunInfo
@@ -3393,7 +3629,7 @@ function Get-Findings($A, $D, $ctx) {
             Add-Finding $A '情報' 'ログイン' '全体' ('ログインは ' + (N0 $nLoginOk) + ' 回すべて成功しました。') '-'
         }
         if ($ctx.ASub -and -not $ctx.ASub.Empty -and $ctx.ASub.Total.Err -gt 0) {
-            Add-Finding $A '注意' '埋め込みリソース' '全体' ('埋め込みリソース・リダイレクトの取得で ' + (N0 $ctx.ASub.Total.Err) + ' 件のエラーがありました（' + (N0 $ctx.ASub.Total.N) + ' 件中）。') '埋め込みリソースシートで URL を確認し、存在しない画像・CSS・JavaScript（404）や外部のサイトのリソースを取得していないか確認してください（取得するURLは設定 embedded_include / embedded_exclude で絞り込めます）。'
+            Add-Finding $A '注意' '埋め込みリソース' '全体' ('埋め込みリソース・リダイレクトの取得で ' + (N0 $ctx.ASub.Total.N) + ' 件中 ' + (N0 $ctx.ASub.Total.Err) + ' 件のエラーがありました。') '埋め込みリソースシートで URL を確認し、存在しない画像・CSS・JavaScript（404）や外部のサイトのリソースを取得していないか確認してください（取得する URL は、設定 embedded_include / embedded_exclude で絞り込めます）。'
         }
         if ($A.Burst) {
             Add-Finding $A '注意' 'エラー' '全体' ('エラー ' + (N0 $T.Err) + ' 件のうち ' + (N0 $A.Burst.Count) + ' 件が ' + (FromEpoch $A.Burst.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $A.Burst.To).ToString('HH:mm:ss', $script:Inv) + ' に集中しています。') '同じ時刻のサーバ側の事象（再起動・GC・バッチ処理・スケールイン・ネットワークの切断）を確認してください。'
@@ -3415,36 +3651,36 @@ function Get-Findings($A, $D, $ctx) {
             }
         }
         if ($over.Count -eq 0 -and $worst) {
-            Add-Finding $A '情報' '応答時間' '全体' ('全 ' + $A.L + (' ' + $U + 'の ') + $P + '%tile が基準（' + ((Format-Limit $lim) + ' ms') + (' 以下）を満たしています（最も遅い' + $U + ': ') + $worst.Label + ' ' + (Ms $worst.Pct) + '）。') '-'
+            Add-Finding $A '情報' '応答時間' '全体' ([string]$A.L + ' 種類すべての' + $U + 'で、第 ' + $P + ' パーセンタイルが基準（' + (Format-Limit $lim) + ' ms 以下）を満たしています。最も長いのは「' + $worst.Label + '」の ' + (Ms $worst.Pct) + ' です。') '-'
         }
         foreach ($s in $A.Labels) {
             if ($s.N -ge 30 -and $null -ne $s.Tail -and $s.Tail -ge 5 -and $s.P99 -ge 500) {
-                Add-Finding $A '注意' 'ばらつき' $s.Label ('応答時間のばらつきが大きく、中央値 ' + (Ms $s.Med) + ' に対して 99%tile が ' + (Ms $s.P99) + '（' + (N1 $s.Tail) + ' 倍）です。') ('一部のリクエストだけが遅くなる要因（GC の停止・ロック待ち・DB の遅いクエリ・接続プールの待ち・外部' + $U + 'の遅延）を確認してください。')
+                Add-Finding $A '注意' 'ばらつき' $s.Label ('応答時間のばらつきが大きく、中央値 ' + (Ms $s.Med) + ' に対して第 99 パーセンタイルが ' + (Ms $s.P99) + '（' + (N1 $s.Tail) + ' 倍）です。') '一部のリクエストだけが遅くなる要因（GC の停止・ロック待ち・DB の遅いクエリ・接続プールの待ち・外部サービスの応答の遅れ）を確認してください。'
             } elseif ($s.N -ge 30 -and $s.Max -ge 3000 -and $s.P90 -gt 0 -and $s.Max -ge $s.P90 * 10) {
-                Add-Finding $A '注意' '突出' $s.Label ('最大応答時間 ' + (Ms $s.Max) + ' が 90%tile（' + (Ms $s.P90) + '）の ' + (N1 ($s.Max / $s.P90)) + ' 倍と突出しています。') '突出した時刻（時系列シート）のサーバのログ・リソース（CPU・GC・ディスク）を確認してください。'
+                Add-Finding $A '注意' '突出' $s.Label ('最大応答時間 ' + (Ms $s.Max) + ' が、第 90 パーセンタイル（' + (Ms $s.P90) + '）の ' + (N1 ($s.Max / $s.P90)) + ' 倍と突出しています。') '突出した時刻（時系列シート）のサーバのログ・リソース（CPU・GC・ディスク）を確認してください。'
             }
         }
         # ---- 安定性（前半と後半）
         $degCount = 0
         foreach ($r in $A.Thirds) {
             if ($null -eq $r.RtRatio) { continue }
-            $periodL = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
+            $periodL = $r.Name + '（' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）の'
             foreach ($x in @($r.Labels | Where-Object { $null -ne $_.Ratio -and $_.Ratio -ge 1.2 -and ($_.Last - $_.First) -ge 30 } | Sort-Object { - $_.Ratio } | Select-Object -First 5)) {
                 if ($degCount -ge 8) { break }
-                Add-Finding $A '警告' '安定性' $D.Labels[$x.Ix] ('前半と後半で平均応答時間が ' + (Ms $x.First) + ' → ' + (Ms $x.Last) + '（' + (SgnPc (($x.Ratio - 1) * 100)) + '）に増えています' + $periodL + '。') ('この' + $U + 'が時間とともに遅くなっています。処理の内容（DB の検索・データ量の増加・接続プール・キャッシュ）を確認し、長時間の試験（ロングラン）で再確認してください。')
+                Add-Finding $A '警告' '安定性' $D.Labels[$x.Ix] ($periodL + '前半と後半を比べると、平均応答時間が ' + (Ms $x.First) + ' から ' + (Ms $x.Last) + ' に長くなっています（' + (SgnPc (($x.Ratio - 1) * 100)) + '）。') ('この' + $U + 'が時間とともに遅くなっています。処理の内容（DB の検索・データ量の増加・接続プール・キャッシュ）を確認し、長時間の試験（ロングラン）で再確認してください。')
                 $degCount++
             }
             $chg = ($r.RtRatio - 1) * 100
-            $period = '（' + $r.Name + ' ' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）'
+            $period = $r.Name + '（' + (FromEpoch $r.From).ToString('HH:mm:ss', $script:Inv) + ' ～ ' + (FromEpoch $r.To).ToString('HH:mm:ss', $script:Inv) + '）の'
             if ($r.RtRatio -ge 1.2 -and ($r.AvgLast - $r.AvgFirst) -ge 30) {
-                Add-Finding $A '警告' '安定性' $r.Name ('前半と後半で平均応答時間が ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc $chg) + '）に増えています' + $period + '。') 'メモリリーク・接続プールの枯渇・キャッシュや DB の肥大化など、時間とともに悪化する要因を確認してください。長時間の試験（ロングラン）での再確認をお勧めします。'
+                Add-Finding $A '警告' '安定性' $r.Name ($period + '前半と後半を比べると、平均応答時間が ' + (Ms $r.AvgFirst) + ' から ' + (Ms $r.AvgLast) + ' に長くなっています（' + (SgnPc $chg) + '）。') 'メモリリーク・接続プールの枯渇・キャッシュや DB の肥大化など、時間とともに悪化する要因を確認してください。長時間の試験（ロングラン）での再確認をお勧めします。'
             } elseif ($r.RtRatio -le 0.8 -and ($r.AvgFirst - $r.AvgLast) -ge 30) {
-                Add-Finding $A '情報' '安定性' $r.Name ('後半の平均応答時間が前半より ' + (SgnPc $chg) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）で、ウォームアップやキャッシュの効果と考えられます' + $period + '。') '-'
+                Add-Finding $A '情報' '安定性' $r.Name ($period + '前半と後半を比べると、平均応答時間が ' + (Ms $r.AvgFirst) + ' から ' + (Ms $r.AvgLast) + ' に短くなっています（' + (SgnPc $chg) + '）。ウォームアップやキャッシュの効果と考えられます。') '-'
             } else {
-                Add-Finding $A '情報' '安定性' $r.Name ('前半と後半の平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc $chg) + '）で安定しています' + $period + '。') '-'
+                Add-Finding $A '情報' '安定性' $r.Name ($period + '前半と後半で、平均応答時間に大きな差はありません（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '、' + (SgnPc $chg) + '）。') '-'
             }
-            if (-not $ctx.IsPerf -and $null -ne $r.TpsRatio -and $r.TpsRatio -lt 0.8) {
-                Add-Finding $A '注意' '安定性' $r.Name ('スループットが前半 ' + (Tps $r.TpsFirst) + ' → 後半 ' + (Tps $r.TpsLast) + '（' + (SgnPc (($r.TpsRatio - 1) * 100)) + '）に低下しています。') '「時系列」で低下した時間帯を特定し、応答時間、稼働スレッド数、思考時間の設定、JMeter 側の負荷を確認してください。'
+            if ($null -ne $r.TpsRatio -and $r.TpsRatio -lt 0.8) {
+                Add-Finding $A '注意' '安定性' $r.Name ($period + '前半と後半を比べると、スループットが ' + (Format-Throughput $r.TpsFirst $ctx.Screen) + ' から ' + (Format-Throughput $r.TpsLast $ctx.Screen) + ' に低下しています（' + (SgnPc (($r.TpsRatio - 1) * 100)) + '）。') '「時系列」で低下した時間帯を特定し、応答時間、稼働スレッド数、思考時間の設定、JMeter 側の負荷を確認してください。'
             }
         }
         # ---- 周期・スパイク（1 秒単位の遅延の集中。説明書の R26: スパイク・周期 / R27: 新規接続の遅延 / R28: JMeter 側の一時停止の兆候）
@@ -3486,16 +3722,16 @@ function Get-Findings($A, $D, $ctx) {
         $rating = Get-ApdexRating $T.Apdex
         $apJudge = Get-ApdexJudge $T.Apdex
         if ($apJudge -eq '警告') {
-            Add-Finding $A '警告' 'Apdex' '全体' ('Apdex（T=' + $D.ApdexT + ' ms・F=' + $D.ApdexF + ' ms）が ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') ('利用者の体感として不満の割合が大きい状態です。Apdex の低い' + $U + '（' + $(if ($U -eq '画面操作') { '画面別統計' } else { 'リクエスト別統計' }) + 'シート）から改善してください。')
+            Add-Finding $A '警告' 'Apdex' '全体' ('Apdex（T=' + (Format-Limit $D.ApdexT) + ' ms・F=' + (Format-Limit $D.ApdexF) + ' ms）が ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') ('利用者の体感として不満の割合が大きい状態です。Apdex の低い' + $U + '（' + $(if ($U -eq '画面操作') { '画面別統計' } else { 'リクエスト別統計' }) + 'シート）から改善してください。')
         } elseif ($apJudge -eq '注意') {
-            Add-Finding $A '注意' 'Apdex' '全体' ('Apdex（T=' + $D.ApdexT + ' ms・F=' + $D.ApdexF + ' ms）が ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') ('満足（T 以下）の割合を上げるには、Apdex の低い' + $U + '（' + $(if ($U -eq '画面操作') { '画面別統計' } else { 'リクエスト別統計' }) + 'シート）から改善してください。')
+            Add-Finding $A '注意' 'Apdex' '全体' ('Apdex（T=' + (Format-Limit $D.ApdexT) + ' ms・F=' + (Format-Limit $D.ApdexF) + ' ms）が ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') ('満足（T 以下）の割合を上げるには、Apdex の低い' + $U + '（' + $(if ($U -eq '画面操作') { '画面別統計' } else { 'リクエスト別統計' }) + 'シート）から改善してください。')
         } else {
-            Add-Finding $A '情報' 'Apdex' '全体' ('Apdex（T=' + $D.ApdexT + ' ms・F=' + $D.ApdexF + ' ms）は ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') '-'
+            Add-Finding $A '情報' 'Apdex' '全体' ('Apdex（T=' + (Format-Limit $D.ApdexT) + ' ms・F=' + (Format-Limit $D.ApdexF) + ' ms）は ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + $rating + '）です。') '-'
         }
         $low = @($A.Labels | Where-Object { $_.N -gt 0 -and $_.N -lt 30 } | ForEach-Object { $_.Label + '（' + $_.N + ' 件）' })
         if ($low.Count -gt 0) {
             $txt = ($low | Select-Object -First 8) -join '、'
-            if ($low.Count -gt 8) { $txt += ' ほか ' + ($low.Count - 8) + ' 件' }
+            if ($low.Count -gt 8) { $txt += ' ほか ' + ($low.Count - 8) + ' 種類' }
             Add-Finding $A '情報' 'データ量' '全体' ('次の' + $U + 'は 30 件未満のため、少数の遅い応答でパーセンタイルが大きく変わることがあります。' + $txt) '実行時間を延ばすなどして、測定件数を増やしてください。'
         }
         if ($D.Bad -gt 0) {
@@ -3539,9 +3775,9 @@ function Get-Findings($A, $D, $ctx) {
             if ($ctx.RunInfo) { $loopsV = [string](Get-HashValue $ctx.RunInfo 'loops' '') }
             $kind = if ($log.StopKind) { $log.StopKind } else { '停止操作' }
             if ($loopsV -eq '-1') {
-                Add-Finding $A '情報' '実行' 'JMeter' ('テストは ' + $kind + ' で終了しています。ループ回数が無限（-1）の設定のため、予定どおりの終了です。') '「停止」は実行中のリクエストを中断するため、停止した時刻のリクエストがエラーになることがあります。エラー分析シートで、最後の時刻のエラーが停止によるものか確認してください（実行中のリクエストの完了を待って止める場合は「シャットダウン」を使います）。'
+                Add-Finding $A '情報' '実行' 'JMeter' ('テストは' + $kind + 'で終了しています。ループ回数が無限（-1）の設定のため、予定どおりの終了です。') '「停止」は実行中のリクエストを中断するため、停止した時刻のリクエストがエラーになることがあります。エラー分析シートで、最後の時刻のエラーが停止によるものか確認してください（実行中のリクエストの完了を待って止める場合は「シャットダウン」を使います）。'
             } else {
-                Add-Finding $A '注意' '実行' 'JMeter' ('テストが ' + $kind + ' で終了しています（ループ回数 ' + $(if ($loopsV) { $loopsV } else { '不明' }) + '）。') '予定どおりの終了か確認してください。途中で停止した場合は、停止後の区間の結果を判定に使わないでください。'
+                Add-Finding $A '注意' '実行' 'JMeter' ('テストが' + $kind + 'で終了しています（ループ回数 ' + $(if ($loopsV) { $loopsV } else { '不明' }) + '）。') '予定どおりの終了か確認してください。途中で停止した場合は、停止後の区間の結果を判定に使わないでください。'
             }
         }
     }
@@ -3617,7 +3853,7 @@ function Select-Data($D, [string]$kind, [int[]]$idx) {
     }
     # 分割後の列は読み取り専用。分析でもこの配列をそのまま使う。
     $m2 = $idx.Length
-    foreach ($field in @('Ts', 'El', 'Ok', 'At', 'By', 'Sb', 'Lt', 'Cn', 'St', 'Ph', 'Src', 'Th')) {
+    foreach ($field in @('Ts', 'El', 'Ok', 'At', 'By', 'Sb', 'Lt', 'Cn', 'Src', 'Th')) {
         if ($D[$field].Count -eq $D.N) { $N2[$field] = [ScrnArr]::Take($D[$field], $idx) }
     }
     $N2.Li = [ScrnArr]::Remap($D.Li, $idx, $map)
@@ -3633,26 +3869,12 @@ function Select-Data($D, [string]$kind, [int[]]$idx) {
     $N2.TgN = $tgN
     # エラー（種類ごとの集計のうち、取り出したラベルの分だけを残す）
     foreach ($ek in $D.Errors.Keys) {
-        $g0 = $D.Errors[$ek]
-        $by2 = New-Object 'System.Collections.Generic.Dictionary[int,long]'
-        $c2 = 0L; $f2 = [long]::MaxValue; $l2 = [long]::MinValue
-        foreach ($lk in $g0.ByLabel.Keys) {
-            if ($lk -lt 0 -or $lk -ge $L -or $map[$lk] -lt 0) { continue }
-            $by2[$map[$lk]] = $g0.ByLabel[$lk]
-            $c2 += $g0.ByLabel[$lk]
-            $fv = 0L; $lv = 0L
-            if ($g0.ContainsKey('LFirst') -and $g0.LFirst.TryGetValue($lk, [ref]$fv)) { if ($fv -lt $f2) { $f2 = $fv } } elseif ($g0.First -lt $f2) { $f2 = $g0.First }
-            if ($g0.ContainsKey('LLast') -and $g0.LLast.TryGetValue($lk, [ref]$lv)) { if ($lv -gt $l2) { $l2 = $lv } } elseif ($g0.Last -gt $l2) { $l2 = $g0.Last }
-        }
-        if ($c2 -le 0) { continue }
-        $N2.Errors[$ek] = @{ Cls = $g0.Cls; Code = $g0.Code; Msg = $g0.Msg; Fm = $g0.Fm; Count = $c2; First = $f2; Last = $l2; ByLabel = $by2 }
+        $group = $D.Errors[$ek].Select($map)
+        if ($group) { $N2.Errors[$ek] = $group }
     }
     foreach ($es in $D.ErrSamples) {
-        if ($es.Li -lt 0 -or $es.Li -ge $L -or $map[$es.Li] -lt 0) { continue }
-        $e2 = @{}
-        foreach ($kk in $es.Keys) { $e2[$kk] = $es[$kk] }
-        $e2.Li = $map[$es.Li]
-        $N2.ErrSamples.Add($e2)
+        $sample = $es.Select($map)
+        if ($sample) { $N2.ErrSamples.Add($sample) }
     }
     foreach ($cd in $N2.LCodes) { foreach ($c in $cd.Keys) { $v = 0L; if ($N2.Codes.TryGetValue($c, [ref]$v)) { $N2.Codes[$c] = $v + $cd[$c] } else { $N2.Codes[$c] = $cd[$c] } } }
     return $N2
@@ -3674,11 +3896,6 @@ function Read-RunInfo([string]$path) {
     }
     return $h
 }
-# run_info.txt の値（無ければ $default）
-function Get-RunInfo($Rep, [string]$key, [string]$default = '') {
-    if ($Rep.RunInfo -and $Rep.RunInfo.Contains($key)) { return [string]$Rep.RunInfo[$key] }
-    return $default
-}
 
 # ============================================================================= レポート: 画面別統計
 function Build-ScreenSheet($book, $Rep) {
@@ -3686,7 +3903,7 @@ function Build-ScreenSheet($book, $Rep) {
     $A = $Rep.A; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit; $elim = [double]$Rep.Opt.ErrLimit
     $AR = $Rep.AReq
     $last = 19
-    $r = Sheet-Header $sh '画面別の統計（画面操作）' $Rep.TitleLine ('画面操作（JMeter の Transaction Controller。画面一覧の 画面ID・画面名・操作 が同じ行のまとまり）ごとの件数・エラー・応答時間です。画面操作の応答時間は、その画面操作のリクエスト（リダイレクト・埋め込みリソースの取得・Ajax を含む）の応答時間の合計で、思考時間は含みません。判定は エラー率 ≦ ' + $elim + '%・' + $P + '%tile ≦ ' + (Format-Limit $lim) + ' ms の基準によります（文字色が警告色の値は基準を超えた値）。') $last
+    $r = Sheet-Header $sh '画面別の統計（画面操作）' $Rep.TitleLine ('画面操作（JMeter の Transaction Controller。画面一覧の画面ID・画面名・操作が同じ行のまとまり）ごとの件数・エラー・応答時間です。画面操作の応答時間は、その画面操作のリクエスト（リダイレクト・埋め込みリソースの取得・Ajax を含む）の応答時間の合計で、思考時間は含みません。判定の基準は、エラー率 ' + $elim + '% 以下・' + $P + '%tile ' + (Format-Limit $lim) + ' ms 以下です（基準を超えた値は警告色で示します）。') $last
     # 画面操作の番号 → リクエストの一覧
     $reqOf = @{}
     if ($AR) {
@@ -3770,7 +3987,7 @@ function Build-ScreenSheet($book, $Rep) {
         foreach ($s in $labels) {
             $gid = Get-GroupId $s.Label
             if (-not $gid -or -not $reqOf.ContainsKey($gid)) { continue }
-            $sub = @($reqOf[$gid] | Sort-Object { [string]$_.Label })
+            $sub = Sort-ByLabel $reqOf[$gid]
             foreach ($q in $sub) {
                 $share = $null
                 if ($null -ne $s.Avg -and $s.Avg -gt 0 -and $null -ne $q.Avg) { $share = ([double]$q.Avg * [double]$q.N / [Math]::Max(1.0, [double]$s.N)) / [double]$s.Avg }
@@ -3860,33 +4077,13 @@ function Build-ResourceSheet($book, $Rep) {
 function Read-ScrnResultLog([string]$path, $D, [int]$maxDetail, [int]$srcId = 0) {
     $counts = [ScrnArr+ResultLog]::new()
     $details = New-Object System.Collections.Generic.List[object]
-    if ($null -ne $D) { $previousCount = $D.N }
+    $log = if ($null -ne $D) { New-SampleInput $D $srcId } else { [ScrnArr+SampleInput]::new() }
     $enc = Get-TextEncoding $path
     $sr = New-Object System.IO.StreamReader($path, $enc, $true, 1048576)
-    try {
-        foreach ($row in $counts.Read($sr, ($null -ne $D), $maxDetail)) {
-            $f = $row.Fields
-            $msg = if ($f.Length -gt 9) { $f[9] } else { '' }
-            $sp = $f[7].IndexOf(' ')
-            $url = if ($sp -ge 0) { $f[7].Substring($sp + 1) } else { '' }
-            # メッセージ = 応答メッセージ / 検証名: 検証メッセージ / …
-            $fm = ''; $rm = $msg
-            $p = $msg.IndexOf(' / ')
-            if ($p -ge 0) { $rm = $msg.Substring(0, $p); if (-not $row.Ok) { $fm = $msg.Substring($p + 3) } }
-            if (-not $row.Ok -and -not $row.IsTx -and $details.Count -lt $maxDetail) {
-                $details.Add(@{ Ts = $row.Time; El = $row.Elapsed; Ok = $false; Label = $f[6]; Code = $f[3]; Msg = $msg; Thread = $f[8]; Url = $url; Method = ''; Query = ''
-                    ReqHeader = ''; Sampler = (OneLine $row.Request 600); Request = $f[7]; Response = (OneLine $row.Response 600); RespHeader = ''; Assertions = (OneLine $fm 400) })
-            }
-            if ($null -ne $D) {
-                $nonHttp = if ($row.IsTx) { $true } else { $null }
-                Add-Sample $D $row.Time $row.Elapsed $f[6] $row.Ok $f[3] $rm $fm $f[8] 0 0 $row.Bytes 0 0 0 $url $nonHttp $srcId
-                $D.LInfo[$D.LabelIx[$f[6]]].Tx = $row.IsTx
-            }
-        }
-    } finally {
-        $sr.Dispose()
-    }
+    try { $log.ReadLog($counts, $sr, ($null -ne $D), $maxDetail, $details) } finally { $sr.Dispose() }
     if ($null -ne $D) {
+        $previousCount = $D.N
+        Merge-SampleInput $D $log $srcId $false
         if (-not $D.Format) { $D.Format = '結果ログ' } elseif ($D.Format -notlike '*結果ログ*') { $D.Format += ' / 結果ログ' }
         Update-SampleFields $D $previousCount @{ Bytes = $true }
         $D.Has.Url = $true; $D.UsedApiLog = $true
@@ -3931,7 +4128,7 @@ function Add-Item($sh, [string]$kind, [string]$key, [string]$label = '', [int]$r
     $sh.Items.Add(@{ Sec = $sh.Sec; SecKey = $sh.SecKey; Kind = $kind; Key = $key; Label = $label; Ref = $ref; Row = $r; Col = $c; Seq = $sh.Items.Count })
 }
 # このシートに実際に出力した内容を記録する。サマリーの「シートの構成」はこの記録から作るため、
-# 出力していない内容（perf 構成だけの表・入力ファイルが無い場合の表など）が目次に載ることはない
+# 出力していない内容（入力ファイルが無い場合の表など）が目次に載ることはない
 function Add-Toc($sh, [string]$text) { $sh.Toc.Add($text) }
 # 注記（折り返す説明文）を書く。戻り値は次の行番号
 function Note($sh, [int]$r, [string]$text, [int]$lastCol, [string]$st = 'note') {
@@ -3939,7 +4136,7 @@ function Note($sh, [int]$r, [string]$text, [int]$lastCol, [string]$st = 'note') 
     return $r + 1
 }
 # 表の列の定義（見出し・表示形式・配置・結合する列数・折り返し）を作る
-# $item: 出力項目一覧での項目名（見出しが API 名・応答コード・パーセンタイルの値などで変わる列に指定する。省略時は見出し）
+# $item: 出力項目一覧での項目名（見出しがラベル・応答コード・パーセンタイルの値などで変わる列に指定する。省略時は見出し）
 function Col([string]$h, [string]$f = '', [string]$a = '', [int]$span = 1, [bool]$wrap = $false, [string]$item = '') {
     return @{ H = $h; F = $f; A = $a; Span = $span; Wrap = $wrap; K = $item }
 }
@@ -3969,9 +4166,16 @@ function Write-Table($sh, [int]$r, [int]$c0, $cols, $rows) {
         Add-Item $sh '列' $ik ([string]$col.H) $r $c
         $c += $span
     }
+    $lastCol = $c - 1
     $hr = $r
     $r++
     $i = 0
+    # 列ごとのスタイル（表示形式・配置・折り返し）と結合する列数
+    $spans = [int[]]@($cols | ForEach-Object { $_.Span })
+    $formats = [string[]]@($cols | ForEach-Object {
+            $(if ($_.F) { '.' + $_.F }) + $(if ($_.A) { '.' + $_.A }) + $(if ($_.Wrap) { '.wrap' })
+        })
+    $cells = $sh.Cells
     foreach ($row in $rows) {
         $z = ''
         if (($i % 2) -eq 1) { $z = '.z' }
@@ -3986,31 +4190,11 @@ function Write-Table($sh, [int]$r, [int]$c0, $cols, $rows) {
                 for ($k = 0; $k -lt $cols.Count -and $k -lt $vals.Count; $k++) {
                     $v0 = $vals[$k]
                     if ($v0 -is [string] -and $v0.Length -gt 0) { Add-Item $sh '行' $v0 $v0 $r $c1; break }
-                    $c1 += [int]$cols[$k].Span
+                    $c1 += $spans[$k]
                 }
             }
         }
-        $c = $c0
-        for ($k = 0; $k -lt $cols.Count; $k++) {
-            $col = $cols[$k]
-            $v = $null
-            if ($k -lt $vals.Count) { $v = $vals[$k] }
-            $st = $base
-            if ($col.F) { $st += '.' + $col.F }
-            if ($col.A) { $st += '.' + $col.A }
-            if ($col.Wrap) { $st += '.wrap' }
-            if ($v -is [hashtable]) {
-                if ($v.W) { $st += '.w' }
-                if ($v.WB) { $st += '.wb' }
-                if ($v.B) { $st += '.b' }
-                if ($v.NV) { $st += '.nvb' }
-                $v = $v.V
-            }
-            $st += $z
-            $span = [int]$col.Span
-            if ($span -gt 1) { SetM $sh $r $c $r ($c + $span - 1) $v $st } else { SetC $sh $r $c $v $st }
-            $c += $span
-        }
+        $cells.AddRow($r, $c0, $vals, $spans, $base, $formats, $z)
         $r++
         $i++
     }
@@ -4020,7 +4204,7 @@ function Write-Table($sh, [int]$r, [int]$c0, $cols, $rows) {
         SetM $sh $r $c0 $r ($c0 + $w - 1) 'データがありません。' 'td.c'
         $r++
     }
-    return @{ HeaderRow = $hr; FirstRow = $hr + 1; LastRow = $r - 1; NextRow = $r + 1; LastCol = $c - 1 }
+    return @{ HeaderRow = $hr; FirstRow = $hr + 1; LastRow = $r - 1; NextRow = $r + 1; LastCol = $lastCol }
 }
 # 「項目名 | 値」の 1 行を書く
 function KV($sh, [int]$r, [int]$c1, [int]$c2, [int]$c3, [int]$c4, [string]$key, $val, [string]$vst = 'kvv') {
@@ -4030,14 +4214,15 @@ function KV($sh, [int]$r, [int]$c1, [int]$c2, [int]$c3, [int]$c4, [string]$key, 
 }
 # 応答時間（ms）の表示形式（100 ms 未満は小数 1 桁、それ以外は整数）
 function MsF($v) { if ($null -ne $v -and [Math]::Abs([double]$v) -lt 100) { return 'd1' }; return 'int' }
-# API をラベル（HTTP リクエストの名前）の文字コード順に並べる
-function Sort-Labels($A) {
+# ラベルごとの統計値を、ラベルの名前順（数字の部分は数値の大小の順）に並べる
+function Sort-ByLabel($stats) {
     $list = New-Object System.Collections.Generic.List[object]
-    foreach ($s in $A.Labels) { $list.Add($s) }
-    $list.Sort([System.Comparison[object]] { param($x, $y) [string]::CompareOrdinal([string]$x.Label, [string]$y.Label) })
+    foreach ($s in $stats) { $list.Add($s) }
+    $list.Sort([System.Comparison[object]] { param($x, $y) [ScrnArr]::CompareLabels([string]$x.Label, [string]$y.Label) })
     return , $list
 }
-# API 1 件の判定（OK / 注意 / NG）と理由（エラー率・応答時間の基準と比べる）
+function Sort-Labels($A) { return , (Sort-ByLabel $A.Labels) }
+# ラベル 1 件の判定（OK / 注意 / NG）と理由（エラー率・応答時間の基準と比べる）
 function Get-LabelJudge($s, $Rep) {
     $notes = New-Object System.Collections.Generic.List[string]
     $j = 'OK'
@@ -4048,7 +4233,6 @@ function Get-LabelJudge($s, $Rep) {
     elseif ($s.Err -gt 0) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('エラーあり（' + (N0 $s.Err) + ' 件）') }
     if ($s.Pct -gt $lim) { $j = 'NG'; $notes.Add($P.ToString() + '%tile が基準超過') }
     elseif ($s.Pct -gt $lim * 0.8) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add($P.ToString() + '%tile が基準の 80% 超') }
-    if ($Rep.PerfNg -and $Rep.PerfNg.ContainsKey($s.Label)) { $j = 'NG'; $notes.Add('送信量 NG（' + $Rep.PerfNg[$s.Label] + '）') }
     if ($s.N -ge 30 -and $null -ne $s.Tail -and $s.Tail -ge 5 -and $s.P99 -ge 500) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('ばらつき大（99%tile÷中央値 ' + (N1 $s.Tail) + ' 倍）') }
     if ($null -ne $s.Apdex -and $s.Apdex -lt 0.85) { if ($j -eq 'OK') { $j = '注意' }; $notes.Add('Apdex ' + $s.Apdex.ToString('0.00', $script:Inv)) }
     if ($s.N -lt 30) { $notes.Add('件数が少なく参考値') }
@@ -4061,8 +4245,8 @@ function Get-LabelJudge($s, $Rep) {
 function Get-OutcomeText($Rep) {
     $t = $Rep.A.Total
     $slow = $t.N - $t.Err - $t.OnTime
-    return ($Rep.Unit + ' ' + (N0 $t.N) + ' 件のうち、' + (Format-Limit $Rep.Opt.RtLimit) + ' ms の基準内で成功したのは ' +
-        (N0 $t.OnTime) + ' 件（' + (Pc ($t.OnTime / [double]$t.N)) + '）です。基準を超えて成功したのは ' + (N0 $slow) + ' 件、失敗は ' + (N0 $t.Err) + ' 件です。')
+    return ($Rep.Unit + ' ' + (N0 $t.N) + ' 件のうち、' + (Format-Limit $Rep.Opt.RtLimit) + ' ms 以内に成功したのは ' +
+        (N0 $t.OnTime) + ' 件（' + (Pc ($t.OnTime / [double]$t.N)) + '）です。成功したものの基準を超えたのは ' + (N0 $slow) + ' 件、失敗は ' + (N0 $t.Err) + ' 件です。')
 }
 function Get-Points($Rep) {
     $U = [string]$Rep.Unit
@@ -4082,7 +4266,7 @@ function Get-Points($Rep) {
     }
     $rate = Format-Throughput $T.Tps $Rep.Screen
     $duration = DurJa $T.DurSec
-    $pts.Add((DtText $T.First) + ' ～ ' + (DtText $T.LastEnd) + '（' + $duration + '）に、' + $A.L + ' 種類の' + $U + 'を計 ' + (N0 $T.N) + ' 件記録しました。' + $thr + '平均スループットは ' + $rate + ' です。')
+    $pts.Add((DtText $T.First) + ' ～ ' + (DtText $T.LastEnd) + '（' + $duration + '）に、' + $A.L + ' 種類の' + $U + 'を計 ' + (N0 $T.N) + ' 件記録しました。' + $thr + '平均スループットは ' + $rate + 'です。')
     $pts.Add((Get-OutcomeText $Rep))
     if ($T.Err -gt 0 -or ($Rep.Screen -and $Rep.AReq.Total.Err -gt 0)) {
         # 画面操作の行はエラーの原因を持たないため、画面テストではリクエストのエラーから主な原因を挙げる
@@ -4111,9 +4295,9 @@ function Get-Points($Rep) {
         $names = @($over | Select-Object -First 5 | ForEach-Object { $_.Label })
         $more = ''
         if ($over.Count -gt 5) { $more = ' ほか' }
-        $pts.Add($U + '全 ' + $act.Count + ' 種類のうち、' + $over.Count + ' 種類で' + $percentile + 'が基準の ' + (Format-Limit $lim) + ' ms を超えました（' + ($names -join '、') + $more + '）。')
+        $pts.Add($U + ' ' + $act.Count + ' 種類のうち ' + $over.Count + ' 種類で、' + $percentile + 'が基準の ' + (Format-Limit $lim) + ' ms を超えました（' + ($names -join '、') + $more + '）。')
     } else {
-        $pts.Add($U + '全 ' + $act.Count + ' 種類で' + $percentile + 'が基準の ' + (Format-Limit $lim) + ' ms 以内でした。')
+        $pts.Add($U + ' ' + $act.Count + ' 種類のすべてで、' + $percentile + 'が基準の ' + (Format-Limit $lim) + ' ms 以内でした。')
     }
     # 応答時間の内訳は、接続・待ち・受信の記録のあるリクエストの値で書く（画面操作の行の Latency・Connect は合計のため）
     $TB = $T; $DB = $D
@@ -4138,7 +4322,7 @@ function Get-Points($Rep) {
         $topL = @($r.Labels | Where-Object { $null -ne $_.Ratio } | Sort-Object { - $_.Ratio } | Select-Object -First 1)
         $extra = ''
         if ($topL.Count -gt 0 -and $topL[0].Ratio -ge 1.1) { $extra = ('最も遅くなった' + $U + 'は「') + $D.Labels[$topL[0].Ix] + '」（' + (Ms $topL[0].First) + ' → ' + (Ms $topL[0].Last) + '、' + (SgnPc (($topL[0].Ratio - 1) * 100)) + '）です。' }
-        $pts.Add($r.Name + 'の前半と後半で、平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc (($r.RtRatio - 1) * 100)) + '）、スループットは ' + (Tps $r.TpsFirst) + ' → ' + (Tps $r.TpsLast) + ' でした。' + $extra)
+        $pts.Add($r.Name + 'の前半と後半を比べると、平均応答時間は ' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '（' + (SgnPc (($r.RtRatio - 1) * 100)) + '）、スループットは ' + (Format-Throughput $r.TpsFirst $Rep.Screen) + ' → ' + (Format-Throughput $r.TpsLast $Rep.Screen) + 'でした。' + $extra)
         if ($A.Thirds.Count -gt 3) { break }
     }
     # 周期・スパイク（1 秒単位の遅延の集中）: 3 回以上ある場合だけ
@@ -4153,20 +4337,20 @@ function Get-Points($Rep) {
         if ($par.Count -gt 0) { $t0 += '（' + ($par -join '・') + '）' }
         $pts.Add($t0 + '。原因の手掛かりは周期・スパイク分析シートを参照してください。')
     }
-    $pts.Add('Apdex は ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $T.Apdex) + '）です。成功した' + $U + 'のうち ' + $D.ApdexT + ' ms 以下を「満足」、それを超えて ' + $D.ApdexF + ' ms 以下を「許容」とし、それ以外と失敗を「不満」として集計しました。')
+    $pts.Add('Apdex は ' + $T.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $T.Apdex) + '）です。成功した' + $U + 'のうち、' + (Format-Limit $D.ApdexT) + ' ms 以下を「満足」、' + (Format-Limit $D.ApdexF) + ' ms 以下を「許容」、それより遅いものと失敗を「不満」として算出しています。')
     foreach ($f in $A.Findings) {
         if ($f.Sev -eq '情報' -and ($f.Area -eq 'データ量' -or $f.Area -eq 'ログイン' -or $f.Area -eq '実行')) { $pts.Add($f.Text) }
     }
     $compared = @($Rep.Checks | Where-Object { $_.Result -ne '参考' })
     $different = @($compared | Where-Object { $_.Result -eq '差あり' }).Count
     if ($different -gt 0) {
-        $pts.Add('件数を照合した ' + $compared.Count + ' 項目のうち ' + $different + ' 項目に差があります。「試験情報」の「データの照合」で対象と件数を確認してください。')
+        $pts.Add('件数を照合した ' + $compared.Count + ' 項目のうち ' + $different + ' 項目に差があります。対象と件数は、試験情報シートの「データの照合」で確認してください。')
     } elseif ($compared.Count -gt 0) {
-        $pts.Add('「' + $D.Source + '」とほかのファイルの間で、読み取れた件数は ' + $compared.Count + ' 項目すべて一致しました。照合の範囲は「試験情報」で確認できます。')
+        $pts.Add('「' + $D.Source + '」とほかのファイルの間で、読み取れた件数は ' + $compared.Count + ' 項目すべてで一致しました。照合の範囲は、試験情報シートで確認できます。')
     }
     return , $pts
 }
-# 判定基準と結果（エラー率・応答時間・perf 構成の送信量）の一覧を作る
+# 判定基準と結果（エラー率・応答時間）の一覧を作る
 function Get-Criteria($Rep) {
     $U = [string]$Rep.Unit
     $A = $Rep.A; $T = $A.Total; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit; $elim = [double]$Rep.Opt.ErrLimit
@@ -4176,7 +4360,7 @@ function Get-Criteria($Rep) {
     } else {
         $j = 'OK'
         if ($T.ErrPct -gt $elim) { $j = 'NG' } elseif ($T.Err -gt 0) { $j = '警告' }
-        $list.Add(@{ Item = 'エラー率（全体）'; Std = '≦ ' + $elim + '%'; Act = (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件）'; Judge = $j; Note = $(if ($U -eq '画面操作') { 'エラー = 失敗した画面操作（その画面操作のリクエストのどれかが失敗: HTTP エラー・画面検証の失敗・セッション切れ・タイムアウトなど）' } else { 'エラー = 失敗したリクエスト（HTTP エラー・検証の失敗・タイムアウトなど）' }) })
+        $list.Add(@{ Item = 'エラー率（全体）'; Std = [string]$elim + '% 以下'; Act = (Pc $T.ErrRate) + '（' + (N0 $T.Err) + ' 件）'; Judge = $j; Note = $(if ($U -eq '画面操作') { 'エラー = 失敗した画面操作（その画面操作のリクエストのどれかが失敗: HTTP エラー・画面検証の失敗・セッション切れ・タイムアウトなど）' } else { 'エラー = 失敗したリクエスト（HTTP エラー・検証の失敗・タイムアウトなど）' }) })
         $act = @($A.Labels | Where-Object { $_.N -gt 0 })
         $errOver = @($act | Where-Object { $_.ErrPct -gt $elim })
         $j = if ($errOver.Count -gt 0) { 'NG' } elseif ($T.Err -gt 0) { '警告' } else { 'OK' }
@@ -4185,17 +4369,17 @@ function Get-Criteria($Rep) {
             $highest = $errOver | Sort-Object ErrPct -Descending | Select-Object -First 1
             $errNote = '最も高いのは「' + $highest.Label + '」の ' + (Pc $highest.ErrRate) + ' です。'
         }
-        $list.Add(@{ Item = 'エラー率（' + $U + '別）'; Key = 'エラー率（種類別）'; Std = '各 ' + $elim + '% 以下'
-            Act = '超過 ' + $errOver.Count + ' / ' + $act.Count + ' 種類'; Judge = $j; Note = $errNote })
+        $list.Add(@{ Item = 'エラー率（' + $U + '別）'; Key = 'エラー率（種類別）'; Std = '種類ごとに ' + $elim + '% 以下'
+            Act = '超過 ' + $errOver.Count + ' 種類（' + $act.Count + ' 種類中）'; Judge = $j; Note = $errNote })
         $worst = $null
         foreach ($s in $act) { if ($null -eq $worst -or $s.Pct -gt $worst.Pct) { $worst = $s } }
         $over = @($act | Where-Object { $_.Pct -gt $lim }).Count
         $j = 'OK'
         if ($worst.Pct -gt $lim) { $j = 'NG' } elseif ($worst.Pct -gt $lim * 0.8) { $j = '注意' }
-        $list.Add(@{ Item = '応答時間の第 ' + $P + ' パーセンタイル（' + $U + '別の最大値）'; Key = ('応答時間のパーセンタイル（' + $U + ' 別の最大）'); Std = (Format-Limit $lim) + ' ms 以下'; Act = (Format-Limit $worst.Pct) + ' ms'; Judge = $j; Note = '最も長いのは「' + $worst.Label + '」です。' })
+        $list.Add(@{ Item = '応答時間の第 ' + $P + ' パーセンタイル（' + $U + '別の最大値）'; Key = ('応答時間のパーセンタイル（' + $U + '別の最大）'); Std = (Format-Limit $lim) + ' ms 以下'; Act = (Format-Limit $worst.Pct) + ' ms'; Judge = $j; Note = '最も長いのは「' + $worst.Label + '」です。' })
         $j = 'OK'
         if ($over -gt 0) { $j = 'NG' }
-        $list.Add(@{ Item = ('応答時間の基準を超えた' + $U); Std = '0 種類'; Act = [string]$over + ' / ' + $act.Count + ' 種類'; Judge = $j; Note = '第 ' + $P + ' パーセンタイルが ' + (Format-Limit $lim) + ' ms を超えた種類の数です。' })
+        $list.Add(@{ Item = ('応答時間の基準を超えた' + $U); Std = '0 種類'; Act = [string]$over + ' 種類（' + $act.Count + ' 種類中）'; Judge = $j; Note = '第 ' + $P + ' パーセンタイルが ' + (Format-Limit $lim) + ' ms を超えた' + $U + 'の種類の数です。' })
     }
     if ($Rep.Log) {
         $e = [int]$Rep.Log.Levels['ERROR']
@@ -4204,7 +4388,7 @@ function Get-Criteria($Rep) {
         if ($Rep.Log.Fatal.Count -gt 0 -or $fat -gt 0) { $j = 'NG' } elseif ($e -gt 0) { $j = '警告' }
         $actLog = 'ERROR ' + (N0 $e) + ' 件 / WARN ' + (N0 ([int]$Rep.Log.Levels['WARN'])) + ' 件'
         if ($fat -gt 0) { $actLog = 'FATAL ' + (N0 $fat) + ' 件 / ' + $actLog }
-        $list.Add(@{ Item = 'JMeter ログのエラー'; Std = 'ERROR 0 件'; Act = $actLog; Judge = $j; Note = 'NG = メモリ不足・入力エラー・FATAL など結果に影響する重大なエラー' })
+        $list.Add(@{ Item = 'JMeter ログのエラー'; Std = 'ERROR 0 件'; Act = $actLog; Judge = $j; Note = 'NG は、メモリ不足・FATAL など、結果に影響する重大なエラーがある場合です。' })
     }
     if (-not $A.Empty) {
         $r = $null
@@ -4213,16 +4397,16 @@ function Get-Criteria($Rep) {
             $j = 'OK'
             if ($r.RtRatio -ge 1.2 -and ($r.AvgLast - $r.AvgFirst) -ge 30) { $j = '警告' }
             $act2 = (SgnPc (($r.RtRatio - 1) * 100)) + '（' + (Ms $r.AvgFirst) + ' → ' + (Ms $r.AvgLast) + '）'
-            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = $act2; Judge = $j; Note = $r.Name + ('の前半 1/3 と後半 1/3 の平均応答時間の比較（全' + $U + '）') })
+            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加が 20% 未満または 30 ms 未満'; Act = $act2; Judge = $j; Note = $r.Name + ('の前半 1/3 と後半 1/3 の平均応答時間の比較（全' + $U + '）') })
         } else {
-            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加 20% 未満 または 30 ms 未満'; Act = '－'; Judge = '－'; Note = '定常状態が 60 秒未満、または比較に必要なデータが不足しています。' })
+            $list.Add(@{ Item = '応答時間の安定性（前半→後半）'; Std = '増加が 20% 未満または 30 ms 未満'; Act = '－'; Judge = '－'; Note = '定常状態が 60 秒未満、または比較に必要なデータが不足しています。' })
         }
         $j = Get-ApdexJudge $A.Total.Apdex
-        $list.Add(@{ Item = 'Apdex（T=' + $Rep.D.ApdexT + ' ms）'; Key = 'Apdex（全体）'; Std = '≧ 0.85（良い）'; Act = $A.Total.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $A.Total.Apdex) + '）'; Judge = $j; Note = '0.70 未満は警告（総合判定の要確認要因）、0.70 以上 0.85 未満は注意' })
+        $list.Add(@{ Item = 'Apdex（T=' + (Format-Limit $Rep.D.ApdexT) + ' ms）'; Key = 'Apdex（全体）'; Std = '0.85 以上（良い）'; Act = $A.Total.Apdex.ToString('0.000', $script:Inv) + '（' + (Get-ApdexRating $A.Total.Apdex) + '）'; Judge = $j; Note = '0.70 未満は「警告」（総合判定は「要確認」）、0.70 以上 0.85 未満は「注意」です。' })
     }
     return , $list
 }
-# 「サマリー」シート（総合判定・概要・主要指標・判定基準と結果・ポイント・問題点・API 別の結果）を作る
+# 「サマリー」シート（総合判定・概要・主要指標・判定基準と結果・ポイント・問題点・ラベル別の結果）を作る
 function Build-Summary($book, $Rep) {
     $U = [string]$Rep.Unit
     $sh = New-Sheet $book 'サマリー'
@@ -4235,7 +4419,7 @@ function Build-Summary($book, $Rep) {
     SetM $sh 2 2 2 13 ($Rep.TitleLine) 'n.s9.wrap'
     $itemNote = ''
     if ($Rep.ItemsName) { $itemNote = 'このレポートに出力した項目の一覧と説明は「' + $Rep.ItemsName + '」、' }
-    SetM $sh 3 2 3 13 (('このシートは試験結果の要約です（総合判定 → 主要指標 → 判定基準と結果 → ポイント → 問題点・リスクと推奨対応 → ' + $U + ' 別の結果）。') + $itemNote + '各数値の意味と算出方法は、説明書「' + $script:GuideName + '.xlsx」を参照してください。') 'note'
+    SetM $sh 3 2 3 13 (('このシートは試験結果の要約です（総合判定 → 主要指標 → 判定基準と結果 → ポイント → 問題点・リスクと推奨対応 → ' + $U + '別の結果）。') + $itemNote + '各数値の意味と算出方法は、説明書「' + $script:GuideName + '.xlsx」を参照してください。') 'note'
     $r = H2 $sh 5 '総合判定' 13
     $v = $Rep.Verdict
     $vst = 'vng'
@@ -4253,7 +4437,8 @@ function Build-Summary($book, $Rep) {
     }
     elseif ($v.Level -eq '要確認') {
         $firstWarn = $A.Findings | Where-Object { $_.Sev -eq '警告' } | Select-Object -First 1
-        $reason.Add('確認が必要な点があります。' + (OneLine $firstWarn.Text 65))
+        $target = if ($firstWarn.Target -eq '全体') { '' } else { $firstWarn.Target + ': ' }
+        $reason.Add('確認が必要な点があります。' + (OneLine ($target + $firstWarn.Text) 90))
     }
     else {
         $ngItems = @($Rep.Criteria | Where-Object { $_.Judge -eq 'NG' } | ForEach-Object { $_.Item })
@@ -4296,17 +4481,17 @@ function Build-Summary($book, $Rep) {
     } else {
         $errFlag = ($T.ErrPct -gt [double]$Rep.Opt.ErrLimit)
         $tiles.Add(@($(if ($Rep.Screen) { '画面操作の総数' } else { '総リクエスト数' }), $T.N, 'int', ('件（成功 ' + (N0 ($T.N - $T.Err)) + '・エラー ' + (N0 $T.Err) + '）'), $false, ''))
-        $tiles.Add(@('エラー率', $T.ErrRate, 'pct', ('基準 ≦ ' + $Rep.Opt.ErrLimit + '%'), ($errFlag -or $T.Err -gt 0), ''))
+        $tiles.Add(@('エラー率', $T.ErrRate, 'pct', ('基準 ' + $Rep.Opt.ErrLimit + '% 以下'), ($errFlag -or $T.Err -gt 0), ''))
         $tpsDisp = if ($null -eq $T.Tps) { '-' } else { $T.Tps }
         if ($Rep.Screen) {
             if ($null -ne $T.Tps) { $tpsDisp = $T.Tps * 60 }
             $tiles.Add(@('スループット（平均）', $tpsDisp, 'd1', '件/分（画面操作）', $false, ''))
         }
         else { $tiles.Add(@('スループット（平均）', $tpsDisp, 'd2', '件/秒', $false, '')) }
-        $apNote = (Get-ApdexRating $T.Apdex) + "`nT=" + $D.ApdexT + ' ms / F=' + $D.ApdexF + " ms`n" + $Rep.ApdexSource
+        $apNote = (Get-ApdexRating $T.Apdex) + "`nT=" + (Format-Limit $D.ApdexT) + ' ms / F=' + (Format-Limit $D.ApdexF) + " ms`n" + $Rep.ApdexSource
         $tiles.Add(@('Apdex', $T.Apdex, 'd3', $apNote, ($T.Apdex -lt 0.85), ''))
         $tiles.Add(@('平均応答時間', $T.Avg, (MsF $T.Avg), 'ms', $false, ''))
-        $tiles.Add(@(($P.ToString() + '%tile 応答時間'), $T.Pct, (MsF $T.Pct), ('ms（基準 ≦ ' + (Format-Limit $lim) + '）'), ($T.Pct -gt $lim), '判定のパーセンタイル応答時間'))
+        $tiles.Add(@(($P.ToString() + '%tile 応答時間'), $T.Pct, (MsF $T.Pct), ('ms（基準 ' + (Format-Limit $lim) + ' 以下）'), ($T.Pct -gt $lim), '判定のパーセンタイル応答時間'))
         $p2 = 99
         if ($P -eq 99) { $p2 = 95 }
         $v2 = $T.P99
@@ -4345,7 +4530,7 @@ function Build-Summary($book, $Rep) {
         $rr++
     }
     $r = $tb.NextRow
-    $r = Note $sh ($r - 1) ('判定の基準はパラメータで変更できます（-ErrorRateLimit / -Percentile / -ResponseTimeLimit。試験情報シートの「このレポートの判定基準」）。') 13
+    $r = Note $sh ($r - 1) '判定の基準は、パラメータ（-ErrorRateLimit / -Percentile / -ResponseTimeLimit）で変更できます。詳しくは試験情報シートの「このレポートの判定基準」を参照してください。' 13
     $r++
     # ---- ポイント
     $r = H2 $sh $r 'ポイント（数値から読み取れること）' 13
@@ -4369,8 +4554,8 @@ function Build-Summary($book, $Rep) {
     $r = $tb.NextRow
     $r = Note $sh ($r - 1) '「重大」が 1 件でもあると不合格です。「重大」がなく「警告」がある場合は要確認、それ以外は合格です。「注意」は合否に影響しません。' 13
     $r++
-    # ---- API 別の結果（概要）
-    $r = H2 $sh $r ($U + ' 別の結果（概要）') 13
+    # ---- ラベル別の結果（概要）
+    $r = H2 $sh $r ($U + '別の結果（概要）') 13
     $rows = New-Object System.Collections.Generic.List[object]
     $labels = Sort-Labels $A
     $shown = 0
@@ -4403,16 +4588,14 @@ function Build-Summary($book, $Rep) {
     }
 }
 
-# ============================================================================= レポート: API別統計
+# ============================================================================= レポート: リクエスト別統計
 function Build-ApiSheet($book, $Rep) {
     $U = 'リクエスト'
     $sh = New-Sheet $book ($U + '別統計')
     $A = $Rep.A; $D = $Rep.D; $P = [int]$Rep.Opt.Pct; $lim = [double]$Rep.Opt.RtLimit; $elim = [double]$Rep.Opt.ErrLimit
     $last = 25
-    $r = Sheet-Header $sh ($U + ' 別の統計') $Rep.TitleLine (($U + '（JMeter のラベル = HTTP リクエストの名前）ごとの件数・エラー・応答時間・スループットです。応答時間の単位は ms、パーセンタイルは全件から算出しています（HTML レポートとの違いは説明書を参照）。判定は エラー率 ≦ ') + $elim + '%・' + $P + '%tile ≦ ' + (Format-Limit $lim) + ' ms の基準によります（文字色が警告色の値は基準を超えた値）。') $last
-    $grpName = 'スレッドグループ'
-    if ($Rep.IsPerf) { $grpName = '集計グループ' }
-    $cols = @((Col 'No' 'int' 'c'), (Col ($U + '（ラベル）') '' '' 1 $true), (Col '区分' '' 'c' 1 $true), (Col $grpName '' '' 1 $true), (Col '件数' 'int'), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'),
+    $r = Sheet-Header $sh ($U + '別の統計') $Rep.TitleLine (($U + '（JMeter のラベル = HTTP リクエストの名前）ごとの件数・エラー・応答時間・スループットです。応答時間の単位は ms、パーセンタイルは全件から算出しています（HTML レポートとの違いは説明書を参照）。判定の基準は、エラー率 ') + $elim + '% 以下・' + $P + '%tile ' + (Format-Limit $lim) + ' ms 以下です（基準を超えた値は警告色で示します）。') $last
+    $cols = @((Col 'No' 'int' 'c'), (Col ($U + '（ラベル）') '' '' 1 $true), (Col '区分' '' 'c' 1 $true), (Col 'スレッドグループ' '' '' 1 $true), (Col '件数' 'int'), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'),
         (Col '平均(ms)' 'd1'), (Col '最小(ms)' 'int'), (Col '中央値(ms)' 'd1'), (Col '90%tile(ms)' 'd1'), (Col '95%tile(ms)' 'd1'), (Col '99%tile(ms)' 'd1'), (Col '最大(ms)' 'int'),
         (Col '標準偏差(ms)' 'd1'), (Col 'スループット(件/秒)' 'd2'), (Col '受信(KB/秒)' 'd2'), (Col '送信(KB/秒)' 'd2'), (Col '平均受信サイズ(バイト)' 'int'), (Col '平均Latency(ms)' 'd1'),
         (Col '平均Connect(ms)' 'd1'), (Col 'Apdex' 'd3'), (Col '判定' '' 'c'), (Col 'コメント' '' '' 1 $true))
@@ -4423,7 +4606,6 @@ function Build-ApiSheet($book, $Rep) {
     foreach ($s in $labels) {
         $jg = Get-LabelJudge $s $Rep
         $grp = $s.Group
-        if ($Rep.IsPerf) { $grp = $s.Cont }
         $err = $s.Err; $errR = $s.ErrRate
         if ($s.Err -gt 0) { $err = Cv $s.Err 'w'; $errR = Cv $s.ErrRate 'w' }
         if ($null -ne $s.ErrPct -and $s.ErrPct -gt $elim) { $errR = Cv $s.ErrRate 'wb' }
@@ -4555,9 +4737,6 @@ function Build-TimeSeries($book, $Rep) {
     $bl = $A.Buckets
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add((Col '時刻' '' 'c')); $cols.Add((Col '経過' '' 'c'))
-    # perf 構成の「区間」列は、区間時刻表（perf_windows）がある場合だけ出力する（無ければ全行が空欄になるため）
-    $hasPhase = [bool]($Rep.IsPerf -and $Rep.Windows -and $Rep.Windows.Count -gt 0)
-    if ($hasPhase) { $cols.Add((Col '区間' '' 'c')) }
     foreach ($x in @((Col '件数' 'int'), (Col 'スループット(件/秒)' 'd2'), (Col 'エラー' 'int'), (Col 'エラー率' 'pct'), (Col '平均(ms)' 'd1'), (Col '90%tile(ms)' 'd1'), (Col '95%tile(ms)' 'd1'), (Col '最大(ms)' 'int'))) { $cols.Add($x) }
     if ($D.Has.Threads) { $cols.Add((Col 'スレッド数' 'int')) }
     if ($D.Has.Bytes) { $cols.Add((Col '受信(KB/秒)' 'd2')) }
@@ -4570,16 +4749,6 @@ function Build-TimeSeries($book, $Rep) {
     $desc = 'JTL を ' + $A.BucketSec + ' 秒ごとに集計した推移です（時刻は区間の開始。最初と最後の区間は、実行していた時間でスループットを計算）。グラフで、立ち上がり・定常・終了の様子や、応答時間の増加・エラーの集中・スループットの低下が起きた時刻を確認できます。'
     if ($D.Has.Threads -and $D.SourceCount -gt 1) {
         $desc += 'スレッド数は、送信元ごとの区間最大値の合計です。送信元ごとに最大値の発生時刻が異なる場合があります。'
-    }
-    # perf 構成の「区間」列の表記（S1 EVAL など）の読み方を示す
-    if ($hasPhase) {
-        # 区間の種類は、この試験の区間時刻表にあるものだけを挙げる
-        $kinds = New-Object System.Collections.Generic.List[string]
-        foreach ($pn in $script:PhaseNames) {
-            if (-not $pn -or -not $script:PhaseJa.ContainsKey($pn)) { continue }
-            foreach ($w in $Rep.Windows) { if ($w.Phase -eq $pn) { $kinds.Add($pn + ' = ' + ($script:PhaseJa[$pn] -replace '（.*$', '')); break } }
-        }
-        $desc += '「区間」の列は、S + ステージ（負荷倍率の段階）の番号と、区間の種類（' + ($kinds -join ' / ') + '）です。'
     }
     # 集計の間隔が長いと、短いスパイクは各区間の平均に埋もれる（1 秒単位の分析は別のシート）
     if (-not $A.Empty) {
@@ -4610,12 +4779,6 @@ function Build-TimeSeries($book, $Rep) {
         $cats.Add($tm)
         $vals = New-Object System.Collections.Generic.List[object]
         $vals.Add($tm); $vals.Add((Hms (($o.Start - $t0) / 1000.0)))
-        if ($hasPhase) {
-            $ph = ''
-            $mid = $o.Start + $A.BucketSec * 500
-            foreach ($w in $Rep.Windows) { if ($mid -ge $w.StartMs -and $mid -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
-            $vals.Add($ph)
-        }
         $er = $o.Err
         if ($o.Err -gt 0) { $er = Cv $o.Err 'w' }
         $vals.Add($o.N); $vals.Add($o.Tps); $vals.Add($er); $vals.Add($o.ErrRate); $vals.Add($o.Avg); $vals.Add($o.P90); $vals.Add($o.P95); $vals.Add($o.Max)
@@ -4660,25 +4823,28 @@ function Build-TimeSeries($book, $Rep) {
         Add-Chart $sh 9 ($chartTop + 17) 16 ($chartTop + 33) @{ Type = 'line'; Title = '受信量（KB/秒）'; CatRef = $catRef; Cats = $catArr; YFmt = '#,##0.0'
             Series = @(@{ Name = '受信'; Ref = (ARef $sh $fr $cR $lr $cR); Values = (& $get 'Rx'); Color = '4A5A78'; Width = 22225 }) }
     }
-    # ---- API 別の平均応答時間の推移（表の右側）
+    # ---- ラベル別の平均応答時間の推移（表の右側）
     if ($A.PerLabelSeries -and $A.L -gt 0) {
         $labels = Sort-Labels $A
         $max = [Math]::Min(20, $labels.Count)
         $c0 = $last + 2
-        Add-Toc $sh ($U + ' 別の平均応答時間の推移')
-        SetM $sh ($tableTop - 1) $c0 ($tableTop - 1) ($c0 + $max) (($U + ' 別の平均応答時間（ms）')) 'h3'
-        Set-Sec $sh ($U + ' 別の平均応答時間（ms）')
+        Add-Toc $sh ($U + '別の平均応答時間の推移')
+        SetM $sh ($tableTop - 1) $c0 ($tableTop - 1) ($c0 + $max) (($U + '別の平均応答時間（ms）')) 'h3'
+        Set-Sec $sh ($U + '別の平均応答時間（ms）')
         SetC $sh $tableTop $c0 '時刻' 'th'
         Add-Item $sh '列' '時刻' '' $tableTop $c0
         SetW $sh $c0 9.5
         for ($k = 0; $k -lt $max; $k++) { SetC $sh $tableTop ($c0 + 1 + $k) $labels[$k].Label 'th'; SetW $sh ($c0 + 1 + $k) 12; Add-Item $sh '列' ($U + 'ごとの列') ([string]$labels[$k].Label) $tableTop ($c0 + 1 + $k) }
         $rr = $fr
         $i = 0
+        $ixs = [int[]]@($labels | ForEach-Object { $_.Ix })
         foreach ($o in $bl) {
             $z = ''
             if (($i % 2) -eq 1) { $z = '.z' }
-            SetC $sh $rr $c0 $cats[$i] ('td.c' + $z)
-            for ($k = 0; $k -lt $max; $k++) { SetC $sh $rr ($c0 + 1 + $k) $o.LabelAvg[$labels[$k].Ix] ('td.d1' + $z) }
+            $sh.Cells.Set($rr, $c0, $cats[$i], 'td.c' + $z)
+            $la = $o.LabelAvg
+            $st = 'td.d1' + $z
+            for ($k = 0; $k -lt $max; $k++) { $sh.Cells.Set($rr, $c0 + 1 + $k, $la[$ixs[$k]], $st) }
             $rr++
             $i++
         }
@@ -4722,7 +4888,7 @@ function Get-SpikeSummary($Rep) {
         $kv.Add(@('遅延サンプルの基準', ('応答時間が ' + (N0 $SP.SlowMs) + ' ms 以上（-SlowThreshold で指定）'), $false))
         $defShort = '応答時間が ' + (N0 $SP.SlowMs) + ' ms 以上のリクエスト'
     } else {
-        $kv.Add(@('遅延サンプルの基準', ($U + 'ごとに、応答時間が中央値の 2 倍以上 かつ 中央値 + 200 ms 以上（各' + $U + 'の基準は「' + $U + ' 別の遅延サンプル」の表。-SlowThreshold で ms を指定可）'), $false))
+        $kv.Add(@('遅延サンプルの基準', ($U + 'ごとに、応答時間が中央値の 2 倍以上 かつ 中央値 + 200 ms 以上（各' + $U + 'の基準は「' + $U + '別の遅延サンプル」の表。-SlowThreshold で ms を指定可）'), $false))
         $defShort = ($U + 'ごとに中央値の 2 倍以上かつ中央値 + 200 ms 以上のリクエスト')
     }
     $sv = (N0 $slow) + ' 件（全体の ' + (Pc $SP.SlowRatio) + '）'
@@ -4762,12 +4928,12 @@ function Get-SpikeSummary($Rep) {
         if ($SP.PhaseShare -ge 0.6) { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('毎分 ' + (Sec2 $SP.PhaseSec) + ' 秒前後（±1 秒）に集中（' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $true)) }
         else { $kv.Add(@('スパイクの時刻（毎分の何秒目か）', ('特定の秒には集中していません（最も多い ' + (Sec2 $SP.PhaseSec) + ' 秒前後でも ' + (N0 $nEv) + ' 回中 ' + (N0 $SP.PhaseCount) + ' 回）'), $false)) }
     }
-    # ---- 遅延の内訳（遅延サンプルと、同じ API の通常のリクエストの平均の差）
+    # ---- 遅延の内訳（遅延サンプルと、同じリクエストの通常の結果の平均の差）
     if ($null -eq $SP.Inc) {
         $kv.Add(@('遅延の主な内訳（増分）', '－（遅延サンプル、または通常のリクエストがありません）', $false))
     } elseif (-not $SP.HasLatency) {
         $kv.Add(@('遅延の主な内訳（増分）', ('JTL に Latency 列が無いため、内訳は分かりません（遅延と通常の平均の差 ' + (Ms $SP.Inc) + '）'), $false))
-        $notes.Add(('JTL に Latency 列が無いため、遅延の内訳（接続・処理待ち・受信）は分かりません（遅延サンプルは同じ' + $U + 'の通常のリクエストより平均 ') + (Ms $SP.Inc) + ' 長い）。')
+        $notes.Add(('JTL に Latency 列が無いため、遅延の内訳（接続・処理待ち・受信）は分かりません（遅延サンプルは、同じ' + $U + 'の通常の応答時間より平均 ') + (Ms $SP.Inc) + ' 長い）。')
     } else {
         $inc = [double]$SP.Inc
         # 内訳の表示: ±0.05 ms 未満は 0（丸めの誤差で -0.0 と表示しない）。主な内訳の割合は、正の増分の合計に対する割合
@@ -4781,42 +4947,51 @@ function Get-SpikeSummary($Rep) {
         if ($SP.HasConnect) { $parts = '接続 ' + (& $msC $SP.IncCn) + ' ＋ ' }
         $parts += '処理待ち ' + (& $msC $SP.IncWait) + ' ＋ 受信 ' + (& $msC $SP.IncRecv)
         $kvv = Get-SpikeCauseName $SP
-        if ($tot -gt 0) { $kvv += '（増分の ' + (Pc ($dom / $tot) 0) + '。遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' } else { $kvv += '（遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' }
+        if ($tot -gt 0) { $kvv += ' が増分の ' + (Pc ($dom / $tot) 0) + '（遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' } else { $kvv += '（遅延と通常の平均の差 ' + (Ms $inc) + ' = ' + $parts + '）' }
         $kv.Add(@('遅延の主な内訳（増分）', $kvv, $false))
-        $t1 = ('遅延サンプルの応答時間は、同じ' + $U + 'の通常のリクエストより平均 ') + (Ms $inc) + ' 長く、その内訳は '
+        $t1 = ('遅延サンプルは、同じ' + $U + 'の通常の応答時間より平均 ') + (Ms $inc) + ' 長く、その内訳は、'
         if ($SP.HasConnect) { $t1 += '接続 ' + (& $msC $SP.IncCn) + '・' }
         $t1 += '処理待ち ' + (& $msC $SP.IncWait) + '・受信 ' + (& $msC $SP.IncRecv) + ' です。'
+        # 内訳が拮抗している場合（最大でも 60% 未満）は「大半」と書かない
+        $mostly = ($tot -gt 0 -and $dom / $tot -ge 0.6)
+        $lead = if ($mostly) { '遅延の大半は' } else { '最も大きいのは' }
         switch ($SP.Cause) {
-            'wait' { $t1 += '遅延の大半はサーバの処理待ち（送信してから最初の 1 バイトを受け取るまで）で、JMeter の接続の確立や受信によるものではありません。AP サーバ・DB など、サーバ側の処理が一時的に止まっている・待たされている可能性があります。' }
-            'connect' { $t1 += '遅延の大半は接続の確立（Connect: TCP・TLS のハンドシェイク・名前解決）です。' }
-            'recv' { $t1 += '遅延の大半は応答の受信（最初の 1 バイトの後）です。応答の大きさ・帯域・サーバが送信の途中で止まっていないかを確認してください。' }
+            'wait' {
+                if ($mostly) { $t1 += '遅延の大半はサーバの処理待ち（送信してから最初の 1 バイトを受け取るまで）で、JMeter の接続の確立や受信によるものではありません。' }
+                else { $t1 += '最も大きいのはサーバの処理待ち（送信してから最初の 1 バイトを受け取るまで）です。' }
+                $t1 += 'AP サーバ・DB など、サーバ側の処理が一時的に止まっている・待たされている可能性があります。'
+            }
+            'connect' { $t1 += $lead + '接続の確立（Connect: TCP・TLS のハンドシェイク・名前解決）です。' }
+            'recv' { $t1 += $lead + '応答の受信（最初の 1 バイトの後）です。応答の大きさ・帯域・サーバが送信の途中で止まっていないかを確認してください。' }
         }
         if (-not $SP.HasConnect) { $t1 += '（JTL に Connect 列が無いため、処理待ちは接続の確立を含みます）' }
         $notes.Add($t1)
     }
     # ---- 新規接続・再接続の間隔（JMeter の httpclient4.time_to_live）
-    $ttlText = $(if ($SP.Ttl -gt 0) { 'httpclient4.time_to_live = ' + (N0 $SP.Ttl) + ' ms（' + $SP.TtlSrc + '）' } else { 'httpclient4.time_to_live = 0（無期限）' })
+    # ほぼすべてのリクエストが新規接続（KeepAlive が効いていない）なら、遅延との関係は比べられない
+    $allNew = ($SP.HasConnect -and $null -ne $SP.NewAll -and $SP.NewAll -ge 0.95)
+    $ttlText = $(if ($SP.Ttl -gt 0) { 'httpclient4.time_to_live（' + (N0 $SP.Ttl) + ' ms・' + $SP.TtlSrc + '）' } else { 'httpclient4.time_to_live は 0（無期限）' })
     if (-not $SP.HasConnect) {
         $kv.Add(@('新規接続と遅延', 'JTL に Connect 列が無いため、分かりません', $false))
     } elseif ($slow -eq 0) {
         $kv.Add(@('新規接続と遅延', ('－（遅延サンプルがありません。全体の新規接続の割合 ' + (Pc $SP.NewAll 1) + '）'), $false))
     } else {
         $nv = '遅延サンプルの ' + (Pc $SP.NewSlow 1) + ' が新規接続（全体では ' + (Pc $SP.NewAll 1) + '）'
-        if ($SP.ConnSlow) { $nv += '。新規接続のリクエストが遅延しやすい状態です' } else { $nv += '。新規接続と遅延の関係はありません' }
+        if ($SP.ConnSlow) { $nv += '。新規接続のリクエストが遅延しやすい状態です' } elseif ($allNew) { $nv += '。接続が再利用されていないため、新規接続と遅延の関係は判断できません' } else { $nv += '。新規接続に偏った遅延はありません' }
         $kv.Add(@('新規接続と遅延', $nv, [bool]$SP.ConnSlow))
     }
     if (-not $SP.HasTh) {
         $kv.Add(@('スレッドごとの再接続の間隔', 'JTL にスレッド名の列が無いため、分かりません', $false))
     } elseif ($SP.IvNew.N -eq 0) {
-        $kv.Add(@('スレッドごとの再接続の間隔', ('再接続はありません（新規接続はスレッドごとに 1 回以下）／ ' + $ttlText), $false))
+        $kv.Add(@('スレッドごとの再接続の間隔', ('再接続はありません（新規接続はスレッドごとに 1 回以下）。設定: ' + $ttlText), $false))
     } else {
-        $rv = '中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒（10%: ' + (N1 ($SP.IvNew.P10 / 1000.0)) + ' 秒・90%: ' + (N1 ($SP.IvNew.P90 / 1000.0)) + ' 秒。' + (N0 $SP.IvNew.N) + ' 回）／ ' + $ttlText
-        if ($SP.Ttl -gt 0) { if ($SP.TtlMatch) { $rv += ' と一致' } else { $rv += ' とは一致しません' } }
+        $rv = '中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒（10%: ' + (N1 ($SP.IvNew.P10 / 1000.0)) + ' 秒・90%: ' + (N1 ($SP.IvNew.P90 / 1000.0)) + ' 秒。' + (N0 $SP.IvNew.N) + ' 回）。' + $ttlText
+        if ($SP.Ttl -gt 0) { if ($SP.TtlMatch) { $rv += 'と一致します' } else { $rv += 'とは一致しません' } }
         $kv.Add(@('スレッドごとの再接続の間隔', $rv, $false))
     }
     if ($SP.HasConnect -and $slow -gt 0) {
         $t2 = '遅延サンプルのうち新規接続（Connect > 0）は ' + (Pc $SP.NewSlow 1) + '（全体では ' + (Pc $SP.NewAll 1) + '）'
-        if ($SP.ConnSlow) { $t2 += 'で、新規接続のリクエストが遅延しやすい状態です。' } else { $t2 += 'で、新規接続と遅延に関係はありません。' }
+        if ($SP.ConnSlow) { $t2 += 'で、新規接続のリクエストが遅延しやすい状態です。' } elseif ($allNew) { $t2 += 'で、接続が再利用されていないため、新規接続と遅延の関係は判断できません。設定 keep_alive と、サーバ・ロードバランサの KeepAlive を確認してください。' } else { $t2 += 'で、新規接続に偏った遅延はありません。' }
         if ($SP.HasTh -and $SP.IvNew.N -ge 10 -and $SP.Ttl -gt 0) {
             $t2 += 'スレッドごとの再接続の間隔は中央値 ' + (N1 ($SP.IvNew.P50 / 1000.0)) + ' 秒で、httpclient4.time_to_live（' + (N0 $SP.Ttl) + ' ms）'
             if ($SP.TtlMatch) { $t2 += 'による接続の作り直しと一致します。' } else { $t2 += 'とは一致しません。' }
@@ -4843,39 +5018,20 @@ function Get-SpikeSummary($Rep) {
         $kv.Add(@('JMeter 側の一時停止の兆候', ($gv + '）'), $false))
         $notes.Add('スパイク中もリクエストの開始は止まっておらず（開始の最大の空白: スパイク中の中央値 ' + (N0 $SP.GapSpike) + ' ms・通常の 1 秒間 ' + (N0 $SP.GapBase) + ' ms）、JMeter（負荷をかける側）の GC などによる一時停止の兆候はありません。')
     }
-    # ---- スパイクで遅延した集計グループ・API
+    # ---- スパイクで遅延したラベル
     if ($nEv -gt 0) {
-        if ($SP.Groups.Count -ge 2) {
-            $part = @($SP.Groups | Where-Object { $_.Part -eq $true } | ForEach-Object { $_.Name })
-            $non = @($SP.Groups | Where-Object { $_.Part -eq $false } | ForEach-Object { $_.Name })
-            # 判定していないグループ（スパイク中の件数が 5 件未満。表の「スパイクでの遅延」が －）。「すべてのグループで同時」とは、
-            # 集計したすべてのグループを判定できた場合だけ書く（判定していないグループを、遅延した側にも遅延しなかった側にも数えない）
-            $und = @($SP.Groups | Where-Object { $null -eq $_.Part })
-            $undTxt = ''
-            if ($und.Count -gt 0) {
-                $undTxt = '集計グループ ' + ((@($und | ForEach-Object { $_.Name + '（スパイク中 ' + (N0 $_.SpN) + ' 件）' })) -join '・') + 'は、スパイク中の件数が少ない（5 件未満）ため、スパイクで遅延したかを判定していません。'
+        $partL = @($SP.Labels | Where-Object { $_.Part -eq $true })
+        $nonL = @($SP.Labels | Where-Object { $_.Part -eq $false })
+        if ($partL.Count -gt 0) {
+            $t3 = ('スパイクで遅延した' + $U + ': ') + ((@($partL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] + '（スパイク中の遅延の割合 ' + (Pc $_.SpRate 0) + '）' })) -join '、')
+            if ($partL.Count -gt 5) { $t3 += ' ほか ' + ($partL.Count - 5) + ' 種類' }
+            $t3 += '。'
+            if ($nonL.Count -gt 0) {
+                $t3 += ('スパイク中も遅延していない' + $U + ': ') + ((@($nonL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] })) -join '、')
+                if ($nonL.Count -gt 5) { $t3 += ' ほか ' + ($nonL.Count - 5) + ' 種類' }
+                $t3 += ('（遅延した' + $U + 'に共通の接続先・処理を確認してください）。')
             }
-            if ($part.Count -gt 0 -and $non.Count -gt 0) {
-                $notes.Add('スパイクは集計グループ ' + ($part -join '・') + (' の' + $U + 'で起きており、') + ($non -join '・') + (' の' + $U + 'では起きていません。JMeter や共通の経路（ネットワークなど）の問題であれば、すべてのグループが同時に遅くなるため、') + ($part -join '・') + ' 側（接続先のサーバ・DB など）の処理が原因の可能性が高いです。' + $undTxt)
-            } elseif ($part.Count -gt 0 -and $und.Count -eq 0) {
-                $notes.Add('スパイクは、すべての集計グループ（' + ($part -join '・') + ('）の' + $U + 'で同時に起きています。JMeter（負荷をかける側）・ネットワーク・共通の基盤（ロードバランサ・認証・共通の DB など）を確認してください。'))
-            } elseif ($part.Count -gt 0) {
-                $notes.Add('スパイクは集計グループ ' + ($part -join '・') + (' の' + $U + 'で起きています。') + $undTxt + 'そのため、すべてのグループで同時に起きたか（JMeter・ネットワーク・共通の基盤の問題か）は、この結果からは判断できません。')
-            }
-        } else {
-            $partL = @($SP.Labels | Where-Object { $_.Part -eq $true })
-            $nonL = @($SP.Labels | Where-Object { $_.Part -eq $false })
-            if ($partL.Count -gt 0) {
-                $t3 = ('スパイクで遅延した' + $U + ': ') + ((@($partL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] + '（スパイク中の遅延の割合 ' + (Pc $_.SpRate 0) + '）' })) -join '、')
-                if ($partL.Count -gt 5) { $t3 += ' ほか ' + ($partL.Count - 5) + ($U) }
-                $t3 += '。'
-                if ($nonL.Count -gt 0) {
-                    $t3 += ('スパイク中も遅延していない' + $U + ': ') + ((@($nonL | Select-Object -First 5 | ForEach-Object { $D.Labels[$_.Ix] })) -join '、')
-                    if ($nonL.Count -gt 5) { $t3 += ' ほか ' + ($nonL.Count - 5) + ($U) }
-                    $t3 += ('（遅延した' + $U + 'に共通の接続先・処理を確認してください）。')
-                }
-                $notes.Add($t3)
-            }
+            $notes.Add($t3)
         }
     }
     # ---- 集計の粒度による見え方（summariser・HTML レポート・1 分ごとの監視）
@@ -4897,7 +5053,11 @@ function Build-SpikeSheet($book, $Rep) {
     $A = $Rep.A; $D = $Rep.D; $SP = $A.Spike
     $last = 18
     $desc = '応答時間の遅いリクエスト（遅延サンプル）が短い時間に集中する「スパイク」を 1 秒単位で検出し、その周期（間隔・毎分の何秒目か）と、遅延の内訳（接続・処理待ち・受信）・新規接続との関係・JMeter（負荷をかける側）の一時停止の兆候から、原因を切り分ける手掛かりを示します。'
-    if (-not $A.Empty) { $desc += '時系列シート（' + $A.BucketSec + ' 秒ごと）・JMeter の HTML レポート・監視の 1 分ごとの集計では平均に埋もれる、短い遅延の繰り返しを確認できます。' }
+    if (-not $A.Empty) {
+        # 時系列シートも 1 秒ごとの場合は、平均に埋もれる例に挙げない
+        $coarse = if ($A.BucketSec -gt 1) { '時系列シート（' + $A.BucketSec + ' 秒ごと）・' } else { '' }
+        $desc += $coarse + 'JMeter の HTML レポート・監視の 1 分ごとの集計では平均に埋もれる、短い遅延の繰り返しを確認できます。'
+    }
     $r = Sheet-Header $sh '周期・スパイク分析（1 秒単位の遅延の集中・周期・原因の切り分け）' $Rep.TitleLine $desc $last
     SetWs $sh 2 @(10, 26, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 9.5, 10, 30)
     if ($A.Empty) { [void](Note $sh $r 'データがありません。' $last); Add-Toc $sh 'リクエストの記録が無いため、データはありません'; return }
@@ -4928,9 +5088,9 @@ function Build-SpikeSheet($book, $Rep) {
     $k = 1
     foreach ($t0 in $SUM.Notes) { SetM $sh $r 2 $r $last ([string]$k + '. ' + $t0) 'n.wrap.top'; $r++; $k++ }
     $r++
-    # ---- API 別
-    $r = H2 $sh $r ($U + ' 別の遅延サンプル（遅延と通常の平均の差の内訳・新規接続・スパイク中とスパイク外の遅延の割合）') $last ($U + ' 別の遅延サンプル')
-    Add-Toc $sh ($U + ' 別の遅延サンプル（基準・件数・遅延と通常の差の内訳・新規接続・スパイク中の割合）')
+    # ---- ラベル別
+    $r = H2 $sh $r ($U + '別の遅延サンプル（遅延と通常の平均の差の内訳・新規接続・スパイク中とスパイク外の遅延の割合）') $last ($U + '別の遅延サンプル')
+    Add-Toc $sh ($U + '別の遅延サンプル（基準・件数・遅延と通常の差の内訳・新規接続・スパイク中の割合）')
     $byIx = @{}
     foreach ($row in $SP.Labels) { $byIx[[int]$row.Ix] = $row }
     $rows = New-Object System.Collections.Generic.List[object]
@@ -4959,20 +5119,6 @@ function Build-SpikeSheet($book, $Rep) {
     if (-not $A.Sec.SecLab) { $nt += ($U + ' と秒の組み合わせが多いため、スパイク中・スパイク外の割合は省略しています。') }
     $r = Note $sh ($r - 1) $nt $last
     $r++
-    # ---- 集計グループ別（perf 構成で 2 つ以上ある場合）
-    if ($SP.Groups.Count -ge 2) {
-        $r = H2 $sh $r '集計グループ別の遅延（スパイク中とスパイク外）' $last
-        Add-Toc $sh '集計グループ別の遅延（スパイク中とスパイク外）'
-        $rows = New-Object System.Collections.Generic.List[object]
-        foreach ($g in $SP.Groups) {
-            $pt = '－（件数不足）'
-            if ($g.Part -eq $true) { $pt = Cv 'あり' 'wb' } elseif ($g.Part -eq $false) { $pt = 'なし' }
-            $rows.Add(@($g.Name, $g.Labels.Count, $g.N, $g.Slow, $g.SpN, $g.SpRate, $g.OutRate, $pt, ($g.Labels -join '、')))
-        }
-        $tb = Write-Table $sh $r 2 @((Col 'グループ' '' 'c'), (Col ($U + 'の数') 'int'), (Col '件数' 'int'), (Col '遅延件数' 'int'), (Col 'スパイク中の件数' 'int' '' 1 $true), (Col 'スパイク中の遅延の割合' 'pct' '' 1 $true),
-            (Col 'スパイク外の遅延の割合' 'pct' '' 1 $true), (Col 'スパイクでの遅延' '' 'c' 1 $true), (Col ($U + '（ラベル）') '' '' 9 $true)) $rows
-        $r = $tb.NextRow
-    }
     # ---- スパイクの一覧
     if ($nEv -gt 0) {
         $maxEv = 200
@@ -4980,18 +5126,12 @@ function Build-SpikeSheet($book, $Rep) {
         if ($nEv -gt $maxEv) { $ttl = '先頭の ' + $maxEv + ' 回' }
         $r = H2 $sh $r ('スパイクの一覧（発生順。' + $ttl + '）') $last 'スパイクの一覧'
         Add-Toc $sh ('スパイクの一覧（時刻・間隔・遅延・開始の空白・主な' + $U + '）')
-        $hasPh = [bool]($Rep.IsPerf -and $Rep.Windows -and $Rep.Windows.Count -gt 0)
         $rows = New-Object System.Collections.Generic.List[object]
         $no = 1
         foreach ($ev in $SP.Events) {
             if ($no -gt $maxEv) { break }
             $vals = New-Object System.Collections.Generic.List[object]
             $vals.Add($no); $vals.Add((FromEpoch $ev.PeakMs)); $vals.Add($ev.Dur); $vals.Add($ev.Gap); $vals.Add($ev.Som)
-            if ($hasPh) {
-                $ph = ''
-                foreach ($w in $Rep.Windows) { if ($ev.PeakMs -ge $w.StartMs -and $ev.PeakMs -lt $w.EndMs) { $ph = 'S' + $w.Stage + ' ' + $w.Phase } }
-                $vals.Add($ph)
-            }
             $rt = $null
             if ($ev.N -gt 0) { $rt = $ev.Slow / [double]$ev.N }
             $vals.Add($ev.N); $vals.Add($ev.Slow); $vals.Add($rt); $vals.Add($ev.SlowAvg); $vals.Add($ev.Max)
@@ -5002,19 +5142,16 @@ function Build-SpikeSheet($book, $Rep) {
             if ($ev.Stall) { $vals.Add((Cv '●' 'wb')) } else { $vals.Add('') }
             $tops = @($ev.Top | ForEach-Object { $D.Labels[$_[0]] + '（' + (N0 $_[1]) + '）' })
             $tx = $tops -join '、'
-            if ($ev.NLab -gt $tops.Count) { $tx += ' ほか ' + ($ev.NLab - $tops.Count) + (' ' + $U) }
+            if ($ev.NLab -gt $tops.Count) { $tx += ' ほか ' + ($ev.NLab - $tops.Count) + ' 種類' }
             $vals.Add($tx)
             $rows.Add($vals.ToArray())
             $no++
         }
         $cols = New-Object System.Collections.Generic.List[object]
         foreach ($x in @((Col 'No' 'int' 'c'), (Col '発生時刻' 'dt' 'c'), (Col '継続(秒)' 'int'), (Col '前回からの間隔(秒)' 'int' '' 1 $true), (Col '毎分の秒' 'int' 'c'))) { $cols.Add($x) }
-        if ($hasPh) { $cols.Add((Col '区間' '' 'c')) }
         foreach ($x in @((Col '件数' 'int'), (Col '遅延件数' 'int'), (Col '遅延の割合' 'pct'), (Col '遅延の平均(ms)' 'd1'), (Col '最大(ms)' 'int'), (Col '平均Connect(ms)' 'd1' '' 1 $true),
                 (Col '平均処理待ち(ms)' 'd1' '' 1 $true), (Col '新規接続の割合' 'pct1' '' 1 $true), (Col '開始の最大の空白(ms)' 'int' '' 1 $true), (Col '開始の停止' '' 'c'))) { $cols.Add($x) }
-        $span = 1
-        if (-not $hasPh) { $span = 2 }
-        $cols.Add((Col ('主な' + $U + '（遅延件数）') '' '' $span $true))
+        $cols.Add((Col ('主な' + $U + '（遅延件数）') '' '' 2 $true))
         $tb = Write-Table $sh $r 2 $cols $rows
         $r = $tb.NextRow
         $r = Note $sh ($r - 1) ('発生時刻 = スパイクの山（遅延サンプルが最も多い 1 秒）の開始の時刻。件数・遅延件数・遅延の割合 = スパイクの最初～最後の秒に開始したリクエスト。遅延の平均・平均Connect・平均処理待ち・新規接続の割合 = そのうちの遅延サンプル。開始の最大の空白 = スパイクの 1 秒前～1 秒後に、連続して開始した 2 つのリクエストの間隔の最大（送信元ごと）。開始の停止 ● = 開始の最大の空白が 300 ms 以上かつ通常の秒の 4 倍以上（JMeter 側の一時停止の兆候）。') $last
@@ -5127,13 +5264,13 @@ function Build-Distribution($book, $Rep) {
     $r = Sheet-Header $sh '応答時間の分布（パーセンタイル・度数分布・Apdex）' $Rep.TitleLine ('集計単位は' + $U + 'です。最初の表は成功と失敗の両方を含みます。基準（' + (Format-Limit $lim) + ' ms）以内に成功した件数は、次の表で確認できます。') $last
     SetWs $sh 2 @(5, 34, 9, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 9.5, 10, 9, 9)
     if ($A.Empty) { [void](Note $sh $r 'データがありません。' $last); Add-Toc $sh 'リクエストの記録が無いため、データはありません'; return }
-    Add-Toc $sh ($U + ' 別のパーセンタイル・ばらつき・基準以内の割合（失敗を含む）')
+    Add-Toc $sh ($U + '別のパーセンタイル・ばらつき・基準以内の割合（失敗を含む）')
     Add-Toc $sh '基準内で成功した割合と件数'
     Add-Toc $sh '応答時間の度数分布（グラフ）'
     Add-Toc $sh 'Apdex の内訳'
     $labels = Sort-Labels $A
     # ---- パーセンタイル
-    $r = H2 $sh $r ('パーセンタイル（' + $U + ' 別）') $last
+    $r = H2 $sh $r ('パーセンタイル（' + $U + '別）') $last
     $rows = New-Object System.Collections.Generic.List[object]
     $no = 1
     foreach ($s in $labels) {
@@ -5178,8 +5315,8 @@ function Build-Distribution($book, $Rep) {
     Add-Chart $sh 8 ($tb.HeaderRow) 16 ($tb.HeaderRow + 15) @{ Type = 'col'; Title = '応答時間の度数分布（件数）'; CatRef = (ARef $sh $tb.FirstRow 2 $tb.LastRow 2); Cats = $names; YFmt = '#,##0'
         Series = @(@{ Name = '件数'; Ref = (ARef $sh $tb.FirstRow 4 $tb.LastRow 4); Values = $vals.ToArray(); Color = $script:CAccent }) }
     $r = [Math]::Max($tb.NextRow, $tb.HeaderRow + 17)
-    # ---- 度数分布（API 別・割合）
-    $r = H2 $sh $r ('度数分布（' + $U + ' 別・各' + $U + 'の件数に対する割合）') $last
+    # ---- 度数分布（ラベル別・割合）
+    $r = H2 $sh $r ('度数分布（' + $U + '別・各' + $U + 'の件数に対する割合）') $last
     $cols = New-Object System.Collections.Generic.List[object]
     $cols.Add((Col ($U + '（ラベル）') '' '' 2 $true))
     foreach ($nm in $names) { $cols.Add((Col $nm 'pct1' '' 1 $false '応答時間の範囲ごとの列')) }
@@ -5196,7 +5333,7 @@ function Build-Distribution($book, $Rep) {
     $tb = Write-Table $sh $r 2 $cols $rows
     $r = $tb.NextRow
     # ---- Apdex
-    $r = H2 $sh $r (('Apdex（' + $U + ' 別。満足 = ') + $D.ApdexT + ' ms 以下・許容 = ' + $D.ApdexF + ' ms 以下・不満 = それより遅い、またはエラー）') $last ('Apdex（' + $U + ' 別）')
+    $r = H2 $sh $r (('Apdex（' + $U + '別。満足 = ') + (Format-Limit $D.ApdexT) + ' ms 以下・許容 = ' + (Format-Limit $D.ApdexF) + ' ms 以下・不満 = それより遅い、またはエラー）') $last ('Apdex（' + $U + '別）')
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($s in $labels) {
         if ($s.N -le 0) { continue }
@@ -5235,22 +5372,24 @@ function Build-Errors($book, $Rep) {
     for ($c = 2; $c -le $last; $c++) { SetW $sh $c 9 }
     if ($A.Empty) { [void](Note $sh $r 'データがありません。' $last); Add-Toc $sh 'リクエストの記録が無いため、データはありません'; return }
     if ($T.Err -eq 0) {
-        $r = Note $sh $r ('エラーはありませんでした（全 ' + (N0 $T.N) + ' 件が成功）。') $last 'n.nvb'
+        $r = Note $sh $r ('エラーはありませんでした（' + (N0 $T.N) + ' 件すべてが成功）。') $last 'n.nvb'
         $r++
         Add-Toc $sh 'エラーの有無（0 件）'
     } else {
         $r = Note $sh $r ('エラーは ' + (N0 $T.Err) + ' 件（エラー率 ' + (Pc $T.ErrRate) + '）・' + $D.Errors.Count + ' 種類です。') $last 'n.wb'
         $r++
-        Add-Toc $sh ('エラーの種類別・' + $U + ' 別の件数')
+        Add-Toc $sh ('エラーの種類別・' + $U + '別の件数')
         # ---- 種類別
-        $r = H2 $sh $r 'エラーの種類別（件数の多い順）' $last
+        $maxKinds = 100
+        $top = if ($D.Errors.Count -gt $maxKinds) { '・上位 ' + $maxKinds + ' 種類' } else { '' }
+        $r = H2 $sh $r ('エラーの種類別（件数の多い順' + $top + '）') $last 'エラーの種類別（件数の多い順）'
         $groups = @($D.Errors.Values | Sort-Object { - $_.Count })
         $rows = New-Object System.Collections.Generic.List[object]
         $no = 1
-        foreach ($g in ($groups | Select-Object -First 100)) {
+        foreach ($g in ($groups | Select-Object -First $maxKinds)) {
             $by = New-Object System.Collections.Generic.List[string]
             foreach ($kv in (@($g.ByLabel.GetEnumerator()) | Sort-Object { - $_.Value } | Select-Object -First 3)) { $by.Add($D.Labels[$kv.Key] + '（' + (N0 $kv.Value) + '）') }
-            if ($g.ByLabel.Count -gt 3) { $by.Add('ほか ' + ($g.ByLabel.Count - 3) + (' ' + $U)) }
+            if ($g.ByLabel.Count -gt 3) { $by.Add('ほか ' + ($g.ByLabel.Count - 3) + ' 種類の' + $U) }
             $cm = $g.Code
             if ($g.Msg -and $g.Msg -ne $g.Code) { $cm = ($g.Code + ' ' + $g.Msg).Trim() }
             $rows.Add(@($no, $script:ErrClasses[$g.Cls], $cm, $g.Fm, (Cv $g.Count 'w'), ($g.Count / [double]$T.Err), ($by -join "`n"), (FromEpoch $g.First), (FromEpoch $g.Last)))
@@ -5259,8 +5398,8 @@ function Build-Errors($book, $Rep) {
         $tb = Write-Table $sh $r 2 @((Col 'No' 'int' 'c'), (Col '分類' '' '' 2 $true), (Col '応答コード・メッセージ' '' '' 2 $true), (Col '検証メッセージ・詳細' '' '' 4 $true), (Col '件数' 'int'),
             (Col 'エラー中の割合' 'pct'), (Col ('発生した' + $U + '（件数）') '' '' 2 $true), (Col '最初の発生' 'dt' 'c' 2), (Col '最後の発生' 'dt' 'c' 2)) $rows
         $r = $tb.NextRow
-        # ---- API 別・分類別
-        $r = H2 $sh $r ($U + ' 別のエラー件数（分類別）') $last
+        # ---- ラベル別・分類別
+        $r = H2 $sh $r ($U + '別のエラー件数（分類別）') $last
         $present = New-Object System.Collections.Generic.List[string]
         foreach ($cls in $script:ErrClasses.Keys) { foreach ($g in $D.Errors.Values) { if ($g.Cls -eq $cls) { $present.Add($cls); break } } }
         $cols = New-Object System.Collections.Generic.List[object]
@@ -5282,7 +5421,7 @@ function Build-Errors($book, $Rep) {
         $r = $tb.NextRow
     }
     # ---- 応答コードの内訳
-    $r = H2 $sh $r ('応答コード（HTTP ステータス）の内訳（' + $U + ' 別）') $last
+    $r = H2 $sh $r ('応答コード（HTTP ステータス）の内訳（' + $U + '別）') $last
     Add-Toc $sh '応答コードの内訳'
     $codes = @($D.Codes.GetEnumerator() | Sort-Object { - $_.Value } | Select-Object -First 10 | ForEach-Object { $_.Key })
     $cols = New-Object System.Collections.Generic.List[object]
@@ -5351,14 +5490,12 @@ function Build-LogSheet($book, $Rep) {
     $sh = New-Sheet $book 'ログ分析'
     $log = $Rep.Log
     $last = 18
-    # 説明文・目次には、このログから実際に抜き出した内容だけを挙げる（summariser・PERF ログは、ログにある場合だけ）
+    # 説明文・目次には、このログから実際に抜き出した内容だけを挙げる（summariser は、ログにある場合だけ）
     $hasSumm = [bool]($log -and $log.Summ.Count -gt 0)
-    $hasPerf = [bool]($log -and $log.Perf.Count -gt 0)
     $desc = 'JMeter の実行ログ（jmeter.log）を分析するシートです。'
     if ($log) {
         $desc = 'JMeter の実行ログから、実行環境・ログレベル別の件数・警告とエラー'
         if ($hasSumm) { $desc += '・定期集計（summariser）' }
-        if ($hasPerf) { $desc += '・perf 構成の PERF ログ' }
         $desc += 'を抜き出したものです。WARN / ERROR は同じ種類のメッセージ（数字の違いは同じとみなす）をまとめ、件数・最初と最後の時刻・意味と影響を示します。'
     }
     $r = Sheet-Header $sh 'JMeter ログの分析（jmeter.log）' $Rep.TitleLine $desc $last
@@ -5369,7 +5506,6 @@ function Build-LogSheet($book, $Rep) {
     $mem = ''
     if ($log.MaxMem) {
         $mem = (N0 ($log.MaxMem / 1048576)) + ' MB'
-        if ($Rep.MergedSources -and $Rep.MergedSources.Count -gt 1) { $mem += '（複数サーバ合算）' }
     }
     $period = ''
     if ($log.First) { $period = $log.First.ToString('yyyy/MM/dd HH:mm:ss', $script:Inv) + ' ～ ' + $log.Last.ToString('yyyy/MM/dd HH:mm:ss', $script:Inv) }
@@ -5432,21 +5568,6 @@ function Build-LogSheet($book, $Rep) {
         $r = $tb.NextRow
         [void](Note $sh ($r - 1) ('summariser の値は JMeter が区間ごとに数えた参考値です（応答時間は整数に丸められています）。動作中 = その時点で動いていたスレッド数、開始済み / 終了済み = 起動・終了したスレッドの累計。' +
                 'summariser は時刻の区切り（summariser.interval の秒ごと。既定 30 秒 = 毎分 0 秒・30 秒）に合わせて出力するため、毎分同じ秒に起きる短い遅延は、1 行おきの最大(ms)・平均(ms) が大きくなる形で現れます（summariser は集計して表示するだけで、遅延の原因ではありません。1 秒単位の分析は「周期・スパイク分析」シート）。') $last)
-        $r++
-    }
-    if ($hasPerf) {
-        $r = H2 $sh $r 'PERF のログ（perf 構成: 区間の切り替え・評価区間の判定結果・入力の警告）' $last
-        Add-Toc $sh 'PERF ログ'
-        Add-Item $sh '文章' 'PERF のログの行' '' $r 2
-        $k = 0
-        foreach ($line in $log.Perf) {
-            if ($k -ge 400) { SetM $sh $r 2 $r $last ('…ほか ' + ($log.Perf.Count - 400) + ' 行（jmeter.log を参照）') 'note'; $r++; break }
-            $st2 = 'n.s9'
-            if ($line -match '\[入力エラー\]|\bNG\b') { $st2 = 'n.s9.w' }
-            SetM $sh $r 2 $r $last $line $st2
-            $r++
-            $k++
-        }
         $r++
     }
     if ($log.TestEnd) { $r = H2 $sh $r 'テスト終了のログ（JMX の「テスト終了処理」）' $last; [void](Note $sh $r $log.TestEnd $last 'n'); Add-Toc $sh 'テスト終了のログ'; Add-Item $sh '文章' 'テスト終了のログの行' '' $r 2 }
@@ -5532,15 +5653,15 @@ function Build-InfoSheet($book, $Rep) {
     $o = $Rep.Opt
     $apSrc = $Rep.ApdexSource
     $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('エラー率の基準', ('全体と' + $U + 'の種類別で、それぞれ ' + $o.ErrLimit + '% 以下。超過すると不合格。基準内でも失敗があれば警告。'), '-ErrorRateLimit 1.0'))
+    $rows.Add(@('エラー率の基準', ('全体と' + $U + 'の種類別の両方で ' + $o.ErrLimit + '% 以下（超えると不合格。基準内でも失敗があれば警告）'), '-ErrorRateLimit 1.0'))
     $rows.Add(@('判定に使う応答時間のパーセンタイル', ([string]$o.Pct + '%tile'), '-Percentile 90（50 / 90 / 95 / 99）'))
-    $rows.Add(@('応答時間の基準', ('≦ ' + (Format-Limit $o.RtLimit) + (' ms（' + $U + 'ごと。超えると不合格、基準の 80% を超えると注意）')), '-ResponseTimeLimit 3000'))
-    $rows.Add(@('Apdex のしきい値', ('満足 ' + $Rep.D.ApdexT + ' ms 以下・許容 ' + $Rep.D.ApdexF + ' ms 以下（' + $apSrc + '）'), '-ApdexSatisfied / -ApdexTolerated'))
+    $rows.Add(@('応答時間の基準', ($U + 'ごとに ' + (Format-Limit $o.RtLimit) + ' ms 以下（超えると不合格、基準の 80% を超えると注意）'), '-ResponseTimeLimit 3000'))
+    $rows.Add(@('Apdex のしきい値', ('満足 ' + (Format-Limit $Rep.D.ApdexT) + ' ms 以下・許容 ' + (Format-Limit $Rep.D.ApdexF) + ' ms 以下（' + $apSrc + '）'), '-ApdexSatisfied / -ApdexTolerated'))
     $isAuto = '（自動）'
     if ($o.Interval -gt 0) { $isAuto = '（指定）' }
     $rows.Add(@('時系列の集計の間隔', ([string]$Rep.A.BucketSec + ' 秒' + $isAuto), '-Interval 秒'))
     $rows.Add(@('前半・後半の比較（安定性）', '平均応答時間が 20% 以上（かつ 30 ms 以上）増えると警告', '（固定）'))
-    $rows.Add(@('ばらつき・突出', ('30 件以上の' + $U + 'が対象です。第 99 パーセンタイルが 500 ms 以上かつ中央値の 5 倍以上なら「ばらつき」、それ以外で最大が 3,000 ms 以上かつ第 90 パーセンタイルの 10 倍以上なら「突出」に注意します。比較元が 0 ms の倍率は算出しません。'), '（固定）'))
+    $rows.Add(@('ばらつき・突出', ('30 件以上の' + $U + 'が対象です。第 99 パーセンタイルが 500 ms 以上かつ中央値の 5 倍以上なら「ばらつき」、それ以外で最大が 3,000 ms 以上かつ第 90 パーセンタイルの 10 倍以上なら「突出」として注意します。比較元が 0 ms の場合、倍率は算出しません。'), '（固定）'))
     $slowRule = '自動: リクエストごとに、応答時間が中央値の 2 倍以上 かつ 中央値 + 200 ms 以上'
     if ([int]$o.SlowMs -gt 0) { $slowRule = '指定: 応答時間が ' + (N0 $o.SlowMs) + ' ms 以上（すべてのリクエスト）' }
     $rows.Add(@('遅延サンプル（周期・スパイク分析）', $slowRule, '-SlowThreshold ms（0 = 自動）'))
@@ -5728,7 +5849,7 @@ function Complete-ReportBook($ctx) {
     $summInt = Get-SummariserInterval $props
     $gran = 60000.0; $granSrc = 'JMeter の既定値'
     if ($props.ContainsKey('jmeter.reportgenerator.overall_granularity')) { $pv0 = ParseD $props['jmeter.reportgenerator.overall_granularity']; if ($null -ne $pv0 -and $pv0 -gt 0) { $gran = $pv0; $granSrc = 'プロパティの値' } }
-    $opt = @{ Pct = $Percentile; RtLimit = $ResponseTimeLimit; ErrLimit = $ErrorRateLimit; Interval = $Interval; Plan = $null; EvalWindows = $null; IsPerf = $false
+    $opt = @{ Pct = $Percentile; RtLimit = $ResponseTimeLimit; ErrLimit = $ErrorRateLimit; Interval = $Interval
         SlowMs = $SlowThreshold; Ttl = $ttl; TtlSrc = $ttlSrc; SummInt = $summInt; Gran = $gran; GranSrc = $granSrc }
     $A = Get-Analysis $D $opt
     $AReq = $A
@@ -5763,12 +5884,19 @@ function Complete-ReportBook($ctx) {
         } else {
             Add-CountCheck $checks '実行情報' 'リクエスト' $req $runInfo['req_total'] $runInfo['req_ng'] 'run_info.txt の req_total と req_ng を使います。'
             if ($screen -or $runInfo['tx_total'] -gt 0 -or $runInfo['tx_ng'] -gt 0) {
-                Add-CountCheck $checks '実行情報' '画面操作' $tx $runInfo['tx_total'] $runInfo['tx_ng'] 'run_info.txt の tx_total と tx_ng を使います。'
+                $txNg = $runInfo['tx_ng']
+                $txNote = 'run_info.txt の tx_total と tx_ng を使います。'
+                # 以前の版の JMX は、JMeter が成功と記録した途中終了の画面操作を tx_ng に数えていない
+                if ($DAll.Restored -gt 0 -and [string]$txNg -match '^[0-9]{1,15}$' -and [long]$txNg + $DAll.Restored -eq $tx.Err) {
+                    $txNg = [string]$tx.Err
+                    $txNote += 'tx_ng（' + $runInfo['tx_ng'] + ' 件）に、JMeter が成功と記録した途中終了の画面操作 ' + (N0 $DAll.Restored) + ' 件を加えています。'
+                }
+                Add-CountCheck $checks '実行情報' '画面操作' $tx $runInfo['tx_total'] $txNg $txNote
             }
         }
     }
     # ---- 問題点・総合判定
-    $fctx = @{ Opt = $opt; IsPerf = $false; PerfRows = $null; HasSummary = $false; RunId = $inp.RunId; Tol = 5.0; Plan = $null; Log = $log; Checks = $checks; Windows = $null
+    $fctx = @{ Opt = $opt; RunId = $inp.RunId; Log = $log; Checks = $checks
         Screen = $screen; AReq = $AReq; DReq = $ctx.DReq; ASub = $ASub; RunInfo = $runInfo; ReadWarnings = $ctx.ReadWarnings }
     Get-Findings $A $D $fctx
     $verdict = Get-Verdict $A
@@ -5861,9 +5989,9 @@ function Complete-ReportBook($ctx) {
     $ov.Add(@('接続先', $target)); $ov.Add(@('集計データ', ($D.Source + '（' + $D.Format + '）')))
     $ov.Add(@('結果フォルダ', $inp.Dir))
     $Rep = @{ A = $A; D = $D; AReq = $AReq; DReq = $ctx.DReq; ASub = $ASub; DSub = $ctx.DSub; DAll = $DAll; Screen = $screen; RunInfo = $runInfo
-        Opt = $opt; Log = $log; Inp = $inp; Verdict = $verdict; IsPerf = $false; PerfRows = (New-Object System.Collections.Generic.List[object]); HasSummary = $false; Windows = $null
-        Plan = $null; Minutely = $null; Cmds = $null; Checks = $checks; RunId = $inp.RunId; Tol = 5.0; TitleLine = $titleLine; Overview = $ov; ErrDetails = $errDetails
-        PerfNg = @{}; ApdexSource = $apSrc; MergedSources = $null; Toc = New-Object System.Collections.Generic.List[object]
+        Opt = $opt; Log = $log; Inp = $inp; Verdict = $verdict;
+        Checks = $checks; RunId = $inp.RunId; TitleLine = $titleLine; Overview = $ov; ErrDetails = $errDetails
+        ApdexSource = $apSrc; Toc = New-Object System.Collections.Generic.List[object]
         Unit = $(if ($screen) { '画面操作' } else { 'リクエスト' }) }
     $Rep.Criteria = Get-Criteria $Rep
     $Rep.Points = Get-Points $Rep
@@ -5955,15 +6083,15 @@ function Complete-ReportBook($ctx) {
 
 # ============================================================================= 出力項目一覧（レポートに実際に出力した項目の一覧と説明）
 # レポートの作成時に、各シートが書き込んだ項目（Write-Table の列・KV の項目名・主要指標・グラフ・判定項目など。Add-Item の記録）
-# から作る。この結果に無い表・列（perf 構成だけの表・エラーが無い場合の表など）は一覧に載らない。
+# から作る。この結果に無い表・列（エラーが無い場合の表など）は一覧に載らない。
 # 項目の説明: @(シート, 表, 項目名（配列で複数可）, 単位, 説明（意味・算出方法）, 見方・目安, 注意点)
 #   表は、出力項目一覧での表の名前（Set-Sec の $key。省略時は見出し）の先頭と一致するもの。* はすべての表
 #   探す順: シート・表 → シート・* → *・表 → *・*。{P} などは、このレポートの作成に使った値に置き換える（Get-ItemVars）
 $script:ItemDescs = @(
     # ---- 共通（どのシートでも同じ意味の列）
     @('*', '*', 'No', '－', '表の行の番号（並び順の番号）です。', '', ''),
-    @('*', '*', '画面操作（ラベル）', '－', '画面操作の名前（JMeter の Transaction Controller の名前。S01_画面ID_画面名_操作。JTL の label 列）です。画面操作ごとの集計の単位です。', 'ラベルの文字コード順（S01・S02… の順 = 画面一覧の順）に並べています。', ''),
-    @('*', '*', 'リクエスト（ラベル）', '－', 'JMeter のラベル（HTTP リクエストなどのサンプラーの名前。JTL の label 列）です。ラベルごとの集計の単位です。', 'ラベルの文字コード順に並べています。', '同じ名前のサンプラーが複数あると、1 つの ラベル としてまとめて集計します。'),
+    @('*', '*', '画面操作（ラベル）', '－', '画面操作の名前（JMeter の Transaction Controller の名前。S01_画面ID_画面名_操作。JTL の label 列）です。画面操作ごとの集計の単位です。', 'ラベルの名前順（S01・S02… の順 = 画面一覧の順）に並べています。', ''),
+    @('*', '*', 'リクエスト（ラベル）', '－', 'JMeter のラベル（HTTP リクエストなどのサンプラーの名前。JTL の label 列）です。ラベルごとの集計の単位です。', 'ラベルの名前順（S01-1・S01-2… の順）に並べています。', '同じ名前のサンプラーが複数あると、1 つのラベルとしてまとめて集計します。'),
     @('*', '*', '件数', '件', 'その行の対象（ラベル・区間など）のリクエストの件数（JTL の行数）です。', '件数が 30 件未満の統計値（特にパーセンタイル）は参考値として扱います。', ''),
     @('*', '*', 'エラー', '件', '失敗したリクエスト（JTL の success 列が false）の件数です。HTTP エラー・検証（アサーション）の失敗・タイムアウト・接続エラーを含みます。', '1 件以上の値は警告色で表示します。種類と原因はエラー分析シートで確認します。', ''),
     @('*', '*', 'エラー率', '%', 'エラーの件数 ÷ 件数です。', 'このレポートの基準は {ERR}% 以下です（超えると不合格。エラーが 1 件でもあれば要確認）。', '件数が少ないと、1 件のエラーでも率が大きくなります。'),
@@ -5979,7 +6107,7 @@ $script:ItemDescs = @(
     @('*', '*', '平均Latency(ms)', 'ms', '送信を始めてから応答の最初の 1 バイトを受け取るまで（接続の確立を含む）の時間の平均です（JTL の Latency 列）。', '応答時間の大半が Latency なら、サーバ側の処理（AP・DB・外部連携）が主な要因です。', 'JTL に Latency 列が無い場合は「-」です。'),
     @('*', '*', '平均Connect(ms)', 'ms', 'TCP の接続（https は TLS のハンドシェイクを含む）の確立にかかった時間の平均です（JTL の Connect 列）。接続を再利用（KeepAlive）したリクエストは 0 です。', '平均 50 ms 以上かつ応答時間の 20% 以上の場合は問題点（注意）に挙げます（KeepAlive・TLS・ロードバランサを確認）。', 'JTL に Connect 列が無い場合は「-」です。'),
     @('*', '*', 'Apdex', '0～1', '（満足の件数 + 許容の件数 ÷ 2）÷ 件数です。満足 = 成功かつ {T} ms 以下、許容 = 成功かつ {T} ms を超え {F} ms 以下、不満 = {F} ms を超える、またはエラー。', '0.94 以上 = 非常に良い / 0.85 以上 = 良い / 0.70 以上 = 普通 / 0.50 以上 = 悪い / 0.50 未満 = 許容できない。0.85 未満は警告色です。', '画面操作の既定は応答時間の基準の 1/3（切り捨て）と基準値、リクエストは 500 / 1,500 ms（プロパティを優先）。-ApdexSatisfied / -ApdexTolerated で変更できます。'),
-    @('*', '*', '判定', 'OK / 注意 / NG', 'ラベルごとの判定です。NG = エラー率が基準（{ERR}%）を超える、または {P}%tile が基準（{RT} ms）を超える。注意 = エラーあり・{P}%tile が基準の 80%（{RT80} ms）を超える・ばらつき大・Apdex 0.85 未満。', 'NG・注意の理由は、ラベル別統計シートのコメントで確認します。', ''),
+    @('*', '*', '判定', 'OK / 注意 / NG', 'ラベルごとの判定です。NG = エラー率が基準（{ERR}%）を超える、または {P}%tile が基準（{RT} ms）を超える。注意 = エラーあり・{P}%tile が基準の 80%（{RT80} ms）を超える・ばらつき大・Apdex 0.85 未満。', 'NG・注意の理由は、画面別統計・リクエスト別統計シートのコメントで確認します。', ''),
     @('*', '*', '区分', '－', 'ラベルの区分です。HTTP（URL がある = HTTP リクエスト）/ HTTP 以外（URL が無いサンプル = JSR223 サンプラー・Debug Sampler など）。', '', ''),
     @('*', '*', 'スレッドグループ', '－', 'JTL のスレッド名（threadName）からスレッド番号（末尾の「1-1」など）を除いた名前です。', '', ''),
     @('*', '*', '秒', '秒', '区間の長さです。', '', ''),
@@ -5990,7 +6118,7 @@ $script:ItemDescs = @(
     @('*', '*', '説明', '－', 'その行の意味・補足です。', '', ''),
     @('*', '*', '実行したホスト', '－', 'JMeter を実行したマシン（jmeter.log の IP / Name と os.name）です。', '', ''),
     @('*', '*', @('画面操作ごとの列', 'リクエストごとの列'), '－', '画面操作・リクエストごとの値の列です（列名はラベル）。', '', ''),
-    @('*', '*', '全体', '－', '全ラベル をまとめた値の行です。', '', ''),
+    @('*', '*', '全体', '－', '全ラベルをまとめた値の行です。', '', ''),
     @('*', '*', '全体（合計）', '－', 'この表の全ラベルをまとめた値です。HTML レポートの Total との照合範囲は「試験情報」で確認できます。', '', ''),
     # ---- サマリー
     @('サマリー', '*', '総合判定', '合格 / 要確認 / 不合格', '問題点の重要度から決まる試験結果の結論です。重大が 1 件以上 → 不合格、警告が 1 件以上 → 要確認、それ以外 → 合格。', '不合格・要確認の場合は、「判定基準と結果」の NG と「問題点・リスクと推奨対応」の重大・警告を確認します。', '注意・情報の問題点は総合判定に影響しません。'),
@@ -6003,7 +6131,7 @@ $script:ItemDescs = @(
     @('サマリー', '*', '終了日時', '日時', '最後のリクエストの終了時刻（timeStamp + elapsed の最大値）です。', '', ''),
     @('サマリー', '*', '実行時間', '時間', '終了日時 − 開始日時です。', '', ''),
     @('サマリー', '*', '同時に動いた最大スレッド数', 'スレッド', 'JTL の allThreads 列の最大値です。', '計画したスレッド数（THREADS）に達しているかを確認します。', 'allThreads 列が無い場合は「-」です。'),
-    @('サマリー', '*', '画面操作の総数', '件', '集計した画面操作（Transaction Controller の行）の件数です。主要指標では成功・エラーの内訳も表示します（画面操作のリクエストのどれかが失敗すると、その画面操作はエラー）。', '', ''),
+    @('サマリー', '*', '画面操作の総数', '件', '集計した画面操作（Transaction Controller の行）の件数です。主要指標では成功・エラーの内訳も表示します（画面操作のリクエストのどれかが失敗すると、その画面操作はエラー）。', '', 'JTL の success が true でも、応答メッセージの失敗件数（number of failing samples）が 1 以上ならエラーとして数えます。途中で次の反復へ移ると、JMeter は最後のリクエストの成否だけを success に書くためです。'),
     @('サマリー', '*', '総リクエスト数', '件', '集計したリクエストの件数（JTL の行数。1 行 = 1 リクエスト）です。主要指標では成功・エラーの内訳も表示します。', '', ''),
     @('サマリー', '*', '画面操作の件数', '件', '画面操作（Transaction Controller の行。S01_～）の件数と種類の数です。画面操作の応答時間は、その画面操作のリクエストの応答時間の合計（思考時間を含まない）です。', '', ''),
     @('サマリー', '*', 'リクエストの件数', '件', 'HTTP リクエストの行（S01-1_～）の件数と種類の数です（リダイレクト・埋め込みリソースの行は含めない）。', '', ''),
@@ -6015,40 +6143,40 @@ $script:ItemDescs = @(
     @('サマリー', '*', '結果フォルダ', '－', '読み込んだ結果フォルダのパスです。', '', ''),
     @('サマリー', '*', 'スループット（平均）', '件/分・件/秒', '件数 ÷ 実行時間（最初の開始から最後の終了まで）です。画面操作の計測がある場合は画面操作の件/分、無い場合はリクエストの件/秒で表示します。', '', 'Ramp-Up・終了時の減少を含む平均です。定常状態の値は時系列シートで確認します。'),
     @('サマリー', '*', '平均応答時間', 'ms', 'すべての{UNIT}の応答時間の平均です。', '', ''),
-    @('サマリー', '*', '判定のパーセンタイル応答時間', 'ms', 'すべての{UNIT}の {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えると太字の警告色で表示します。', '判定（ラベル別の結果・判定基準と結果）は ラベルごとの {P}%tile で行います。このタイルは全ラベル をまとめた値です。'),
+    @('サマリー', '*', '判定のパーセンタイル応答時間', 'ms', 'すべての{UNIT}の {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えると太字の警告色で表示します。', '判定（ラベル別の結果・判定基準と結果）はラベルごとの {P}%tile で行います。このタイルは全ラベルをまとめた値です。'),
     @('サマリー', '*', '比較のパーセンタイル応答時間', 'ms', 'すべての{UNIT}の {P2}%tile です。遅い側の傾向をつかむための参考値です。', '', ''),
     @('サマリー', '*', '最大応答時間', 'ms', 'すべての{UNIT}の応答時間の最大値です。', '', '1 件だけの突出でも大きくなります。'),
     @('サマリー', '判定基準と結果', '判定項目', '－', '判定の対象です（判定項目の各行を参照）。', '', ''),
     @('サマリー', '判定基準と結果', '基準', '－', 'その判定項目の基準の値です（このレポートの作成時のパラメータ）。', '', ''),
     @('サマリー', '判定基準と結果', '実績', '－', 'この結果の値です。', '', ''),
     @('サマリー', '判定基準と結果', '判定', 'OK / 注意 / 警告 / NG / －', 'OK = 基準を満たす、注意 = 確認を推奨、警告 = 要確認の要因、NG = 基準を満たさない、－ = 評価なし（データ不足など）。', 'NG・警告・注意の項目は、補足と「問題点・リスクと推奨対応」で内容を確認します。', ''),
-    @('サマリー', '判定基準と結果', '補足', '－', '判定の根拠・算出の範囲（最も遅い ラベル など）です。', '', ''),
+    @('サマリー', '判定基準と結果', '補足', '－', '判定の根拠・算出の範囲（最も遅いラベルなど）です。', '', ''),
     @('サマリー', '判定基準と結果', 'リクエストの記録', '件', 'JTL にリクエストの記録があるかです（1 件も無い場合だけ表示）。', '', 'テストが実行されていない、または JTL が出力されていません。'),
     @('サマリー', '判定基準と結果', 'エラー率（全体）', '%', 'すべての{UNIT}のエラー率です。基準は {ERR}% 以下です。', '基準を超えると NG、基準内でもエラーが 1 件以上あれば警告です。', ''),
     @('サマリー', '判定基準と結果', 'エラー率（種類別）', '種類', 'エラー率が {ERR}% を超えた{UNIT}の種類数です。', '1 種類でも超えると不合格です。すべて基準内でもエラーがあれば警告です。', ''),
-    @('サマリー', '判定基準と結果', @('応答時間のパーセンタイル（画面操作 別の最大）', '応答時間のパーセンタイル（リクエスト 別の最大）'), 'ms', '画面操作（画面操作の計測が無い場合はリクエスト）ごとの {P}%tile のうち最も大きい値です。基準 ≦ {RT} ms。', '超えると NG、基準の 80%（{RT80} ms）を超えると注意です。補足に値が最大のラベルを表示します。', ''),
+    @('サマリー', '判定基準と結果', @('応答時間のパーセンタイル（画面操作別の最大）', '応答時間のパーセンタイル（リクエスト別の最大）'), 'ms', '画面操作（画面操作の計測が無い場合はリクエスト）ごとの {P}%tile のうち最も大きい値です。基準は {RT} ms 以下です。', '超えると NG、基準の 80%（{RT80} ms）を超えると注意です。補足に値が最大のラベルを表示します。', ''),
     @('サマリー', '判定基準と結果', @('応答時間の基準を超えた画面操作', '応答時間の基準を超えたリクエスト'), '種類', '{P}%tile が {RT} ms を超えた{UNIT}の種類数です。', '1 種類以上で NG です。', ''),
     @('サマリー', '判定基準と結果', 'JMeter ログのエラー', '件', 'jmeter.log の FATAL・ERROR・WARN の行数です。', 'FATAL やメモリ不足・入力エラーなど結果に影響する重大なエラーがあると NG、それ以外で ERROR があれば警告です。', ''),
     @('サマリー', '判定基準と結果', '応答時間の安定性（前半→後半）', '%', '定常状態（スレッド数が最大の 90% 以上の区間）を時間で 3 等分し、最初の 1/3 と最後の 1/3 の平均応答時間を比べた変化率です。', '20% 以上（かつ 30 ms 以上）増えると警告です。', '定常状態が 60 秒未満の場合は評価しません（－）。'),
     @('サマリー', '判定基準と結果', 'Apdex（全体）', '0～1', 'すべての{UNIT}の Apdex（満足 {T} ms 以下・許容 {F} ms 以下）です。', '0.70 未満は警告（要確認の要因）、0.70 以上 0.85 未満は注意です。', ''),
-    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（セッション切れ・エラー画面の検出など）、応答時間の要約、最も遅い・速い 画面操作、基準を超えた 画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書にそのまま使えます。', '画面操作の行が無い結果では、画面操作をリクエストと読み替えます。'),
+    @('サマリー', '*', 'ポイント（番号付きの文）', '－', '数値から読み取れることを文章にしたものです。実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（セッション切れ・エラー画面の検出など）、応答時間の要約、応答時間が最も長い画面操作・最も短い画面操作、基準を超えた画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果のうち、この結果に当てはまるものを表示します。', '試験結果の要約として、報告書に転記できます。', '画面操作の行が無い結果では、「画面操作」を「リクエスト」と読み替えてください。'),
     @('サマリー', '*', '重要度', '重大 / 警告 / 注意', '重大 = 基準を満たしていない（不合格の要因）、警告 = 結果の妥当性や品質に影響する可能性がある（要確認の要因）、注意 = 傾向として確認を推奨。', '重大・警告から順に対応します。', ''),
-    @('サマリー', '*', '観点', '－', '問題点の分野（エラー・応答時間・ばらつき・突出・安定性・接続・Apdex・スレッド数・キャパシティ・スパイク・周期・実行・実行環境・データなど）です。', '', ''),
+    @('サマリー', '*', '観点', '－', '問題点の分野（エラー・セッション・ログイン・埋め込みリソース・応答時間・ばらつき・突出・安定性・スパイク・周期・接続・Apdex・データ・実行・実行環境）です。', '', ''),
     @('サマリー', '*', '対象', '－', '問題点の対象は、画面操作やリクエストのラベル、全体、ファイル名などです。', '', ''),
     @('サマリー', '*', '内容（根拠の数値）', '－', '検出した問題点と、その根拠の数値です。', '', ''),
     @('サマリー', '*', '推奨される対応', '－', '原因を調べる手順・確認すること・対策です。', '', ''),
-    @('サマリー', '画面操作 別の結果', '判定のパーセンタイル(ms)', 'ms', 'ラベルごとの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えた値は太字の警告色で表示します。', ''),
-    @('サマリー', 'リクエスト 別の結果', '判定のパーセンタイル(ms)', 'ms', 'ラベルごとの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えた値は太字の警告色で表示します。', ''),
-    @('サマリー', '画面操作 別の結果', '件/分', '件/分', '画面別統計と同じく、ラベルごとの件数を最初の開始から最後の終了までの秒数で割り、60 倍します。', '', ''),
-    @('サマリー', 'リクエスト 別の結果', '件/秒', '件/秒', 'ラベルごとの件数を、そのラベルの最初の開始から最後の終了までの秒数で割った値です。', '', ''),
+    @('サマリー', '画面操作別の結果', '判定のパーセンタイル(ms)', 'ms', 'ラベルごとの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えた値は太字の警告色で表示します。', ''),
+    @('サマリー', 'リクエスト別の結果', '判定のパーセンタイル(ms)', 'ms', 'ラベルごとの {P}%tile（判定に使うパーセンタイル）です。', '基準（{RT} ms）を超えた値は太字の警告色で表示します。', ''),
+    @('サマリー', '画面操作別の結果', '件/分', '件/分', '画面別統計と同じく、ラベルごとの件数を最初の開始から最後の終了までの秒数で割り、60 倍します。', '', ''),
+    @('サマリー', 'リクエスト別の結果', '件/秒', '件/秒', 'ラベルごとの件数を、そのラベルの最初の開始から最後の終了までの秒数で割った値です。', '', ''),
     @('サマリー', 'シートの構成', 'シート', '－', 'レポートのシート名です（クリックするとそのシートへ移動します）。', '', ''),
     @('サマリー', 'シートの構成', '内容', '－', 'そのシートに実際に出力した表・グラフです。', '', ''),
     # ---- リクエスト別統計
-    @('リクエスト別統計', '*', 'コメント', '－', '判定の理由です（エラー率・パーセンタイルの基準超過、エラーあり、基準の 80% 超、ばらつき大、Apdex、送信量 NG、件数が少なく参考値、HTTP 以外のサンプル など）。', '判定が OK 以外の行は警告色で表示します。', ''),
+    @('リクエスト別統計', '*', 'コメント', '－', '判定の理由です（エラー率・パーセンタイルの基準超過、エラーあり、基準の 80% 超、ばらつき大、Apdex、件数が少なく参考値、HTTP 以外のサンプル など）。', '判定が OK 以外の行は警告色で表示します。', ''),
     @('リクエスト別統計', '*', '接続(ms)', 'ms', '平均 Connect（TCP・TLS の接続の確立にかかった時間）です。', '大きい場合は、接続の確立（KeepAlive・TLS・ロードバランサ）が要因です。', ''),
     @('リクエスト別統計', '*', '処理待ち(ms)', 'ms', '平均 Latency − 平均 Connect（送信してから応答の最初の 1 バイトを受け取るまで = サーバの処理待ち）です。', '大きい場合は、サーバ側の処理（AP・DB・外部連携）が要因です。', ''),
     @('リクエスト別統計', '*', '受信(ms)', 'ms', '平均応答時間 − 平均 Latency（応答の残りを受け取る時間）です。', '大きい場合は、応答サイズ・帯域が要因です。', ''),
-    @('リクエスト別統計', '*', '平均応答時間(ms)', 'ms', 'その ラベルの平均応答時間（= 接続 + 処理待ち + 受信）です。', '', ''),
+    @('リクエスト別統計', '*', '平均応答時間(ms)', 'ms', 'そのラベルの平均応答時間（= 接続 + 処理待ち + 受信）です。', '', ''),
     @('リクエスト別統計', '*', @('接続の割合', '処理待ちの割合', '受信の割合'), '%', 'それぞれの時間 ÷ 平均応答時間です。', '', ''),
     @('リクエスト別統計', '*', '新規接続の割合', '%', 'Connect > 0 のリクエストの件数 ÷ 件数（接続を新しく作ったリクエストの割合）です。', 'KeepAlive で接続を再利用する場合は小さいのが普通です。大きい場合は接続が再利用されていません。', ''),
     @('リクエスト別統計', '*', '応答時間の内訳（平均・ms）', 'ms', 'ラベルごとの接続・処理待ち・受信の積み上げ横棒グラフ（先頭の 30 ラベル）です。', '遅い原因が接続・サーバの処理・受信のどれかを切り分けます。', ''),
@@ -6088,9 +6216,9 @@ $script:ItemDescs = @(
     @('時系列', '*', '受信(KB/秒)', 'KB/秒', '区間内の受信バイト数 ÷ 1,024 ÷ 区間の秒数です。', '', ''),
     @('時系列', '*', '送信(KB/秒)', 'KB/秒', '区間内の送信バイト数 ÷ 1,024 ÷ 区間の秒数です。', '', ''),
     @('時系列', '*', '平均Connect(ms)', 'ms', '区間内のリクエストの Connect の平均です。', '', ''),
-    @('時系列', '*', @('画面操作ごとの列', 'リクエストごとの列'), 'ms', '区間ごとの画面操作（画面操作の計測が無い場合はリクエスト）別の平均応答時間です（ラベルの順に先頭の 20 件）。', 'どの ラベルが、いつ遅くなったかを確認します。', '空欄は、その区間にその ラベルのリクエストが無いことを示します。'),
+    @('時系列', '*', @('画面操作ごとの列', 'リクエストごとの列'), 'ms', '区間ごとの画面操作（画面操作の計測が無い場合はリクエスト）別の平均応答時間です（ラベルの順に先頭の 20 件）。', 'どのラベルが、いつ遅くなったかを確認します。', '空欄は、その区間にそのラベルのリクエストが無いことを示します。'),
     # ---- 応答時間分布
-    @('応答時間分布', '*', 'ばらつき(99%tile÷中央値)', '倍', '99%tile ÷ 中央値です（遅い側のリクエストが典型的な値の何倍か）。', '5 倍以上（かつ件数 30 件以上）は警告色です。さらに 99%tile が 500 ms 以上の ラベルは、判定で「ばらつき大」（注意）になります。', 'GC の停止・ロック待ち・遅いクエリなど、一部だけが遅くなる要因で大きくなります。'),
+    @('応答時間分布', '*', 'ばらつき(99%tile÷中央値)', '倍', '99%tile ÷ 中央値です（遅い側のリクエストが典型的な値の何倍か）。', '5 倍以上（かつ件数 30 件以上）は警告色です。さらに 99%tile が 500 ms 以上のラベルは、判定で「ばらつき大」（注意）になります。', 'GC の停止・ロック待ち・遅いクエリなど、一部だけが遅くなる要因で大きくなります。'),
     @('応答時間分布', '*', '基準以内の割合（失敗を含む）', '%', '応答時間が {RT} ms 以下の件数を全件で割った割合です。失敗も含みます。', '種類別の割合が {P}% 未満の場合は警告色です。', 'パーセンタイルは補間するため、割合だけでは合否は決まりません。'),
     @('応答時間分布', '*', '基準内で成功', '件', '成功した{UNIT}のうち、応答時間が {RT} ms 以下の件数です。', '', ''),
     @('応答時間分布', '*', '基準超過で成功', '件', '成功した{UNIT}のうち、応答時間が {RT} ms を超えた件数です。', '遅い成功が多い種類を確認します。', ''),
@@ -6101,7 +6229,7 @@ $script:ItemDescs = @(
     @('応答時間分布', '*', '割合', '%', 'その範囲の件数 ÷ 全体の件数です。', '', ''),
     @('応答時間分布', '*', '累積の割合', '%', 'その範囲以下のリクエストの割合（上から足し上げた割合）です。', '基準の範囲までの累積の割合で、基準を満たした割合が分かります。', ''),
     @('応答時間分布', '*', '応答時間の度数分布（件数）', '件', '範囲ごとの件数の縦棒グラフです。', '山が 2 つある場合は、速い処理と遅い処理（キャッシュの有無・処理の分岐など）が混ざっています。', ''),
-    @('応答時間分布', '*', '応答時間の範囲ごとの列', '%', '各 ラベルの件数に対する、その範囲に入るリクエストの割合です。', '', ''),
+    @('応答時間分布', '*', '応答時間の範囲ごとの列', '%', '各ラベルの件数に対する、その範囲に入るリクエストの割合です。', '', ''),
     @('応答時間分布', '*', '満足', '件', '成功かつ応答時間が {T} ms 以下の件数です。', '', ''),
     @('応答時間分布', '*', '許容', '件', '成功かつ {T} ms を超え {F} ms 以下の件数です。', '', ''),
     @('応答時間分布', '*', '不満', '件', '{F} ms を超える、またはエラーの件数です。', '', ''),
@@ -6116,8 +6244,7 @@ $script:ItemDescs = @(
     @('エラー分析', '*', '発生したリクエスト（件数）', '－', 'その種類のエラーが多いリクエスト（上位 3 つ）と件数です。', '', ''),
     @('エラー分析', '*', '最初の発生', '日時', 'その種類のエラーが最初に起きた日時です。', '', ''),
     @('エラー分析', '*', '最後の発生', '日時', 'その種類のエラーが最後に起きた日時です。', '最初と最後が近い場合は、特定の時刻に集中して起きています。', ''),
-    @('エラー分析', '画面操作 別のエラー件数', '件数', '件', 'その ラベルの全リクエストの件数です（成功を含む）。', '', ''),
-    @('エラー分析', 'リクエスト 別のエラー件数', '件数', '件', 'その ラベルの全リクエストの件数です（成功を含む）。', '', ''),
+    @('エラー分析', 'リクエスト別のエラー件数', '件数', '件', 'そのラベルの全リクエストの件数です（成功を含む）。', '', ''),
     @('エラー分析', '*', '分類ごとの列', '件', 'ラベルごと・分類ごとのエラーの件数です（この結果にある分類だけを列にします）。', '', ''),
     @('エラー分析', '*', '応答コードごとの列', '件', 'ラベルごとの応答コード（HTTP ステータス）の件数です（全体で件数の多い順に 10 種類）。', '2xx・3xx 以外の件数は警告色です。', ''),
     @('エラー分析', '*', 'その他', '件', '列にした応答コード以外の件数です。', '', ''),
@@ -6164,7 +6291,7 @@ $script:ItemDescs = @(
     # ---- 試験情報
     @('試験情報', '実行情報', '項目', '－', 'run_info.txt（jmeter_scrn_tool の JMX のテスト開始処理・テスト終了処理が出力）の項目です。実行方法（GUI / CLI）、開始ボタンを押したときの共通変数（THREADS・RAMP_UP・LOOPS・DURATION・THINK_TIME_RATE）、ログイン方式・接続先、終了時の件数（画面操作・リクエスト・セッション切れの検出・ログインの成功 / 失敗）。', '', ''),
     @('試験情報', '実行情報', '値', '－', 'その項目の値です。セッション切れの検出・ログイン失敗が 0 でない場合は警告色です。', '', ''),
-    @('試験情報', '*', '種類', '－', 'ファイルの種類（JTL・JMeter ログ・HTML レポート・集計 CSV・実行計画など）です。', '', ''),
+    @('試験情報', '*', '種類', '－', 'ファイルの種類（JTL・JMeter ログ・結果ログ・エラー詳細・実行情報・HTML レポートの統計など）です。', '', ''),
     @('試験情報', '*', 'ファイル', '－', '結果フォルダのファイル名です。', '', ''),
     @('試験情報', '*', 'サイズ(KB)', 'KB', 'ファイルの大きさです。', '', ''),
     @('試験情報', '*', '更新日時', '日時', 'ファイルの更新日時です。', '', ''),
@@ -6180,46 +6307,31 @@ $script:ItemDescs = @(
     @('試験情報', '*', '名前', '－', '-J で指定したプロパティの名前です（jmeter.log の Setting JMeter property）。', '', ''),
     @('試験情報', '実行時のプロパティ', '値', '－', 'そのプロパティの値です。', '', ''),
     @('試験情報', '*', 'プロパティファイルのパス', '－', '-q で読み込んだプロパティファイルのパスです（jmeter.log の Loading additional properties from）。', '', ''),
-    @('試験情報', '*', '背景の負荷倍率', '倍', '区間の開始 → 終了の、背景負荷の負荷倍率です。', '', ''),
-    @('試験情報', '*', 'パターン', '－', '負荷パターン（P0 スモーク・P1 ピーク・P2 長時間・P3 段階増加）です。', '', ''),
-    @('試験情報', '*', '時間の設定', '秒', 'Ramp-Up・段階間の Ramp-Up・各段階の定常・安定待ちの秒数です。', '', ''),
-    @('試験情報', '*', '総実行時間', '秒', '試験全体の時間です。', '', ''),
-    @('試験情報', '*', '100%時(件/秒)', '件/秒', '負荷倍率 100% のときの目標の件/秒です。', '', ''),
-    @('試験情報', '*', '最大倍率時(件/秒)', '件/秒', '最大の負荷倍率のときの目標の件/秒です。', '', ''),
-    @('試験情報', '*', '算出', '－', 'スレッド数の決め方です（自動 = 件/秒 × 最大の負荷倍率 × 設計応答時間 × 安全係数、指定、M00で実行 = 連続実行モード）。', '', ''),
-    @('試験情報', '*', '1スレッドの送信間隔(秒)', '秒', '最大の負荷倍率のときの、1 スレッドの送信間隔です。', '', '応答時間がこの間隔より長くなると、目標の件数を送れなくなります。'),
     # ---- 周期・スパイク分析
-    @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準', '－', '遅延サンプル（応答時間の遅いリクエスト）とみなす応答時間の基準です。既定は ラベルごとに「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」、-SlowThreshold で ms を指定するとすべての ラベル に同じ値を使います。', '各 ラベルの基準の値は「ラベル別の遅延サンプル」の表の「遅延の基準(ms)」です。', '判定（合格 / 不合格）には使いません。遅延の集中・周期を調べるための区切りです。'),
+    @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準', '－', '遅延サンプル（応答時間の遅いリクエスト）とみなす応答時間の基準です。既定はラベルごとに「中央値の 2 倍以上 かつ 中央値 + 200 ms 以上」、-SlowThreshold で ms を指定するとすべてのラベルに同じ値を使います。', 'リクエストごとの基準の値は、「リクエスト別の遅延サンプル」の表の「遅延の基準(ms)」で確認します。', '判定（合格 / 不合格）には使いません。遅延の集中・周期を調べるための区切りです。'),
     @('周期・スパイク分析', '判定のまとめ', '遅延サンプル', '件', '応答時間が遅延サンプルの基準以上のリクエストの件数と、全体に対する割合・平均応答時間です。', '', ''),
-    @('周期・スパイク分析', '判定のまとめ', 'スパイク', '回', '遅延サンプルが短い時間に集中した「スパイク」の回数・合計の秒数・スパイク中の遅延サンプルの割合・平均・最大です。スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒。間の 1 秒の空きまでは 1 回のスパイクとします。', '遅延サンプルの大半がスパイク中なら、一部のリクエストがばらばらに遅いのではなく、ある時刻に全体（または一部の ラベル）がまとめて遅くなっています。3 回以上で問題点（注意）に挙げます。', '1 秒ごとに数えるため、時系列シートの間隔や 1 分ごとの集計では見えない短い遅延も検出します。'),
+    @('周期・スパイク分析', '判定のまとめ', 'スパイク', '回', '遅延サンプルが短い時間に集中した「スパイク」の回数・合計の秒数・スパイク中の遅延サンプルの割合・平均・最大です。スパイクの秒 = 遅延サンプルが 3 件以上・その秒に開始したリクエストの 10% 以上で、偶然では起きにくい件数（λ + 4√λ + 1 件以上。λ = スパイク以外の時間の遅延の割合 × その秒の件数）の秒。間の 1 秒の空きまでは 1 回のスパイクとします。', '遅延サンプルの大半がスパイク中なら、一部のリクエストがばらばらに遅いのではなく、ある時刻に全体（または一部のラベル）がまとめて遅くなっています。3 回以上で問題点（注意）に挙げます。', '1 秒ごとに数えるため、時系列シートの間隔や 1 分ごとの集計では見えない短い遅延も検出します。'),
     @('周期・スパイク分析', '判定のまとめ', 'スパイクの周期', '秒', 'スパイクの山（遅延サンプルが最も多い 1 秒）の間隔から求めた周期です。候補の周期の 1～4 倍 ± 5%（最小 1 秒）に入る間隔が最も多い候補を選び、間隔の 6 割以上が当てはまる場合に周期とします。', '約 60 秒などの一定の周期は、定期的に動く処理（GC・接続プールの検査・監視の収集・バッチ・cron・DB のイベント）や、一定の時間で作り直す接続（JMeter の httpclient4.time_to_live など）の手掛かりです。', 'スパイクが 4 回未満の場合は判断しません。検出できなかったスパイクがあると間隔は周期の 2 倍・3 倍になるため、1～4 倍まで一致とみなします。'),
     @('周期・スパイク分析', '判定のまとめ', 'スパイクの時刻（毎分の何秒目か）', '秒', 'スパイクの山の時刻の秒（毎分 0～59 秒）が最も集まる 3 秒（前後 1 秒）と、その回数です。6 割以上が集まる場合に「集中」とします。', '毎分同じ秒に起きる場合は、時刻に同期した定期処理（監視の収集・cron・DB のイベント）や、正確に 60 秒ごとに動く処理が疑われます。同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', '時刻は JTL の timeStamp（JMeter を実行したマシンの時計）です。サーバの時計とずれている場合は補正して比べます。'),
-    @('周期・スパイク分析', '判定のまとめ', '遅延の主な内訳（増分）', 'ms・%', '遅延サンプルと、同じ ラベルの通常のリクエスト（遅延サンプル以外）の平均応答時間の差（増分）と、その内訳（接続 = Connect・処理待ち = Latency − Connect・受信 = 応答時間 − Latency）です。ラベルごとの差を遅延サンプルの件数で平均します。', '処理待ちが大半 → サーバ側（AP・DB）の処理の停止・待ち、接続が大半 → 接続の確立（TCP・TLS・名前解決・ロードバランサ）、受信が大半 → 応答の大きさ・帯域・送信の途中の停止。', 'JTL に Latency 列が無い場合は内訳が分かりません。Connect 列が無い場合、処理待ちは接続の確立を含みます。'),
-    @('周期・スパイク分析', '判定のまとめ', '新規接続と遅延', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合と、全体の新規接続の割合です。', '遅延サンプルの新規接続の割合が全体より大きく偏っている（50% 以上かつ全体の 2 倍以上）場合は、接続の確立が遅延の原因です（問題点（注意））。同じ程度なら、新規接続と遅延は関係ありません。', ''),
+    @('周期・スパイク分析', '判定のまとめ', '遅延の主な内訳（増分）', 'ms・%', '遅延サンプルと、同じラベルの通常のリクエスト（遅延サンプル以外）の平均応答時間の差（増分）と、その内訳（接続 = Connect・処理待ち = Latency − Connect・受信 = 応答時間 − Latency）です。ラベルごとの差を遅延サンプルの件数で平均します。', '処理待ちが大半 → サーバ側（AP・DB）の処理の停止・待ち、接続が大半 → 接続の確立（TCP・TLS・名前解決・ロードバランサ）、受信が大半 → 応答の大きさ・帯域・送信の途中の停止。', 'JTL に Latency 列が無い場合は内訳が分かりません。Connect 列が無い場合、処理待ちは接続の確立を含みます。'),
+    @('周期・スパイク分析', '判定のまとめ', '新規接続と遅延', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合と、全体の新規接続の割合です。', '遅延サンプルの新規接続の割合が全体より大きく偏っている（50% 以上かつ全体の 2 倍以上）場合は、接続の確立が遅延の原因です（問題点（注意））。同じ程度なら、新規接続に偏った遅延はありません。', '接続がほとんど再利用されていない（新規接続の割合が 95% 以上）場合は判断できません。'),
     @('周期・スパイク分析', '*', 'スレッドごとの再接続の間隔', '秒', '同じスレッドで新規接続（Connect > 0）が起きた間隔の中央値・10%・90% と、JMeter の httpclient4.time_to_live（接続の最大再利用時間）との比較です。10%・中央値・90% は応答時間と同じ算出（位置 = p × (件数 + 1) ÷ 100 の補間）です。', '中央値が time_to_live × 0.95 ～ time_to_live × 1.25 + 5 秒に入る場合は、JMeter が time_to_live を過ぎた接続を作り直していることを示します。', 'time_to_live は -q のプロパティファイル・-J の値（無ければ JMeter 5.6.3 の既定値 60,000 ms）です。'),
     @('周期・スパイク分析', '判定のまとめ', 'JMeter 側の一時停止の兆候', '－', 'スパイクの 1 秒前～1 秒後に、リクエストの開始が止まった時間（連続して開始した 2 つのリクエストの間隔の最大）を、通常の秒と比べた結果です。300 ms 以上かつ通常の秒の 4 倍以上をスパイクの半数以上（2 回以上）で認めた場合に「あり」とします（問題点（注意））。', '「あり」の場合、応答時間の遅れは JMeter（負荷をかける側）の一時停止（GC の停止・CPU 不足・仮想マシンの一時停止）で生じた可能性があります。JMeter の GC ログ（JVM_ARGS に -Xlog:gc*:file=gc.log:time,uptime）と CPU を確認します。', 'スレッドの使用率（応答を待っていた時間の割合）が 50% を超える場合は、サーバの遅延でも開始が止まるため判断しません。'),
-    @('周期・スパイク分析', '*', '所見（番号付きの文）', '－', '判定のまとめの数値から読み取れること（スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、スパイクで遅延した集計グループ・ラベル、summariser・HTML レポート・監視の集計の粒度による見え方）を文章にしたものです。', '原因の切り分けの順: JMeter 側の一時停止 → 接続の確立（新規接続） → サーバの処理待ち（同じ時刻のサーバ側の処理）。', 'JMeter の結果だけから分かる範囲の手掛かりです。原因の特定には、同じ時刻のサーバ側のログ・メトリクスが必要です。'),
-    @('周期・スパイク分析', '画面操作 別の遅延サンプル', '件数', '件', 'その ラベルの全リクエストの件数です。', '', ''),
-    @('周期・スパイク分析', 'リクエスト 別の遅延サンプル', '件数', '件', 'その ラベルの全リクエストの件数です。', '', ''),
-    @('周期・スパイク分析', '*', '遅延の基準(ms)', 'ms', 'その ラベルの遅延サンプルの基準（自動: 中央値の 2 倍と中央値 + 200 ms の大きい方。-SlowThreshold の指定時はその値）です。', '', ''),
-    @('周期・スパイク分析', '画面操作 別の遅延サンプル', '遅延件数', '件', 'その ラベルの遅延サンプルの件数です。', '', ''),
-    @('周期・スパイク分析', 'リクエスト 別の遅延サンプル', '遅延件数', '件', 'その ラベルの遅延サンプルの件数です。', '', ''),
-    @('周期・スパイク分析', '画面操作 別の遅延サンプル', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '1% 以上は警告色です。', ''),
-    @('周期・スパイク分析', 'リクエスト 別の遅延サンプル', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '1% 以上は警告色です。', ''),
-    @('周期・スパイク分析', '*', 'スパイク中の遅延の割合', '%', 'スパイクの最初～最後の秒に開始したリクエストのうち、遅延サンプルの割合です。', '10% 以上でスパイク外の 3 倍以上の ラベル（太字の警告色）は、スパイクで遅延した ラベル です。', 'ラベル と秒の組み合わせが 400 万を超える場合は省略します。'),
+    @('周期・スパイク分析', '*', '所見（番号付きの文）', '－', '判定のまとめの数値から読み取れること（スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、スパイクで遅延したリクエスト、summariser・HTML レポート・監視の集計の粒度による見え方）を文章にしたものです。', '原因の切り分けの順: JMeter 側の一時停止 → 接続の確立（新規接続） → サーバの処理待ち（同じ時刻のサーバ側の処理）。', 'JMeter の結果だけから分かる範囲の手掛かりです。原因の特定には、同じ時刻のサーバ側のログ・メトリクスが必要です。'),
+    @('周期・スパイク分析', 'リクエスト別の遅延サンプル', '件数', '件', 'そのラベルの全リクエストの件数です。', '', ''),
+    @('周期・スパイク分析', '*', '遅延の基準(ms)', 'ms', 'そのラベルの遅延サンプルの基準（自動: 中央値の 2 倍と中央値 + 200 ms の大きい方。-SlowThreshold の指定時はその値）です。', '', ''),
+    @('周期・スパイク分析', 'リクエスト別の遅延サンプル', '遅延件数', '件', 'そのラベルの遅延サンプルの件数です。', '', ''),
+    @('周期・スパイク分析', 'リクエスト別の遅延サンプル', '遅延の割合', '%', '遅延件数 ÷ 件数です。', '1% 以上は警告色です。', ''),
+    @('周期・スパイク分析', '*', 'スパイク中の遅延の割合', '%', 'スパイクの最初～最後の秒に開始したリクエストのうち、遅延サンプルの割合です。', '10% 以上でスパイク外の 3 倍以上のラベル（太字の警告色）は、スパイクで遅延したラベルです。', 'ラベルと秒の組み合わせが 400 万を超える場合は省略します。'),
     @('周期・スパイク分析', '*', 'スパイク外の遅延の割合', '%', 'スパイク以外の時間に開始したリクエストのうち、遅延サンプルの割合です。', '', ''),
-    @('周期・スパイク分析', '画面操作 別の遅延サンプル', '遅延の平均(ms)', 'ms', 'その ラベルの遅延サンプルの平均応答時間です。', '', ''),
-    @('周期・スパイク分析', 'リクエスト 別の遅延サンプル', '遅延の平均(ms)', 'ms', 'その ラベルの遅延サンプルの平均応答時間です。', '', ''),
+    @('周期・スパイク分析', 'リクエスト別の遅延サンプル', '遅延の平均(ms)', 'ms', 'そのラベルの遅延サンプルの平均応答時間です。', '', ''),
     @('周期・スパイク分析', '*', '通常の平均(ms)', 'ms', '遅延サンプル以外のリクエストの平均応答時間です。', '', ''),
     @('周期・スパイク分析', '*', '増分(ms)', 'ms', '遅延の平均 − 通常の平均です（遅延サンプルがどれだけ遅くなったか）。', '', ''),
     @('周期・スパイク分析', '*', '増分のうち接続(ms)', 'ms', '遅延サンプルと通常のリクエストの平均 Connect（TCP・TLS の接続の確立）の差です。', '増分の大半なら、接続の確立が遅延の原因です。', 'JTL に Connect 列が無い場合は「-」です。'),
     @('周期・スパイク分析', '*', '増分のうち処理待ち(ms)', 'ms', '遅延サンプルと通常のリクエストの平均処理待ち（Latency − Connect: 送信してから最初の 1 バイトを受け取るまで）の差です。', '増分の大半なら、サーバ側の処理の停止・待ちが遅延の原因です。', 'JTL に Latency 列が無い場合は「-」です。'),
     @('周期・スパイク分析', '*', '増分のうち受信(ms)', 'ms', '遅延サンプルと通常のリクエストの平均受信時間（応答時間 − Latency）の差です。', '増分の大半なら、応答の受信（大きさ・帯域・送信の途中の停止）が遅延の原因です。', 'JTL に Latency 列が無い場合は「-」です。'),
     @('周期・スパイク分析', '*', '新規接続の割合（遅延）', '%', '遅延サンプルのうち新規接続（Connect > 0）のリクエストの割合です。', '新規接続の割合（全体）より大きく偏っている場合は、接続の確立が遅延の原因です。', 'JTL に Connect 列が無い場合は「-」です。'),
-    @('周期・スパイク分析', '*', '新規接続の割合（全体）', '%', 'その ラベルの全リクエストのうち新規接続（Connect > 0）のリクエストの割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
-    @('周期・スパイク分析', '*', 'リクエストの数', '個', 'その集計グループのリクエストの数です。', '', ''),
-    @('周期・スパイク分析', '*', 'スパイク中の件数', '件', 'スパイクの最初～最後の秒に開始した、その集計グループのリクエストの件数です。', '', ''),
-    @('周期・スパイク分析', '*', 'スパイクでの遅延', 'あり / なし / －', 'スパイク中の件数が 5 件以上で、スパイク中の遅延の割合が 10% 以上かつスパイク外の 3 倍以上なら「あり」です。', '一部の集計グループだけ「あり」なら、そのグループの接続先（サーバ・DB など）の処理が原因の可能性が高く、すべて「あり」なら JMeter・ネットワーク・共通の基盤を疑います。', '「－」はスパイク中の件数が少なく判断できないことを示します。'),
+    @('周期・スパイク分析', '*', '新規接続の割合（全体）', '%', 'そのラベルの全リクエストのうち新規接続（Connect > 0）のリクエストの割合です。', '', 'JTL に Connect 列が無い場合は「-」です。'),
     @('周期・スパイク分析', 'スパイクの一覧', 'No', '－', 'スパイクの番号（発生順）です。', '', '先頭の 200 回だけを表示します。'),
     @('周期・スパイク分析', '*', '発生時刻', '日時', 'スパイクの山（遅延サンプルが最も多い 1 秒）の開始の時刻です。', '同じ時刻のサーバ側のログ・メトリクスと突き合わせます。', ''),
     @('周期・スパイク分析', '*', '継続(秒)', '秒', 'スパイクの最初の秒から最後の秒までの秒数です。', '', ''),
@@ -6301,10 +6413,11 @@ function Get-ItemVars($Rep) {
     $p2 = 99
     if ($P -eq 99) { $p2 = 95 }
     return @{ '{UNIT}' = [string]$Rep.Unit; '{P}' = [string]$P; '{P2}' = [string]$p2; '{RT}' = (Format-Limit $Rep.Opt.RtLimit); '{RT80}' = (Format-Limit ([double]$Rep.Opt.RtLimit * 0.8)); '{ERR}' = ([double]$Rep.Opt.ErrLimit).ToString($script:Inv)
-        '{T}' = (N0 $Rep.D.ApdexT); '{F}' = (N0 $Rep.D.ApdexF); '{TOL}' = ([double]$Rep.Tol).ToString($script:Inv); '{SEC}' = [string]$Rep.A.BucketSec }
+        '{T}' = (N0 $Rep.D.ApdexT); '{F}' = (N0 $Rep.D.ApdexF); '{SEC}' = [string]$Rep.A.BucketSec }
 }
 function Expand-ItemText([string]$s, $vars) {
     if (-not $s) { return '' }
+    if ($s.IndexOf('{') -lt 0) { return $s }
     foreach ($k in $vars.Keys) { $s = $s.Replace([string]$k, [string]$vars[$k]) }
     return $s
 }
@@ -6318,7 +6431,7 @@ function Get-ItemRows($book, $Rep) {
         $unitData = if ($sh.Name -eq 'リクエスト別統計') { $Rep.DReq } else { $Rep.D }
         $vars['{T}'] = Format-Limit $unitData.ApdexT
         $vars['{F}'] = Format-Limit $unitData.ApdexF
-        # 表の右・上に置いたもの（グラフ・API 別の推移など）もシートでの位置の順に並べる（同じ位置は記録した順）
+        # 表の右・上に置いたもの（グラフ・ラベル別の推移など）もシートでの位置の順に並べる（同じ位置は記録した順）
         $items = @($sh.Items | Sort-Object @{ Expression = { $_.Row } }, @{ Expression = { $_.Col } }, @{ Expression = { $_.Seq } })
         $groups = New-Object System.Collections.Specialized.OrderedDictionary
         foreach ($it in $items) {
@@ -6333,10 +6446,10 @@ function Get-ItemRows($book, $Rep) {
         }
         $first = $true
         foreach ($g in $groups.Values) {
-            # 表の名前: 見出しが 1 つならその見出し（レポートの表記）、ステージごとの表など複数なら一覧での名前
+            # 表の名前: 見出しが 1 つならその見出し（レポートの表記）、同じ形の表が複数なら一覧での名前
             $sec = $g.SecKey
             if ($g.Secs.Count -eq 1 -and $g.Secs[0]) { $sec = $g.Secs[0] }
-            # 項目名: レポートの表記。列名が API 名・応答コードなどで変わる列は、一覧での名前と実際の列名（先頭の 6 つ）
+            # 項目名: レポートの表記。列名がラベル・応答コードなどで変わる列は、一覧での名前と実際の列名（先頭の 6 つ）
             $name = $g.Labels[0]
             if ($g.Labels.Count -gt 1 -or $g.Key.EndsWith('の列', $script:Ord)) {
                 $shown = @($g.Labels | Select-Object -First 6)
@@ -6348,7 +6461,7 @@ function Get-ItemRows($book, $Rep) {
             $unit = '－'; $desc = ''; $point = ''; $caut = ''; $missing = $false
             if ($e) { $unit = [string]$e[3]; $desc = Expand-ItemText ([string]$e[4]) $vars; $point = Expand-ItemText ([string]$e[5]) $vars; $caut = Expand-ItemText ([string]$e[6]) $vars }
             else { $missing = $true; $desc = '（説明が未登録です）' }
-            # 判定に使うパーセンタイルの列（API別統計・応答時間分布）は、そのことを見方に加える
+            # 判定に使うパーセンタイルの列（リクエスト別統計・応答時間分布）は、そのことを見方に加える
             if (($sh.Name -eq '画面別統計' -or $sh.Name -eq 'リクエスト別統計' -or $sh.Name -eq '応答時間分布') -and ($g.Key.StartsWith($P.ToString() + '%tile', $script:Ord) -or ($P -eq 50 -and $g.Key -eq '中央値(ms)'))) {
                 $point = ('判定に使うパーセンタイルです（基準 ' + $vars['{RT}'] + ' ms 以下。超えた値は太字の警告色）。' + $point).Trim()
             }
@@ -6389,12 +6502,11 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
     }
     $r++
     $r = H2 $sh $r '対象のレポート' $last
-    $A = $Rep.A
     $kvs = New-Object System.Collections.Generic.List[object]
     $kvs.Add(@('レポートのファイル', $reportName))
     foreach ($ov in $Rep.Overview) { if ($ov[0] -eq 'テストプラン' -or $ov[0] -eq '構成' -or $ov[0] -eq 'RUN ID') { $kvs.Add(@($ov[0], [string]$ov[1])) } }
     $kvs.Add(@('作成日時', (Get-Date).ToString('yyyy/MM/dd HH:mm', $script:Inv)))
-    $kvs.Add(@('判定の基準', ('エラー率 ≦ ' + (Expand-ItemText '{ERR}' (Get-ItemVars $Rep)) + '%・' + $Rep.Opt.Pct + '%tile ≦ ' + (Format-Limit $Rep.Opt.RtLimit) + ' ms・Apdex 満足 ' + (N0 $Rep.D.ApdexT) + ' ms / 許容 ' + (N0 $Rep.D.ApdexF) + ' ms')))
+    $kvs.Add(@('判定の基準', ('エラー率 ' + (Expand-ItemText '{ERR}' (Get-ItemVars $Rep)) + '% 以下・' + $Rep.Opt.Pct + '%tile ' + (Format-Limit $Rep.Opt.RtLimit) + ' ms 以下・Apdex 満足 ' + (N0 $Rep.D.ApdexT) + ' ms / 許容 ' + (N0 $Rep.D.ApdexF) + ' ms')))
     foreach ($kv in $kvs) { KV $sh $r 2 3 4 $last $kv[0] $kv[1]; $r++ }
     $vst = 'kvv.wb'
     if ($Rep.Verdict.Level -eq '合格') { $vst = 'kvv.nvb' }
@@ -6411,7 +6523,7 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
         # 出力した内容: シートの目次の記録（サマリーは目次を持たないため、出力した表の見出し）
         $what = $sh2.Toc -join '、'
         if (-not $what) { $what = $secs -join '、' }
-        $sum.Add(@($sh2.Name, $secs.Count, $cnt, ('No.' + $no + ' ～ ' + ($no + $sr.Count - 1)), $what))
+        $sum.Add(@($sh2.Name, $secs.Count, $cnt, $(if ($sr.Count -le 1) { 'No.' + $no } else { 'No.' + $no + ' ～ ' + ($no + $sr.Count - 1) }), $what))
         $no += $sr.Count
     }
     $tb = Write-Table $sh $r 2 @((Col 'シート'), (Col '表・グラフ' 'int' 'c'), (Col '項目' 'int' 'c'), (Col '項目一覧の行' '' 'c'), (Col '出力した内容' '' '' 1 $true)) $sum
@@ -6422,8 +6534,8 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
     $r = H2 $sh $r '項目一覧の列' $last
     $tb = Write-Table $sh $r 2 @((Col '列' '' '' 2), (Col '内容' '' '' 3 $true)) @(
         @('シート', 'レポートのシート名（シートの並び順）。'),
-        @('表・グラフ', 'その項目がある表・グラフの見出し（レポートの表記）。ステージごとの表など、同じ形の表が複数ある場合はまとめた名前。'),
-        @('項目（レポートの表記）', '表の列の見出し・項目名・主要指標の名前・グラフのタイトルなど、レポートに出力した文字。列名が API 名・応答コードなどで変わる列は、まとめた名前と実際の列名（先頭の 6 つ）。'),
+        @('表・グラフ', 'その項目がある表・グラフの見出し（レポートの表記）。同じ形の表が複数ある場合はまとめた名前。'),
+        @('項目（レポートの表記）', '表の列の見出し・項目名・主要指標の名前・グラフのタイトルなど、レポートに出力した文字。列名がラベル・応答コードなどで変わる列は、まとめた名前と実際の列名（先頭の 6 つ）。'),
         @('種類', '列 = 表の列 / 項目 = 項目名と値の行 / 指標 = 主要指標のタイル / グラフ / 判定項目 = 判定基準と結果の行 / 行 = 合計・小計の行 / 判定 = 総合判定 / 文章 = 文章・ログの行。'),
         @('単位', '値の単位（ms = ミリ秒、件/秒 = 1 秒あたりの件数、KB/秒 = 1 秒あたりのキロバイト）。－ は単位の無い文字の項目。'),
         @('説明（意味・算出方法）', '項目の意味と、値の算出方法・出典（JTL の列・ログなど）。'),
@@ -6496,7 +6608,7 @@ function Build-Guide {
     $r = H2 $sh $r 'この説明書について' $last
     foreach ($t0 in @(
             'jmeter_scrn_tool で生成した画面テストの JMX を JMeter の GUI で実行した結果（JTL・ログ・実行情報）から、jmeter_report.ps1 で作成した「JMeter 画面テスト結果レポート」の、各シート・各数値項目の意味、算出方法、判定の基準と見方をまとめたものです。',
-            '結果は「画面操作」（画面一覧の 画面ID・画面名・操作 が同じ行のまとまり = JMeter の Transaction Controller。ラベル S01_画面ID_画面名_操作）、「リクエスト」（画面一覧の 1 行 = 1 つの HTTP リクエスト。ラベル S01-1_リクエスト名）、「サブリクエスト」（リクエストの中で取得したリダイレクト先・埋め込みリソース。ラベル S01-1_リクエスト名-0 …）の 3 つに分けて集計し、同じ時間を二重に数えません。',
+            '結果は「画面操作」（画面一覧の画面ID・画面名・操作が同じ行のまとまり = JMeter の Transaction Controller。ラベル S01_画面ID_画面名_操作）、「リクエスト」（画面一覧の 1 行 = 1 つの HTTP リクエスト。ラベル S01-1_リクエスト名）、「サブリクエスト」（リクエストの中で取得したリダイレクト先・埋め込みリソース。ラベル S01-1_リクエスト名-0 …）の 3 つに分けて集計し、同じ時間を二重に数えません。',
             'サマリーの判定（エラー率・応答時間・Apdex）は画面操作の単位で行います。画面操作の行が無い JTL（Transaction Controller を外した JMX の結果など）は、リクエストの単位で判定します。',
             'Excel・追加モジュールは不要です（Windows 11 の Windows PowerShell 5.1 / PowerShell 7 で動作）。')) {
         SetM $sh $r 2 $r $last $t0 'n.wrap.top'
@@ -6505,11 +6617,11 @@ function Build-Guide {
     $r++
     $r = H2 $sh $r 'レポートの作り方' $last
     $tb = Guide-Table $sh $r @((Col '実行するコマンド（Windows 11）' '' '' 3 $true), (Col '内容' '' '' 3 $true)) @(
-        @('.\jmeter_report.bat', '引数なしで起動すると選択ダイアログを開きます。output フォルダ（無ければ input）の配下から結果フォルダ（results\JMX名_日時）を自動で認識し、選んだ結果のレポートを reports フォルダに出力します（-Select -i <フォルダ> で探す場所を指定できます）。'),
+        @('.\jmeter_report.bat', '引数なしで起動すると選択ダイアログを開きます。output フォルダの配下から結果フォルダ（results\JMX名_日時）を自動で認識し、選んだ結果のレポートを reports フォルダに出力します（-Select -i <フォルダ> で探す場所を指定できます）。'),
         @('.\jmeter_report.bat -i output\results\scrn_test_20261218_100000', '結果フォルダからレポートを作成します。レポートは結果フォルダに JMeter_Scrn_Report_<RUN ID>.xlsx（と出力項目一覧 _Items.xlsx）として出力します。'),
         @('.\jmeter_report.bat -i output\results', '結果ファイルの無いフォルダを指定すると、その中の最も新しい結果フォルダ（直前の試験）を使います。'),
         @('.\jmeter_report.bat -i output\results\...\result.jtl -o C:\work\report.xlsx', 'JTL ファイルを直接指定し、出力先を指定します（ほかのファイルは JTL と同じフォルダから探します）。'),
-        @('.\jmeter_report.bat -i <結果フォルダ> -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5', '判定の基準を変更します（既定: 画面操作の 90%tile ≦ 3,000 ms・エラー率 ≦ 1%）。-ApdexSatisfied / -ApdexTolerated（Apdex のしきい値）、-Interval（時系列の間隔の秒）、-Title（テストプラン名）も指定できます。'),
+        @('.\jmeter_report.bat -i <結果フォルダ> -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5', '判定の基準を変更します（既定: 画面操作の 90%tile 3,000 ms 以下・エラー率 1% 以下）。-ApdexSatisfied / -ApdexTolerated（Apdex のしきい値）、-Interval（時系列の間隔の秒）、-Title（テストプラン名）も指定できます。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -Base64', 'レポート・出力項目一覧と一緒に、それぞれの Base64 文字列（<ファイル名>_base64.txt）も出力します。'),
         @('.\jmeter_report.bat -i <結果フォルダ> -SlowThreshold 800', '周期・スパイク分析の遅延サンプルの基準を ms で指定します（既定: リクエストごとに、応答時間が中央値の 2 倍以上かつ中央値 + 200 ms 以上）。'),
         @('.\jmeter_report.bat -Guide', ('この説明書（docs\' + $script:GuideName + '.xlsx）と、その Base64 文字列（docs\' + $script:GuideName + '_base64.txt）を出力します（-o で出力先を変更）。')))
@@ -6567,7 +6679,7 @@ function Build-Guide {
     $r = Sheet-Header $sh 'レポートの構成（シートごとの内容）' $sub 'レポートのシートは次の順に並びます。各シートの表・グラフは、その結果にある内容だけを出力します（例: 画面別統計は画面操作の行がある場合、埋め込みリソースはサブリクエストがある場合、応答時間の内訳は JTL に Latency 列がある場合、エラーの種類別・エラーの例はエラーがある場合、ログ分析は jmeter.log がある場合）。サマリーの「シートの構成」と各シートの説明文には、実際に出力した内容だけを表示します。' $last
     SetWs $sh 2 @(14, 14, 40, 30, 44, 8)
     $tb = Guide-Table $sh $r @((Col 'シート' '' '' 1 $true), (Col '出力する条件' '' 'c' 1 $true), (Col '内容' '' '' 1 $true), (Col '主な入力ファイル' '' '' 1 $true), (Col '見るポイント' '' '' 2 $true)) @(
-        @('サマリー', '常に', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要（テストプラン・実行方法・負荷の条件・ログイン方式・画面操作 / リクエスト / サブリクエストの件数）、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、画面操作別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書にそのまま使えます。'),
+        @('サマリー', '常に', '総合判定（合格 / 要確認 / 不合格）と判定の理由、試験の概要（テストプラン・実行方法・負荷の条件・ログイン方式・画面操作 / リクエスト / サブリクエストの件数）、主要指標（8 つのタイル）、判定基準と結果、ポイント（数値から読み取れること）、問題点・リスクと推奨対応、画面操作別の結果（概要）、シートの構成（リンク）。', 'すべて', '総合判定 → 判定基準と結果の NG → 問題点の「重大」「警告」の順に確認します。ポイントは試験の要約として報告書に転記できます。'),
         @('画面別統計', '画面操作の行がある場合', '画面操作（Transaction Controller）ごとの件数・エラー・応答時間（平均・最小・中央値・90/95/99%tile・最大・標準偏差）・スループット（件/分）・Apdex・判定とグラフ、画面操作の内訳（画面操作を構成するリクエストの平均応答時間と割合）。', 'result.jtl', '判定が NG・注意の画面操作と、その内訳で割合の大きいリクエスト。利用者の待ち時間に直結する値です。'),
         @('リクエスト別統計', '常に', 'リクエスト（ラベル）ごとの件数・エラー・応答時間・スループット・通信量・Latency・Connect・Apdex・判定、応答時間の内訳（接続・処理待ち・受信）のグラフ、スレッドグループ（起動数・ランプアップ・最大スレッド数）。', 'result.jtl・jmeter.log', 'エラーの多いリクエスト、遅いリクエスト。内訳の処理待ちが大きければサーバ側の処理が要因です。'),
         @('埋め込みリソース', 'サブリクエストがある場合', '埋め込みリソース（画像・CSS・JavaScript・フォント）とリダイレクトの各段の、種類別の集計とサブリクエスト別の集計（応答時間の合計が長い順・上位 50 件）。', 'result.jtl（サブ結果の行）', '404 などのエラーのリソース、時間の合計が大きいリソース（キャッシュ・圧縮・画像の最適化の候補）、外部のサイトのリソース。'),
@@ -6591,10 +6703,10 @@ function Build-Guide {
         @(4, '平均（平均応答時間）', 'Average / meanResTime / elapsed の平均', 'ms', 'elapsed（応答時間）の合計 ÷ 件数。リクエストの elapsed = 送り始めてから応答を最後まで受け取るまで（接続の確立・リダイレクト・埋め込みリソースの取得を含む）。画面操作の elapsed = その中のリクエストの応答時間の合計。', '全体の傾向をつかむ値。', '平均は一部の遅い操作に引っ張られるため、基準の判定はパーセンタイルで行います。', 'JMeter の待機（思考時間・タイマー）・前処理 / 後処理（JSR223）の時間は含みません。'),
         @(5, '最小 / 最大', 'Min / Max', 'ms', 'elapsed の最小値・最大値。', '最も速い・最も遅い操作（リクエスト）の応答時間。', '最大が 90%tile の 10 倍以上（かつ 3,000 ms 以上）なら「突出」として注意。', '最大は 1 件だけの突出（GC・初回の接続・キャッシュが無い初回の表示など）でも大きくなるため、単独では判定に使いません。'),
         @(6, '中央値', 'Median / medianResTime（50%tile）', 'ms', '応答時間を小さい順に並べたときの真ん中の値（50%tile。算出は No.7 と同じ）。', '典型的な（半数の操作が経験する）応答時間。', '平均が中央値より大きく離れている場合は、遅い操作が一部にある（分布の偏り）。', ''),
-        @(7, '90%tile / 95%tile / 99%tile / 99.9%tile（パーセンタイル）', '90th / 95th / 99th pct・pct1ResTime（90）/ pct2ResTime（95）/ pct3ResTime（99）', 'ms', '全件を小さい順に並べ、位置 = X ×（件数 + 1）÷ 100 の前後の値を直線で補間した値（JMeter の HTML レポートと同じ算出方法）。位置が 1 未満なら最小、件数以上なら最大。', '全体の X% の操作がこの値以下になる応答時間。「ほとんどの利用者が経験する遅い側の応答時間」で、画面の性能要件は 90%tile や 95%tile で決めることが多い指標です。', '既定の判定は画面操作の 90%tile ≦ 3,000 ms（-Percentile 50 / 90 / 95 / 99、-ResponseTimeLimit で変更）。基準の 80% を超えたら「余裕が少ない」として注意。', 'JMeter の HTML レポートは、ラベルごとに直近の 20,000 件だけで計算します（jmeter.reportgenerator.statistic_window の既定値）。件数が 20,000 件を超えるラベルは、全件で計算する本レポートと値が異なります。'),
+        @(7, '90%tile / 95%tile / 99%tile / 99.9%tile（パーセンタイル）', '90th / 95th / 99th pct・pct1ResTime（90）/ pct2ResTime（95）/ pct3ResTime（99）', 'ms', '全件を小さい順に並べ、位置 = X ×（件数 + 1）÷ 100 の前後の値を直線で補間した値（JMeter の HTML レポートと同じ算出方法）。位置が 1 未満なら最小、件数以上なら最大。', '全体の X% の操作がこの値以下になる応答時間。「ほとんどの利用者が経験する遅い側の応答時間」で、画面の性能要件は 90%tile や 95%tile で決めることが多い指標です。', '既定の判定の基準は、画面操作の 90%tile が 3,000 ms 以下です（-Percentile 50 / 90 / 95 / 99、-ResponseTimeLimit で変更）。基準の 80% を超えたら「余裕が少ない」として注意。', 'JMeter の HTML レポートは、ラベルごとに直近の 20,000 件だけで計算します（jmeter.reportgenerator.statistic_window の既定値）。件数が 20,000 件を超えるラベルは、全件で計算する本レポートと値が異なります。'),
         @(8, '75%tile', '-', 'ms', 'No.7 と同じ方法（X = 75）。', '分布の形をつかむ補助。中央値～90%tile の間の広がり。', '', ''),
         @(9, '標準偏差', 'Std. Dev.', 'ms', '√（応答時間の 2 乗の平均 − 平均の 2 乗）（母標準偏差）。', '応答時間のばらつきの大きさ。', '平均と同じ程度以上なら、ばらつきが大きい状態です。', '外れ値の影響を強く受けるため、ばらつきは No.10 と合わせて判断します。'),
-        @(10, 'ばらつき（99%tile ÷ 中央値）', '-', '倍', '99%tile ÷ 中央値。', '遅い側の操作が典型的な値の何倍か（分布の裾の重さ）。', '5 倍以上（かつ 99%tile ≧ 500 ms・件数 30 件以上）で「ばらつき大」として注意。', 'GC の停止・ロック待ち・DB の遅いクエリ・外部連携の遅延・キャッシュの有無など、一部だけが遅くなる要因で大きくなります。'),
+        @(10, 'ばらつき（99%tile ÷ 中央値）', '-', '倍', '99%tile ÷ 中央値。', '遅い側の操作が典型的な値の何倍か（分布の裾の重さ）。', '5 倍以上（かつ 99%tile 500 ms 以上・件数 30 件以上）で「ばらつき大」として注意。', 'GC の停止・ロック待ち・DB の遅いクエリ・外部連携の遅延・キャッシュの有無など、一部だけが遅くなる要因で大きくなります。'),
         @(11, '基準以内の割合（失敗を含む）', '-', '%', '応答時間が基準（-ResponseTimeLimit）以下の件数 ÷ 件数。失敗も含みます。', '応答時間だけを見た割合です。', '種類別の割合が -Percentile の指定値（%）未満なら警告色です。', 'パーセンタイルは補間するため、割合だけでは合否は決まりません。'),
         @(12, 'スループット', 'Throughput', '件/秒・件/分', '件数 ÷（最後の終了時刻 − 最初の開始時刻）。ラベルごとは、そのラベルの最初と最後の時刻で計算（HTML レポートと同じ）。画面操作は件/分で、合計行は全件数 ÷ 試験全体の秒数 × 60 です。時系列は区間内の件数 ÷ 区間の秒数（最初と最後の区間は実行していた秒数）。', 'システムが単位時間あたりに処理した件数。', '目標の業務量（1 時間あたりの操作件数など）と比べます。画面テストのスループットは、主にスレッド数と思考時間で決まります（1 スレッドの 1 回の操作 ≒ 応答時間 + 思考時間）。', 'ランプアップ・停止の前後を含むため、定常状態のスループットより小さくなります。定常状態の値は時系列シートで確認します。'),
         @(13, '受信 / 送信（KB/秒）', 'Received / Sent KB/sec（bytes / sentBytes 列）', 'KB/秒', 'bytes（受信）・sentBytes（送信）の合計 ÷ 1,024 ÷ 秒（No.12 と同じ秒数）。', 'ネットワークの使用量。', '回線・LB の帯域に近い場合は、ネットワークが制約になっている可能性があります。', '受信はヘッダと本文の合計です。リクエストの受信は、埋め込みリソースの受信を含みます。'),
@@ -6618,23 +6730,23 @@ function Build-Guide {
     # ---------------------------------------------------------------- 画面テストの指標
     $sh = New-Sheet $book '画面テストの指標'
     $last = 7
-    $r = Sheet-Header $sh '画面テストの指標（画面操作・埋め込みリソース・セッション）' $sub 'jmeter_scrn_tool の JMX は、画面一覧の 画面ID・画面名・操作 が同じ行を 1 つの画面操作（Transaction Controller）にまとめ、リクエストの中で埋め込みリソースを取得し、セッション切れ・ログインの成否を記録します。それらの結果の分け方と、画面テストに固有の項目の意味です。' $last
+    $r = Sheet-Header $sh '画面テストの指標（画面操作・埋め込みリソース・セッション）' $sub 'jmeter_scrn_tool の JMX は、画面一覧の画面ID・画面名・操作が同じ行を 1 つの画面操作（Transaction Controller）にまとめ、リクエストの中で埋め込みリソースを取得し、セッション切れ・ログインの成否を記録します。それらの結果の分け方と、画面テストに固有の項目の意味です。' $last
     SetWs $sh 2 @(22, 26, 9, 50, 50, 8)
     $sh.FreezeRows = 5
     $tb = Guide-Table $sh $r @((Col '項目' '' '' 1 $true), (Col 'レポートの表記・ラベル' '' '' 1 $true), (Col '単位' '' 'c' 1 $true), (Col '意味・算出方法' '' '' 1 $true), (Col '見方・注意点' '' '' 2 $true)) @(
-        @('画面操作', 'S01_画面ID_画面名_操作（画面操作（ラベル））', '-', '利用者の 1 回の操作（画面の表示・ボタンの押下）。JMX の Transaction Controller（親サンプルを作らない設定）が、その中のリクエストが終わったときに 1 行を JTL に書きます。JTL の responseMessage が「Number of samples in transaction : N, number of failing samples : M」の行です。', 'サマリーの判定・画面別統計・応答時間分布の単位です。番号（S01・S02 …）は画面一覧の順番です。'),
-        @('画面操作の応答時間', '画面別統計の 平均・パーセンタイル', 'ms', 'その画面操作の中のリクエストの応答時間の合計（リダイレクト・埋め込みリソースの取得・Ajax を含む）。思考時間（Flow Control Action の一時停止）とタイマー・前処理 / 後処理の時間は含みません（Transaction Controller の「タイマーを含める」をオフにしています）。', '利用者が操作してから画面が表示し終わるまでの待ち時間の目安です。JMeter はリクエスト・埋め込みリソースを順番に（埋め込みリソースは設定 embedded_parallel の本数で並列に）取得するため、ブラウザの表示時間と完全には一致しません。JavaScript の実行・描画の時間は含みません。'),
-        @('画面操作のエラー', '画面別統計の エラー・エラー率', '件・%', 'その画面操作のリクエスト（とサブリクエスト）のうち 1 つでも失敗した場合に、画面操作をエラーとします（JTL の success = false）。', 'エラーの原因はリクエストの単位で調べます（エラー分析シートはリクエストの単位）。'),
+        @('画面操作', 'S01_画面ID_画面名_操作（画面操作（ラベル））', '-', '利用者の 1 回の操作（画面の表示・ボタンの押下）。JMX の Transaction Controller（親サンプルを作らない設定）が、その中のリクエストが終わったときに 1 行を JTL に書きます。JTL の responseMessage が「Number of samples in transaction : N, number of failing samples : M」の行です。M が 1 以上なら、success が true でもエラーとして数えます（ログインの失敗などで途中から次の反復へ移ると、JMeter は最後のリクエストの成否だけを success に書くため）。', 'サマリーの判定・画面別統計・応答時間分布の単位です。番号（S01・S02 …）は画面一覧の順番です。'),
+        @('画面操作の応答時間', '画面別統計の「平均」「パーセンタイル」', 'ms', 'その画面操作の中のリクエストの応答時間の合計（リダイレクト・埋め込みリソースの取得・Ajax を含む）。思考時間（Flow Control Action の一時停止）とタイマー・前処理 / 後処理の時間は含みません（Transaction Controller の「タイマーを含める」をオフにしています）。', '利用者が操作してから画面が表示し終わるまでの待ち時間の目安です。JMeter はリクエスト・埋め込みリソースを順番に（埋め込みリソースは設定 embedded_parallel の本数で並列に）取得するため、ブラウザの表示時間と完全には一致しません。JavaScript の実行・描画の時間は含みません。'),
+        @('画面操作のエラー', '画面別統計の「エラー」「エラー率」', '件・%', 'その画面操作のリクエスト（とサブリクエスト）のうち 1 つでも失敗した場合に、画面操作をエラーとします（JTL の success = false）。', 'エラーの原因はリクエストの単位で調べます（エラー分析シートはリクエストの単位）。'),
         @('リクエスト', 'S01-1_リクエスト名（リクエスト（ラベル））', '-', '画面一覧の 1 行の HTTP リクエスト（画面本体の HTML・フォームの送信・Ajax）。番号は「画面操作の番号-その中の順番」です。', 'リクエスト別統計・エラー分析・周期・スパイク分析の単位です。リクエストの応答時間は、そのリクエストのリダイレクトと埋め込みリソースの取得を含みます。'),
-        @('リクエスト数', '画面別統計の リクエスト数', '件', 'その画面操作に含まれるリクエストのラベルの種類の数。', '画面一覧の行の数と一致しない場合は、有効でない行・条件で実行しなかった行があります。'),
-        @('画面操作に占める割合', '画面操作の内訳の 画面操作に占める割合', '%', 'リクエストの平均応答時間 × リクエストの件数 ÷ 画面操作の件数 ÷ 画面操作の平均応答時間。', '割合の大きいリクエストが、その画面操作の待ち時間の主な要因です。合計が 100% にならない場合は、失敗・中断で一部のリクエストを実行しなかった操作があります。'),
+        @('リクエスト数', '画面別統計の「リクエスト数」', '件', 'その画面操作に含まれるリクエストのラベルの種類の数。', '画面一覧の行の数と一致しない場合は、有効でない行・条件で実行しなかった行があります。'),
+        @('画面操作に占める割合', '画面操作の内訳の「画面操作に占める割合」', '%', 'リクエストの平均応答時間 × リクエストの件数 ÷ 画面操作の件数 ÷ 画面操作の平均応答時間。', '割合の大きいリクエストが、その画面操作の待ち時間の主な要因です。合計が 100% にならない場合は、失敗・中断で一部のリクエストを実行しなかった操作があります。'),
         @('サブリクエスト', 'S01-1_リクエスト名-0、-1 …（埋め込みリソースシート）', '-', 'リクエストの中で取得したリダイレクト先（302 / 303 の各段）と埋め込みリソース。JTL のサブ結果（jmeter.save.saveservice.subresults=true）の行で、ラベルは親のリクエストのラベル + 「-番号」です。', '親のリクエストの応答時間・件数に含まれるため、リクエスト別統計とは別に集計します（二重に数えない）。'),
-        @('埋め込みリソースの種類', '埋め込みリソースの 種類', '-', 'URL の拡張子から判定: 画像（png・jpg・gif・svg・webp・ico など）/ CSS / JavaScript（js・mjs）/ フォント（woff・woff2・ttf など）/ その他（HTML・リダイレクトの各段など）。', '種類ごとの件数・エラー・平均応答時間・平均受信サイズで、どの種類のリソースが重いかを確認します。'),
-        @('応答時間の合計', '埋め込みリソースの 応答時間の合計(秒)', '秒', 'その URL のサブリクエストの応答時間の合計。', '合計が大きい URL ほど、画面の表示時間への影響が大きいリソースです（件数 × 平均）。キャッシュ（cache_manager）・圧縮・画像の最適化の候補です。'),
+        @('埋め込みリソースの種類', '埋め込みリソースの「種類」', '-', 'URL の拡張子から判定: 画像（png・jpg・gif・svg・webp・ico など）/ CSS / JavaScript（js・mjs）/ フォント（woff・woff2・ttf など）/ その他（HTML・リダイレクトの各段など）。', '種類ごとの件数・エラー・平均応答時間・平均受信サイズで、どの種類のリソースが重いかを確認します。'),
+        @('応答時間の合計', '埋め込みリソースの「応答時間の合計(秒)」', '秒', 'その URL のサブリクエストの応答時間の合計。', '合計が大きい URL ほど、画面の表示時間への影響が大きいリソースです（件数 × 平均）。キャッシュ（cache_manager）・圧縮・画像の最適化の候補です。'),
         @('セッション切れの検出', 'run_info.txt の session_expired・エラーの分類「セッション切れ」', '回・件', '差し込み要素 session_check が、ログイン画面の URL に戻された応答（設定 session_login_url）や、タイムアウトの文言（設定 session_expired_texts）を検出した回数。検出したリクエストは「セッション切れ: …」のメッセージで失敗になり、設定 session_expired_action（既定: 次の反復へ進む）のとおりに動きます。', 'セッションのタイムアウト・クッキーの不備・同じユーザーの同時ログインなどで、以降の画面が正しく動いていない可能性があります（問題点「セッション」）。'),
         @('ログイン成功 / ログイン失敗', 'run_info.txt の login_ok・login_ng', '回', '処理区分が「ログイン」の行（ログインの画面操作）の成否を数えた回数（差し込み要素 login_control）。ログインに失敗すると、設定 login_failure_action（既定: 次の反復へ進む）のとおりに動きます。', 'ログインの失敗が 1 回以上あると問題点「ログイン」（警告）です。ログイン方式が once（初回のみログイン）の場合は、セッション切れの後の再ログインも数えます。'),
         @('画面操作の件数・リクエストの件数（失敗）', 'run_info.txt の tx_total・tx_ng・req_total・req_ng', '件', 'JMX の結果ログ出力（差し込み要素 result_log）が数えた件数と失敗の件数。テスト終了処理が run_info.txt に書きます。', 'JTL の件数と比べ、レポートが同じ実行の結果から作られているかを確認します（試験情報シートのデータの照合）。'),
-        @('エラーの分類（画面テスト）', 'エラー分析の 分類', '-', 'セッション切れ（ログイン画面に戻された）= 失敗のメッセージが「セッション切れ」。エラー画面・エラー文字列の検出 = HTTP 4xx・5xx 以外で、「含まない」の検証（エラー検出文字列・設定 error_texts）が失敗。画面検証エラー = 「含む」の検証（画面検証文字列）が失敗（期待した画面でない）。ほかに HTTP 5xx / 4xx / 3xx・応答時間超過・タイムアウト・接続エラー・名前解決・TLS エラー・その他。', '画面テストのエラーは HTTP 200 のまま起きることが多い（エラー画面・ログイン画面が 200 で返る）ため、分類で原因の方向を判断します。'),
+        @('エラーの分類（画面テスト）', 'エラー分析の「分類」', '-', 'セッション切れ（ログイン画面に戻された）= 失敗のメッセージが「セッション切れ」。エラー画面・エラー文字列の検出 = HTTP 4xx・5xx 以外で、「含まない」の検証（エラー検出文字列・設定 error_texts）が失敗。画面検証エラー = 「含む」の検証（画面検証文字列）が失敗（期待した画面でない）。ほかに HTTP 5xx / 4xx / 3xx・応答時間超過・タイムアウト・接続エラー・名前解決・TLS エラー・その他。', '画面テストのエラーは HTTP 200 のまま起きることが多い（エラー画面・ログイン画面が 200 で返る）ため、分類で原因の方向を判断します。'),
         @('実行方法', 'run_info.txt の mode（GUI / CLI）', '-', 'JMeter を GUI で実行したか、CLI（jmeter -n）で実行したか。テスト開始処理が記録します。', 'GUI での実行は、GUI のリスナー（結果ツリー・統計）がメモリと CPU を使います。長時間・多スレッドの試験は CLI での実行も検討します。'),
         @('ログイン方式', 'run_info.txt の login_mode（each / once / none）', '-', 'each = 反復（ループ）ごとにログインからやり直す。once = 各スレッドで最初だけログインし、以降は業務の画面だけを繰り返す（セッション切れのときは再ログイン）。none = ログインの行が無い。', 'once は 1 回のログインで長くセッションを使うため、セッションのタイムアウト・同時ログインの制限の影響を受けやすくなります。'),
         @('ループ回数（無限）', 'run_info.txt の loops = -1', '回', 'スレッドグループのループ回数。-1 は無限で、JMeter の GUI の停止ボタンで停止するまで繰り返します。', '停止は「停止」（実行中のリクエストを中断）と「シャットダウン」（実行中のリクエストの完了を待ってから止める）があります。「停止」で中断したリクエストはエラーとして記録されることがあります。'),
@@ -6658,13 +6770,13 @@ function Build-Guide {
         @('R03', 'エラー', '画面操作ごとのエラー率が基準を超える（最大 15 件まで表示）', (Cv '重大' 'wb'), '-ErrorRateLimit', '主なエラーの種類に応じた対応（R04）を行います。'),
         @('R04', 'エラー', 'エラーの種類（分類）ごとの件数。HTTP 5xx・タイムアウト・接続エラー・セッション切れは警告、それ以外の分類は注意', (Cv '警告 / 注意' 'w'), '-', '分類ごとの対応: 5xx = サーバのログ・リソース、4xx = URL・送信データ・CSRF トークン・権限、セッション切れ = セッションのタイムアウト・クッキー・同時ログイン、エラー画面の検出 = 応答の画面の内容・テストデータ、画面検証エラー = 画面検証文字列・前の画面から引き継ぐ値、応答時間超過 = 遅い原因、タイムアウト = サーバの処理・タイムアウト値、接続エラー = サーバ・LB の状態・接続数。'),
         @('R05', 'エラー', 'エラー 10 件以上のうち 50% 以上が、全体の 10% の時間に集中', (Cv '注意' 'w'), '-', '同じ時刻のサーバ側の事象（再起動・GC・バッチ・スケールイン・ネットワークの切断）を確認します。停止の操作の時刻であれば、停止による中断です。'),
-        @('R06', '応答時間', '画面操作の X%tile が基準を超える（既定 90%tile ≦ 3,000 ms）', (Cv '重大' 'wb'), '-Percentile / -ResponseTimeLimit', '画面別統計の「画面操作の内訳」で割合の大きいリクエストを特定し、内訳（処理待ち = サーバ、接続、受信）と埋め込みリソース（件数・サイズ）・リダイレクトの回数を確認します。'),
+        @('R06', '応答時間', '画面操作の X%tile が基準を超える（既定の基準: 90%tile 3,000 ms 以下）', (Cv '重大' 'wb'), '-Percentile / -ResponseTimeLimit', '画面別統計の「画面操作の内訳」で割合の大きいリクエストを特定し、内訳（処理待ち = サーバ、接続、受信）と埋め込みリソース（件数・サイズ）・リダイレクトの回数を確認します。'),
         @('R07', '応答時間', '画面操作の X%tile が基準の 80% を超える（基準以内）', (Cv '注意' 'w'), '-Percentile / -ResponseTimeLimit', '負荷を増やすと基準を超える可能性があります。スレッド数を段階的に増やした試験で余裕を確認します。'),
-        @('R08', 'ばらつき', '99%tile ÷ 中央値 ≧ 5 倍（99%tile ≧ 500 ms・件数 30 件以上）', (Cv '注意' 'w'), '（固定）', '一部だけ遅くなる要因（GC・ロック・遅いクエリ・接続プールの待ち・外部連携・キャッシュの有無）を確認します。'),
-        @('R09', '突出', '最大 ≧ 90%tile × 10（最大 ≧ 3,000 ms・件数 30 件以上。R08 に該当しない場合）', (Cv '注意' 'w'), '（固定）', '突出した時刻（時系列シート）のサーバのログ・リソースを確認します。'),
-        @('R10', '安定性', '全体と画面操作ごとに、定常状態の後半 1/3 の平均応答時間 ≧ 前半 1/3 × 1.2（差 30 ms 以上。画面操作ごとは前半・後半とも 10 件以上・最大 8 件まで表示）', (Cv '警告' 'w'), '（固定）', 'メモリリーク・接続プールの枯渇・セッション情報やデータの肥大化など、時間とともに悪化する要因を確認し、長時間の試験で再確認します。'),
-        @('R11', '安定性', 'スループットが後半 < 前半 × 0.8', (Cv '注意' 'w'), '（固定）', '同じスレッド数でスループットが下がる場合は、応答時間の増加（サーバ側）か、JMeter 側の上限を確認します。'),
-        @('R12', '接続', '平均 Connect ≧ 50 ms かつ平均応答時間の 20% 以上', (Cv '注意' 'w'), '（固定）', 'KeepAlive の設定（設定 keep_alive）、TLS のハンドシェイク、ロードバランサ・プロキシを確認します。'),
+        @('R08', 'ばらつき', '99%tile が中央値の 5 倍以上（99%tile 500 ms 以上・件数 30 件以上）', (Cv '注意' 'w'), '（固定）', '一部だけ遅くなる要因（GC・ロック・遅いクエリ・接続プールの待ち・外部連携・キャッシュの有無）を確認します。'),
+        @('R09', '突出', '最大が 90%tile の 10 倍以上（最大 3,000 ms 以上・件数 30 件以上。R08 に該当しない場合）', (Cv '注意' 'w'), '（固定）', '突出した時刻（時系列シート）のサーバのログ・リソースを確認します。'),
+        @('R10', '安定性', '全体と画面操作ごとに、定常状態の後半 1/3 の平均応答時間が前半 1/3 の 1.2 倍以上（差 30 ms 以上。画面操作ごとは前半・後半とも 10 件以上・最大 8 件まで表示）', (Cv '警告' 'w'), '（固定）', 'メモリリーク・接続プールの枯渇・セッション情報やデータの肥大化など、時間とともに悪化する要因を確認し、長時間の試験で再確認します。'),
+        @('R11', '安定性', '定常状態の後半 1/3 のスループットが前半 1/3 の 80% 未満', (Cv '注意' 'w'), '（固定）', '同じスレッド数でスループットが下がる場合は、応答時間の増加（サーバ側）か、JMeter 側の上限を確認します。'),
+        @('R12', '接続', '平均 Connect が 50 ms 以上、かつ平均応答時間の 20% 以上', (Cv '注意' 'w'), '（固定）', 'KeepAlive の設定（設定 keep_alive）、TLS のハンドシェイク、ロードバランサ・プロキシを確認します。'),
         @('R13', 'Apdex', '全体の Apdex が 0.70 未満なら警告、0.70 以上 0.85 未満なら注意', (Cv '警告 / 注意' 'w'), '-ApdexSatisfied / -ApdexTolerated', 'Apdex の低い画面操作から改善します。'),
         @('R14', 'データ量', '件数 30 件未満の画面操作がある', '情報', '-', '判定に使う場合は実行時間を延ばして件数を増やします。'),
         @('R15', 'セッション', 'セッション切れの検出（run_info.txt の session_expired）が 1 回以上', (Cv '警告' 'w'), '設定 session_login_url・session_expired_texts（検出の条件）', 'セッションのタイムアウト時間と思考時間・ループの間隔、クッキー管理（cookie_manager）、同じユーザーの同時ログイン（テストデータのユーザー数とスレッド数）、ロードバランサの振り分け（スティッキーセッション）を確認します。'),
@@ -6696,10 +6808,10 @@ function Build-Guide {
         @('サマリー', '試験の概要', 'JMeter / Java・実行したホスト・接続先・集計データ・結果フォルダ', 'jmeter.log（無ければ run_info.txt）の JMeter のバージョン・java.version・ホスト・OS、接続先（run_info.txt の hosts）、集計に使用したファイルと形式、結果フォルダ。'),
         @('サマリー', '主要指標', '8 つのタイル', '画面操作の総数・エラー率・スループット（件/分）・Apdex・平均応答時間・判定のパーセンタイル・99%tile（判定が 99%tile の場合は 95%tile）・最大応答時間（いずれも画面操作の単位）。基準を超えた値はバーガンディで表示します。'),
         @('サマリー', '判定基準と結果', '判定項目・基準・実績・判定・補足', 'エラー率（全体・種類別）、応答時間のパーセンタイル（画面操作別の最大）、基準を超えた画面操作の数、JMeter ログのエラー、応答時間の安定性、Apdex。判定は OK / 注意 / 警告 / NG / －（評価なし）。'),
-        @('サマリー', 'ポイント', '番号付きの文', '実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（失敗したリクエストの件数と、最も多いエラー）、応答時間の要約、最も遅い・速い画面操作、基準を超えた画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果を、数値とともに文章にしたもの。'),
+        @('サマリー', 'ポイント', '番号付きの文', '実行の概要（画面操作・リクエストの件数）、エラーの有無と主な種類（失敗したリクエストの件数と、最も多いエラー）、応答時間の要約、応答時間が最も長い画面操作・最も短い画面操作、基準を超えた画面操作、応答時間の内訳、前半・後半の変化、スパイク・周期（3 回以上）、Apdex、データの照合の結果を、数値とともに文章にしたもの。'),
         @('サマリー', '問題点・リスクと推奨対応', '重要度・観点・対象・内容・推奨される対応', '判定ロジックの条件に該当した問題点（重大・警告・注意・情報）。内容に根拠の数値を、推奨される対応に確認すべきこと・対策を示します。'),
-        @('サマリー', '画面操作 別の結果（概要）', '画面操作・件数・エラー率・平均・パーセンタイル・最大・件/分・Apdex・判定', '画面別統計シートの要約（先頭の 40 件）。'),
-        @('サマリー', 'リクエスト 別の結果（概要）', 'リクエスト・件数・エラー率・平均・パーセンタイル・最大・件/秒・Apdex・判定', '画面操作がない場合はリクエスト別統計の先頭の 40 件を表示します。'),
+        @('サマリー', '画面操作別の結果（概要）', '画面操作・件数・エラー率・平均・パーセンタイル・最大・件/分・Apdex・判定', '画面別統計シートの要約（先頭の 40 件）。'),
+        @('サマリー', 'リクエスト別の結果（概要）', 'リクエスト・件数・エラー率・平均・パーセンタイル・最大・件/秒・Apdex・判定', '画面操作がない場合はリクエスト別統計の先頭の 40 件を表示します。'),
         @('サマリー', 'シートの構成', 'シート・内容', 'このレポートに実際に出力したシートへのリンクと内容。'),
         @('画面別統計', '画面別の統計', 'No・画面操作（ラベル）', 'Transaction Controller の名前（S01_画面ID_画面名_操作）。ラベルの順（画面操作の番号順）に並べています。'),
         @('画面別統計', '画面別の統計', 'リクエスト数', 'その画面操作に含まれるリクエストのラベルの種類の数（画面テストの指標シート）。'),
@@ -6708,15 +6820,15 @@ function Build-Guide {
         @('画面別統計', '画面別の統計', 'スループット(件/分)・Apdex・判定・コメント', '基本指標 No.12・20・24。コメントは判定の理由（エラーあり・基準超過・ばらつき大・件数が少ないなど）。'),
         @('画面別統計', '画面操作ごとの応答時間（グラフ）', '平均・判定のパーセンタイル', '画面操作ごとの横棒グラフ（先頭の 30 件）。'),
         @('画面別統計', '画面操作の内訳（リクエスト）', '画面操作・リクエスト（ラベル）・件数・エラー率・平均・判定のパーセンタイル・最大・画面操作に占める割合', '画面操作ごとの、リクエスト（S01-1_～）の統計と、画面操作の平均応答時間に占める割合（画面テストの指標シート）。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', 'No・リクエスト（ラベル）', 'JTL の label（HTTP リクエストの名前 = S01-1_リクエスト名）。ラベルの名前順に並べています。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', '区分', 'HTTP（URL がある = HTTP リクエスト）/ HTTP 以外（URL が無いサンプル = JSR223 サンプラー・Debug Sampler など）。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', 'スレッドグループ', 'スレッド名からスレッド番号を除いた名前。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', '件数・エラー・エラー率', '基本指標 No.1～3。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', '平均・最小・中央値・90/95/99%tile・最大・標準偏差', '基本指標 No.4～7・9（単位 ms）。リダイレクト・埋め込みリソースの取得の時間を含みます。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', 'スループット・受信・送信・平均受信サイズ', '基本指標 No.12～14。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', '平均 Latency・平均 Connect', '基本指標 No.15・16。列が無い JTL は「-」。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', 'Apdex・判定・コメント', '基本指標 No.20・24。'),
-        @('リクエスト別統計', 'リクエスト 別の統計', '全体（合計）', 'リクエストのみを集計します。HTML レポートの Total との照合時には、サブリクエストも加えます。'),
+        @('リクエスト別統計', 'リクエスト別の統計', 'No・リクエスト（ラベル）', 'JTL の label（HTTP リクエストの名前 = S01-1_リクエスト名）。ラベルの名前順に並べています。'),
+        @('リクエスト別統計', 'リクエスト別の統計', '区分', 'HTTP（URL がある = HTTP リクエスト）/ HTTP 以外（URL が無いサンプル = JSR223 サンプラー・Debug Sampler など）。'),
+        @('リクエスト別統計', 'リクエスト別の統計', 'スレッドグループ', 'スレッド名からスレッド番号を除いた名前。'),
+        @('リクエスト別統計', 'リクエスト別の統計', '件数・エラー・エラー率', '基本指標 No.1～3。'),
+        @('リクエスト別統計', 'リクエスト別の統計', '平均・最小・中央値・90/95/99%tile・最大・標準偏差', '基本指標 No.4～7・9（単位 ms）。リダイレクト・埋め込みリソースの取得の時間を含みます。'),
+        @('リクエスト別統計', 'リクエスト別の統計', 'スループット・受信・送信・平均受信サイズ', '基本指標 No.12～14。'),
+        @('リクエスト別統計', 'リクエスト別の統計', '平均 Latency・平均 Connect', '基本指標 No.15・16。列が無い JTL は「-」。'),
+        @('リクエスト別統計', 'リクエスト別の統計', 'Apdex・判定・コメント', '基本指標 No.20・24。'),
+        @('リクエスト別統計', 'リクエスト別の統計', '全体（合計）', 'リクエストのみを集計します。HTML レポートの Total との照合時には、サブリクエストも加えます。'),
         @('リクエスト別統計', '応答時間の内訳（平均）', '接続・処理待ち・受信・平均応答時間・各割合・新規接続の割合', '基本指標 No.17・18。横棒グラフは先頭の 30 件。'),
         @('リクエスト別統計', 'スレッドグループ', '起動したスレッド数・Ramp-Up・同時に動いた最大スレッド数・件数', 'jmeter.log の「Starting N threads for group」と JTL の grpThreads の最大値。'),
         @('埋め込みリソース', '種類別の集計', '種類・件数・エラー・エラー率・平均・最大・平均受信サイズ', '埋め込みリソースの種類（画面テストの指標シート）ごとの集計。'),
@@ -6726,10 +6838,10 @@ function Build-Guide {
         @('時系列', '集計表', '平均・90%tile・95%tile・最大', '区間内の画面操作の応答時間。'),
         @('時系列', '集計表', 'スレッド数・受信・送信・平均 Connect', '区間内の allThreads の最大値、通信量（KB/秒）、Connect の平均（リクエストの単位）。'),
         @('時系列', 'グラフ', 'スループット・応答時間・エラー件数・スレッド数', '集計表の値のグラフ。スレッド数の列が無い場合は受信量のグラフ。'),
-        @('時系列', '画面操作 別の平均応答時間', '画面操作ごとの列', '区間ごとの画面操作別の平均応答時間（先頭の 20 件）。空欄はその区間に結果が無いこと。'),
+        @('時系列', '画面操作別の平均応答時間', '画面操作ごとの列', '区間ごとの画面操作別の平均応答時間（先頭の 20 件）。空欄はその区間に結果が無いこと。'),
         @('周期・スパイク分析', '判定のまとめ', '遅延サンプルの基準～JMeter 側の一時停止の兆候', '遅延サンプル（基本指標 No.25）・スパイク（No.26）・周期と時刻（No.27）・遅延の主な内訳（No.28）・新規接続と遅延・スレッドごとの再接続の間隔・JMeter 側の一時停止の兆候（No.29）の結果（リクエストの単位）。'),
         @('周期・スパイク分析', '所見', '番号付きの文', 'スパイクの有無・周期・時刻、遅延の内訳、新規接続と JMeter の再接続、JMeter 側の一時停止の兆候、遅延したリクエスト、summariser・HTML レポートの集計の粒度による見え方を文章にしたもの。'),
-        @('周期・スパイク分析', 'リクエスト 別の遅延サンプル', '遅延の基準・遅延件数・遅延の割合・スパイク中 / 外の遅延の割合・遅延 / 通常の平均・増分とその内訳・新規接続の割合', 'リクエストごとの遅延サンプル。スパイク中の遅延の割合が 10% 以上でスパイク外の 3 倍以上のリクエスト（太字の警告色）は、スパイクで遅延したリクエスト。'),
+        @('周期・スパイク分析', 'リクエスト別の遅延サンプル', '遅延の基準・遅延件数・遅延の割合・スパイク中 / 外の遅延の割合・遅延 / 通常の平均・増分とその内訳・新規接続の割合', 'リクエストごとの遅延サンプル。スパイク中の遅延の割合が 10% 以上でスパイク外の 3 倍以上のリクエスト（太字の警告色）は、スパイクで遅延したリクエスト。'),
         @('周期・スパイク分析', 'スパイクの一覧', '発生時刻・継続・前回からの間隔・毎分の秒・件数・遅延件数・遅延の平均・最大・平均 Connect・平均処理待ち・新規接続の割合・開始の最大の空白・開始の停止・主なリクエスト', 'スパイクごとの結果（先頭の 200 回）。発生時刻はスパイクの山の時刻。'),
         @('周期・スパイク分析', '毎分の何秒目か', '秒（毎分）・件数・遅延件数・遅延の割合・スパイクの山', '試験全体を時刻の秒ごとにまとめた結果と、遅延の割合の縦棒グラフ。特定の秒だけ高い場合は、時刻に同期した定期処理を疑います。'),
         @('周期・スパイク分析', 'スパイクの間隔', '間隔・回数・割合', 'スパイクの山の間隔（多い順に 10 種類）。'),
@@ -6743,7 +6855,7 @@ function Build-Guide {
         @('エラー分析', 'エラーの種類別', '分類', 'セッション切れ（ログイン画面に戻された）・HTTP 5xx（サーバエラー）・HTTP 4xx（リクエストエラー）・HTTP 3xx（リダイレクト）・エラー画面・エラー文字列の検出・画面検証エラー（期待した画面・文字列でない）・応答時間超過（検証）・タイムアウト・接続エラー・名前解決・TLS エラー・その他。応答コードとメッセージ・検証のメッセージから判定します（画面テストの指標シート）。'),
         @('エラー分析', 'エラーの種類別', '応答コード・応答メッセージ・検証メッセージ', 'JTL の responseCode・responseMessage・failureMessage（失敗した最初の検証のメッセージ）。数字だけが違うメッセージは同じ種類にまとめます。'),
         @('エラー分析', 'エラーの種類別', '件数・エラー中の割合・発生したリクエスト・最初 / 最後の発生', 'その種類のエラーの件数、全エラーに対する割合、件数の多いリクエスト（上位 3 つ）、最初と最後の発生時刻。'),
-        @('エラー分析', 'リクエスト 別のエラー件数', '分類ごとの列', 'リクエストごと・分類ごとのエラーの件数。'),
+        @('エラー分析', 'リクエスト別のエラー件数', '分類ごとの列', 'リクエストごと・分類ごとのエラーの件数。'),
         @('エラー分析', '応答コードの内訳', '応答コードごとの列', 'リクエストごとの応答コード（HTTP ステータス）の件数（多い順に 10 種類 + その他）。2xx・3xx 以外は警告色。'),
         @('エラー分析', 'エラーの例・エラーの詳細', '発生日時・リクエスト・応答コード・送信した内容・応答本文・検証の結果', '集計元のエラー例を最大 100 件、error_detail.xml または scrn_result.log の詳細を最大 50 件表示します。本文は記録のある場合に先頭 600 文字まで表示します。'),
         @('ログ分析', '実行環境', 'JMeter・Java・OS・ホスト・CPU 数・最大ヒープ・文字コード・JMX・ログの期間', 'jmeter.log の起動時の情報。'),
@@ -6783,7 +6895,7 @@ function Build-Guide {
         @(4, 'HTTP は 200 だが、エラー画面の検出・画面検証エラーが多い', 'エラー分析', '業務エラー（入力エラー・データの重複・在庫なし）、テストデータの不足、画面検証文字列の誤り（画面の文言の変更）、前の画面の値（ID など）の抽出の失敗。', 'エラーの詳細の応答本文を見ます。抽出（正規表現抽出・CSS抽出・JSON抽出）の変数が空でないか、Debug Sampler（差し込み要素 debug_sampler）で確認します。'),
         @(5, 'エラー率が高く、HTTP 5xx（500・502・503・504）が多い', 'エラー分析・時系列', 'サーバ内部の例外、処理の過負荷、接続プール・スレッドの枯渇、依存先（DB・外部連携）の障害、ゲートウェイのタイムアウト（504）。', '同時刻のアプリケーション・AP サーバ・DB のログ、CPU・メモリ・接続数を確認します。スレッド数を下げて再現するかを確認し、負荷に依存するかを切り分けます。'),
         @(6, '埋め込みリソースで 404 が多い', '埋め込みリソース', '存在しない画像・CSS・JavaScript、外部のサイトのリソース（広告・解析）の取得。', '設定 embedded_exclude で除外するか、embedded_include を空欄（同じホストだけ）にします。画面の不具合であれば開発者に連絡します。'),
-        @(7, '画面操作の応答時間が長いが、画面本体のリクエストは速い', '画面別統計・埋め込みリソース', '埋め込みリソースの件数・サイズが大きい、キャッシュが効いていない（cache_manager が OFF・反復ごとにキャッシュを消去）、リダイレクトが多い、Ajax の呼び出しが多い。', '画面操作の内訳と埋め込みリソースの サブリクエスト別の集計で、時間の合計が大きいものを特定します。実際のブラウザはリソースを並列に取得しキャッシュも使うため、embedded_parallel・cache_manager の設定を実際の利用に合わせます。'),
+        @(7, '画面操作の応答時間が長いが、画面本体のリクエストは速い', '画面別統計・埋め込みリソース', '埋め込みリソースの件数・サイズが大きい、キャッシュが効いていない（cache_manager が OFF・反復ごとにキャッシュを消去）、リダイレクトが多い、Ajax の呼び出しが多い。', '画面操作の内訳と、埋め込みリソースシートのサブリクエスト別の集計で、時間の合計が大きいものを特定します。実際のブラウザはリソースを並列に取得しキャッシュも使うため、embedded_parallel・cache_manager の設定を実際の利用に合わせます。'),
         @(8, 'タイムアウト（SocketTimeoutException・Read timed out）', 'エラー分析・時系列', 'サーバの処理の遅延・停止、または設定 response_timeout / connect_timeout が短すぎる。', 'サーバの処理状況（スレッドダンプ・遅いクエリ）とタイムアウトの設定値を確認します。'),
         @(9, '接続エラー（Connection refused・reset・NoHttpResponse）', 'エラー分析・時系列', 'サーバ・ロードバランサの停止や再起動、接続数の上限、KeepAlive のタイムアウトの不一致（サーバが先に切断）。', 'サーバの起動状態・最大接続数を確認します。'),
         @(10, '応答時間が時間とともに増える（前半・後半の変化が大きい）', '時系列・サマリー', 'メモリリーク（GC の増加）、接続プール・スレッドの枯渇、セッション情報・キャッシュ・DB のデータの肥大化、ログ・一時ファイルの増加。', '長時間の試験で再確認し、GC ログ・ヒープの推移・セッション数・DB の実行計画・テーブルの件数を確認します。'),
@@ -6804,7 +6916,7 @@ function Build-Guide {
     $r = Sheet-Header $sh '用語集' $sub '画面テストと JMeter の用語です。' $last
     SetWs $sh 2 @(24, 26, 90, 8)
     $tb = Guide-Table $sh $r @((Col '用語' '' '' 1 $true), (Col '英語・JMeter での表記' '' '' 1 $true), (Col '説明' '' '' 2 $true)) @(
-        @('画面操作（トランザクション）', 'Transaction / Transaction Controller', '利用者の 1 回の操作（画面の表示・ボタンの押下）。jmeter_scrn_tool の JMX では、画面一覧の 画面ID・画面名・操作 が同じ行を 1 つの Transaction Controller にまとめ、その中のリクエストの応答時間の合計を画面操作の応答時間として記録します。'),
+        @('画面操作（トランザクション）', 'Transaction / Transaction Controller', '利用者の 1 回の操作（画面の表示・ボタンの押下）。jmeter_scrn_tool の JMX では、画面一覧の画面ID・画面名・操作が同じ行を 1 つの Transaction Controller にまとめ、その中のリクエストの応答時間の合計を画面操作の応答時間として記録します。'),
         @('リクエスト / サブリクエスト', 'Sample / Sub-result', 'リクエスト = 画面一覧の 1 行の HTTP リクエスト。サブリクエスト = リクエストの中で取得したリダイレクト先・埋め込みリソース（JTL ではラベルの末尾に -0・-1 …）。'),
         @('埋め込みリソース', 'Embedded Resources', '画面（HTML）が参照する画像・CSS・JavaScript・フォント。JMeter は HTML を解析して取得します（差し込み要素 embedded_resources）。'),
         @('応答時間', 'Response Time / elapsed', 'リクエストを送り始めてから応答を最後まで受け取るまでの時間（ms）。接続の確立を含み、思考時間（待機）は含みません。'),
@@ -6867,14 +6979,10 @@ function Invoke-Guide {
 }
 
 # ============================================================================= 入力フォルダ自動認識・選択ダイアログ
-# 既定の入力ルート（jmeter_report.bat / jmeter_report.ps1 と同階層の input）
-function Get-DefaultInputDir {
-    # jmeter_scrn_tool の JMX の結果は、JMX のフォルダ（既定 output）の results\JMX名_日時\ にできる
-    $o = Join-Path $script:ScriptDir 'output'
-    if (Test-Path -LiteralPath $o -PathType Container) { return $o }
-    return (Join-Path $script:ScriptDir 'input')
-}
-# 既定の出力フォルダ（jmeter_report.bat / jmeter_report.ps1 と同階層の output）
+# 結果フォルダを探す既定の場所（jmeter_report.ps1 と同じ階層の output）。jmeter_scrn_tool の JMX の結果は、
+# JMX のフォルダ（既定 output）の results\JMX名_日時\ にできる
+function Get-DefaultInputDir { return (Join-Path $script:ScriptDir 'output') }
+# レポートの既定の出力先（jmeter_report.ps1 と同じ階層の reports）
 function Get-DefaultOutputDir { return (Join-Path $script:ScriptDir 'reports') }
 # バイト数 → 見やすい単位（B / KB / MB / GB）
 function Format-ByteSize([long]$bytes) {
@@ -6899,9 +7007,9 @@ function Try-ParseRunTimestamp([string]$text) {
     }
     return $null
 }
-# JTL ファイルの先頭数行だけを高速に確認する（形式・perf 列の有無・先頭サンプルの時刻）
+# JTL ファイルの先頭数行だけを高速に確認する（形式・先頭サンプルの時刻）
 function Peek-JtlInfo([string]$path) {
-    $info = @{ IsXml = $false; HasPerfCols = $false; StartTime = $null }
+    $info = @{ IsXml = $false; StartTime = $null }
     if (-not $path) { return $info }
     try {
         $sr = New-Object System.IO.StreamReader($path, (New-Object System.Text.UTF8Encoding($false)), $true)
@@ -6937,7 +7045,6 @@ function Peek-JtlInfo([string]$path) {
             $dataLine = $null
             $tsIdx = 0
             if ($ix.ContainsKey('timeStamp') -and $ix.ContainsKey('elapsed')) {
-                $info.HasPerfCols = ($ix.ContainsKey('STAGE_NO') -and $ix.ContainsKey('PHASE'))
                 $tsIdx = [int]$ix['timeStamp']
                 while ($null -ne ($ln = $sr.ReadLine())) {
                     if ($ln.Trim().Length -gt 0) { $dataLine = $ln; break }
@@ -7043,8 +7150,6 @@ function Inspect-CandidateDir([string]$dir, [string]$rootDir) {
 
     # 高速メタデータ読み取り（巨大 JTL / ログは先頭のみ読む）
     $jtlInfo = if ($primaryJtl) { Peek-JtlInfo $primaryJtl.FullName } else { $null }
-    $isPerf = $false
-    $planInfo = $null
     $runInfo = $null
     if ($runInfoPath) { try { $runInfo = Read-RunInfo $runInfoPath } catch { } }
     $logInfo = if ($logPath) { Peek-JMeterLogHead $logPath } else { $null }
@@ -7100,25 +7205,11 @@ function Inspect-CandidateDir([string]$dir, [string]$rootDir) {
     } elseif ($parentCtx) {
         $nameParts.Add($parentCtx)
     }
-    $patText = if ($planInfo -and $planInfo.Pattern) { $planInfo.Pattern.Trim() } else { '' }
     $testPart = ''
-    if ($isPerf) {
-        $core = New-Object System.Collections.Generic.List[string]
-        if ($planName -and -not $runId.Equals($planName, [System.StringComparison]::OrdinalIgnoreCase) -and -not $runId.StartsWith($planName + '_', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $core.Add($planName)
-        }
-        if ($patText) { $core.Add($patText) }
-        if ($core.Count -gt 0) {
-            $testPart = ($core -join ' / ') + ' [' + $runId + ']'
-        } else {
-            $testPart = $runId
-        }
+    if ($planName -and -not $runId.Equals($planName, [System.StringComparison]::OrdinalIgnoreCase) -and -not $runId.StartsWith($planName, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $testPart = $planName + ' [' + $runId + ']'
     } else {
-        if ($planName -and -not $runId.Equals($planName, [System.StringComparison]::OrdinalIgnoreCase) -and -not $runId.StartsWith($planName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $testPart = $planName + ' [' + $runId + ']'
-        } else {
-            $testPart = $runId
-        }
+        $testPart = $runId
     }
     if (-not $primaryJtl -and $apiLog) { $testPart += ' (scrn_result.log のみ)' }
     if ($testPart) { $nameParts.Add($testPart) }
@@ -7150,13 +7241,9 @@ function Inspect-CandidateDir([string]$dir, [string]$rootDir) {
         RelPath           = $relPath
         RelDisplay        = $relDisplay
         RunId             = $runId
-        IsPerf            = $isPerf
         StructLabel       = '画面テスト'
         StructDetail      = $(if ($runInfo -and $runInfo.Contains('mode')) { '画面テスト（JMeter ' + [string]$runInfo['mode'] + ' で実行。スレッド ' + [string]$runInfo['threads'] + '・ループ ' + [string]$runInfo['loops'] + '）' } else { '画面テスト' })
         PlanName          = $planName
-        Pattern           = $patText
-        Factors           = if ($planInfo) { $planInfo.Factors } else { '' }
-        TotalSec          = if ($planInfo) { $planInfo.TotalSec } else { $null }
         Host              = $(if ($runInfo -and $runInfo.Contains('hosts') -and [string]$runInfo['hosts']) { [string]$runInfo['hosts'] } elseif ($logInfo) { $logInfo.Host } else { '' })
         SourcePath        = $primarySource.FullName
         SourceName        = $primarySource.Name
@@ -7342,16 +7429,13 @@ function Get-DialogColors {
 # フォーカス中の候補の詳細プレビュー文字列を作る
 function Format-CandidateDetail($cand, [string]$outputTarget) {
     if ($null -eq $cand) {
-        return '一覧からディレクトリを選択すると、検出したファイルと出力予定のパスが表示されます。'
+        return '一覧から結果フォルダを選択すると、見つかったファイルとレポートの出力先を表示します。'
     }
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('選択名       : ' + $cand.DisplayName)
+    $lines.Add('結果の名前   : ' + $cand.DisplayName)
     $lines.Add('対象フォルダ : ' + $cand.Dir)
     $meta = New-Object System.Collections.Generic.List[string]
     $meta.Add($cand.StructDetail)
-    if ($cand.Pattern) { $meta.Add('パターン: ' + $cand.Pattern) }
-    if ($cand.Factors) { $meta.Add('負荷倍率: ' + $cand.Factors) }
-    if ($null -ne $cand.TotalSec) { $meta.Add('総実行時間: ' + (DurJa $cand.TotalSec)) }
     if ($cand.Host) { $meta.Add('接続先: ' + $cand.Host) }
     $lines.Add('構成・内容   : ' + ($meta -join ' ／ '))
     $lines.Add('検出ファイル : ' + $cand.DetectedFiles)
@@ -7401,7 +7485,7 @@ function Update-CandidateGrid($st) {
         $kw = $st.Controls.FilterBox.Text.Trim()
         foreach ($c in $st.Candidates) {
             if ($kw.Length -gt 0) {
-                $hay = $c.DisplayName + ' ' + $c.RelDisplay + ' ' + $c.RunId + ' ' + $c.StructLabel + ' ' + $c.Pattern + ' ' + $c.PlanName + ' ' + $c.ExecTimeText
+                $hay = $c.DisplayName + ' ' + $c.RelDisplay + ' ' + $c.RunId + ' ' + $c.StructLabel + ' ' + $c.PlanName + ' ' + $c.ExecTimeText
                 if ($hay.IndexOf($kw, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
             }
             $isChecked = $st.CheckedDirs.Contains($c.Dir)
@@ -7413,12 +7497,12 @@ function Update-CandidateGrid($st) {
             $inDir = $st.InputDir
             if ($st.Candidates.Count -eq 0) {
                 if (-not (Test-Path -LiteralPath $inDir -PathType Container)) {
-                    $emptyLbl.Text = "入力フォルダが見つかりません:`r`n" + $inDir + "`r`n`r`ninput フォルダを作成して結果フォルダを配置後に「再読込」するか、「参照...」でフォルダを指定してください。"
+                    $emptyLbl.Text = "フォルダが見つかりません:`r`n" + $inDir + "`r`n`r`nテストを実行して結果フォルダができてから「再読込」を押すか、「参照...」で結果フォルダのある場所を選択してください。"
                 } else {
-                    $emptyLbl.Text = "レポート出力可能なディレクトリが見つかりませんでした。`r`n対象フォルダ: " + $inDir + "`r`n`r`n（*.jtl / JTL 形式の *.csv / api_result.log を含むフォルダを自動認識します）`r`n結果フォルダを配置後に「再読込」するか、「参照...」で別のフォルダを選択してください。"
+                    $emptyLbl.Text = "レポートを作成できる結果フォルダが見つかりません。`r`n探した場所: " + $inDir + "`r`n`r`n（*.jtl、JTL 形式の *.csv、scrn_result.log のどれかがあるフォルダを探します）`r`nテストを実行してから「再読込」を押すか、「参照...」で別の場所を選択してください。"
                 }
             } else {
-                $emptyLbl.Text = '絞り込み条件に一致するディレクトリがありません。'
+                $emptyLbl.Text = '絞り込みの条件に一致する結果フォルダがありません。'
             }
             $emptyLbl.Visible = $true
             $emptyLbl.BringToFront()
@@ -7719,7 +7803,7 @@ function New-CandidateDialog([string]$initialInputDir, [string]$initialOutputDir
 
     $colName = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
     $colName.Name = 'ColName'
-    $colName.HeaderText = '選択名'
+    $colName.HeaderText = '結果の名前'
     $colName.ReadOnly = $true
     $colName.AutoSizeMode = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
     $colName.FillWeight = 46
@@ -7754,7 +7838,7 @@ function New-CandidateDialog([string]$initialInputDir, [string]$initialOutputDir
 
     $colRel = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
     $colRel.Name = 'ColRel'
-    $colRel.HeaderText = 'フォルダ（input 配下）'
+    $colRel.HeaderText = 'フォルダ（output 配下）'
     $colRel.ReadOnly = $true
     $colRel.AutoSizeMode = [System.Windows.Forms.DataGridViewAutoSizeColumnMode]::Fill
     $colRel.FillWeight = 26
@@ -7989,7 +8073,7 @@ function New-CandidateDialog([string]$initialInputDir, [string]$initialOutputDir
         $f = $this.FindForm()
         if ($null -eq $f -or $null -eq $f.Tag) { return }
         $st = $f.Tag
-        $picked = Show-FolderPicker $f 'JMeter の実行結果が配置されている入力フォルダを選択してください' $st.Controls.InputBox.Text.Trim() $false
+        $picked = Show-FolderPicker $f 'JMeter の結果フォルダがある場所を選択してください' $st.Controls.InputBox.Text.Trim() $false
         if ($picked) {
             $st.Controls.InputBox.Text = $picked
             Reload-CandidateDialog $st $true
@@ -7999,7 +8083,7 @@ function New-CandidateDialog([string]$initialInputDir, [string]$initialOutputDir
         $f = $this.FindForm()
         if ($null -eq $f -or $null -eq $f.Tag) { return }
         $st = $f.Tag
-        $picked = Show-FolderPicker $f 'Excel レポートの出力先フォルダを選択してください' $st.Controls.OutputBox.Text.Trim() $true
+        $picked = Show-FolderPicker $f 'レポート（Excel）の出力先フォルダを選択してください' $st.Controls.OutputBox.Text.Trim() $true
         if ($picked) {
             $st.Controls.OutputBox.Text = $picked
             Update-CandidateDetail $st
@@ -8039,7 +8123,7 @@ function New-CandidateDialog([string]$initialInputDir, [string]$initialOutputDir
             if ($st.CheckedDirs.Contains($c.Dir)) { $chosen.Add($c) }
         }
         if ($chosen.Count -eq 0) {
-            [void][System.Windows.Forms.MessageBox]::Show($f, '出力するディレクトリを 1 つ以上選択してください。', 'JMeter レポート', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [void][System.Windows.Forms.MessageBox]::Show($f, 'レポートを作成する結果フォルダを 1 つ以上選択してください。', 'JMeter レポート', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             return
         }
         $st.OutputTarget = $outVal
@@ -8130,7 +8214,7 @@ function Show-CompletionDialog($batch) {
         [void][System.Windows.Forms.MessageBox]::Show(($lines -join "`r`n"), 'JMeter レポート出力エラー', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 }
-# 既定の対話モード: 同階層の input 配下を自動認識 → 選択ダイアログ → 同階層の output にレポート出力
+# 引数なしの場合の対話モード: output 配下の結果フォルダを探す → 選択ダイアログ → reports にレポートを出力
 function Invoke-InteractiveReport {
     $scanRoot = if ($InputPath) { FullPath ($InputPath.Trim().TrimEnd('"')) } else { Get-DefaultInputDir }
     $fixedFile = ''
@@ -8174,7 +8258,7 @@ jmeter_report.ps1 - JMeter の画面テストの結果から Excel レポート�
   jmeter_report.bat -Guide [-o <出力先.xlsx>]
 
 既定の動作（-i を省略した場合）:
-  選択ダイアログを表示します。同階層の output フォルダ（無ければ input）の配下から、結果フォルダ
+  選択ダイアログを表示します。同階層の output フォルダの配下から、結果フォルダ
   （jmeter_scrn_tool の JMX を GUI で実行した results\JMX名_日時\）を自動で認識し、選んだものを
   Excel レポートにします。既定の出力先は同階層の reports フォルダです。
 

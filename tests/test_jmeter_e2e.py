@@ -5,6 +5,7 @@ The JMX is meant for the JMeter GUI; the tests run the same JMX with "jmeter -n"
 Skipped when JMeter 5.6.3 is not found (JMETER_HOME or the usual folders).
 """
 import os
+import re
 import subprocess
 import time
 import unittest
@@ -12,7 +13,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from support import (IS_WINDOWS, REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
-                     newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_settings, update_rows,
+                     free_port, newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
+                     update_rows,
                      write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
 JMETER = find_jmeter()
@@ -122,6 +124,12 @@ class JMeterE2ETest(unittest.TestCase):
             stats = m.stats()
         info = read_run_info(d)
         self.assertEqual((info['login_ng'], info['login_ok']), ('1', '1'))
+        # the last request of the login succeeded, but the screen operation contains the failed login
+        self.assertEqual((info['tx_ng'], info['req_ng']), ('1', '1'))
+        self.assertIn('\t画面操作\tNG\t', (d / 'scrn_result.log').read_text(encoding='utf-8'))
+        _, out = self.report(d, 'bad_login')
+        self.assertIn('総合判定: 不合格', out)
+        self.assertRegex(out, r'\[重大\] S02_SC01_ログイン_ログインボタン押下 エラー率')
         self.assertEqual(stats.get('req POST /login'), 2)
         self.assertEqual(stats.get('req GET /api/notice'), 2)
         self.assertEqual(stats.get('req GET /search'), 1)
@@ -169,6 +177,56 @@ assert values.CSRF_TOKEN == 'new'
                                    capture_output=True, timeout=60)
                 self.assertEqual(p.returncode, 0, decode_output(p.stderr))
 
+    def test_session_check_compares_login_path(self):
+        """;jsessionid=... and the letter case of %XX do not hide the login page."""
+        root = ET.parse(self.jmx)
+        check = next(e for e in root.iter('JSR223Assertion') if 'セッション切れ' in e.get('testname'))
+        self.ws.path('session.groovy').write_text(check.findtext("stringProp[@name='script']"), encoding='utf-8')
+        self.ws.path('session_check.groovy').write_text("""
+import org.apache.jmeter.assertions.AssertionResult
+import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult
+class T { String getThreadName() { 't 1-1' } }
+class C { T getThread() { new T() } }
+def expired = { String url, String loginPath ->
+    def res = new HTTPSampleResult()
+    res.setURL(new URL(url))
+    res.setSampleLabel('S05-1_x')
+    def out = new AssertionResult('a')
+    new GroovyShell(new Binding(SampleResult: res, AssertionResult: out, vars: [:], props: new Properties(), ctx: new C(),
+        log: org.slf4j.LoggerFactory.getLogger('x'), Parameters: 'fail|' + loginPath + '||S01-|each|')).evaluate(new File('session.groovy'))
+    out.isFailure()
+}
+assert expired('http://h/login', '/login')
+assert expired('http://h/login?timeout=1', '/login')
+assert expired('http://h/login;jsessionid=0A1B.node1', '/login')
+assert expired('http://h/%e3%83%ad', '/%E3%83%AD')
+assert !expired('http://h/login2', '/login')
+assert !expired('http://h/app/login', '/login')
+""", encoding='utf-8')
+        lib = JMETER.parent.parent / 'lib'
+        p = subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', os.pathsep.join([str(lib / '*'), str(lib / 'ext' / '*')]),
+                            'groovy.ui.GroovyMain', 'session_check.groovy'], cwd=self.ws.dir, capture_output=True, timeout=60)
+        self.assertEqual(p.returncode, 0, decode_output(p.stderr))
+
+    def test_throughput_timer_counts_only_requests(self):
+        """The think time (Flow Control Action) must not use up the target number of requests; symbols in a password are kept."""
+        elements = self.ws.path('input', 'thr_elements.csv')
+        elements.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
+        set_elements(elements, {'throughput_timer': ('', 'ON'), 'auth_manager': ('', 'ON')})
+        settings = self.ws.path('input', 'thr_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(settings, {'throughput_per_min': '1200', 'auth_user': 'a(b', 'auth_password': 'pa)ss,x'})
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-e', elements, '-o', 'output', '-n', 'scrn_thr.jmx')
+        self.assertEqual(code, 0, out)
+        d, _ = self.run_test(self.out / 'scrn_thr.jmx', 'THREADS=6', 'LOOPS=3', *FAST)
+        rows = read_csv(d / 'result.jtl')
+        i_label, i_time = rows[0].index('label'), rows[0].index('timeStamp')
+        times = sorted(int(r[i_time]) for r in rows[1:] if re.match(r'S[0-9]+-[0-9]+_[^-]*$', r[i_label]))
+        self.assertEqual(len(times), 162)       # 9 requests x 6 threads x 3 loops
+        per_minute = (len(times) - 1) * 60000 / (times[-1] - times[0])
+        self.assertLess(per_minute, 1260)
+        self.assertGreater(per_minute, 900)     # about 700 when every think time is counted as a request
+
     def test_2_session_expiry_is_detected(self):
         with MockWebApp(max_req=4) as m:
             d, _ = self.run_test(self.jmx, 'THREADS=1', 'LOOPS=2', 'PORT=%d' % m.port, *FAST)
@@ -206,8 +264,11 @@ assert values.CSRF_TOKEN == 'new'
         with MockWebApp() as m:
             time.sleep(1.1)
             prefix = ['cmd', '/c', str(JMETER)] if IS_WINDOWS else [str(JMETER)]
+            # a port of its own: the default (4445) could belong to another JMeter on this machine
+            port = free_port()
             args = prefix + ['-n', '-t', self.jmx.name, '-j', 'shutdown_run.log', '-JTHREADS=1', '-JLOOPS=-1',
-                             '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0']
+                             '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0',
+                             '-Jjmeterengine.nongui.port=%d' % port, '-Jjmeterengine.nongui.maxport=%d' % port]
             proc = subprocess.Popen(args, cwd=str(self.out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 started = time.time()
@@ -219,7 +280,7 @@ assert values.CSRF_TOKEN == 'new'
                         break
                     time.sleep(0.5)
                 shutdown = Path(JMETER).with_name('shutdown.cmd' if IS_WINDOWS else 'shutdown.sh')
-                sd_args = ['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]
+                sd_args = (['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]) + [str(port)]
                 subprocess.run(sd_args, capture_output=True, timeout=60)
                 out, _ = proc.communicate(timeout=120)
             finally:

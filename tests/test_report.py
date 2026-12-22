@@ -3,31 +3,13 @@
 import json
 import os
 import unittest
-import xml.etree.ElementTree as ET
 import zipfile
 
-from support import REPORT, Workspace, run_ps, write_csv, xlsx_sheets, xlsx_text
+from support import REPORT, Workspace, run_ps, sheet_rows, write_csv, xlsx_text
 
 HEADER = ['timeStamp', 'elapsed', 'label', 'responseCode', 'responseMessage', 'success']
 TX = 'Number of samples in transaction : 1, number of failing samples : '
 START = 1700000000000
-
-
-def sheet_rows(path, sheet):
-    index = xlsx_sheets(path).index(sheet) + 1
-    with zipfile.ZipFile(path) as book:
-        strings = [''.join(s.itertext()) for s in ET.fromstring(book.read('xl/sharedStrings.xml'))]
-        root = ET.fromstring(book.read(f'xl/worksheets/sheet{index}.xml'))
-    rows = []
-    for row in root.findall('.//{*}row'):
-        values = []
-        for cell in row.findall('{*}c'):
-            value = cell.findtext('{*}v')
-            if value is not None:
-                values.append(strings[int(value)] if cell.get('t') == 's' else float(value))
-        if values:
-            rows.append(values)
-    return rows
 
 
 class ReportTest(unittest.TestCase):
@@ -72,8 +54,35 @@ class ReportTest(unittest.TestCase):
         self.assertIn('基準以内の割合（失敗を含む）', xlsx_text(self.ws.path('report_Items.xlsx')))
         self.assertIn(['S01_検索', 4, 1, 1, 2, 0.25], dist)
         self.assertIn(['全体', 4, 1, 1, 2, 0.25], dist)
-        self.assertIn('基準内で成功', out)
+        self.assertIn('100 ms 以内に成功したのは 1 件（25.00%）です', out)
         self.assertIn('照合', out)
+
+    def test_interrupted_screen_operation_with_failed_request_is_an_error(self):
+        """JMeter writes success=true when the last request succeeded, even if an earlier one failed."""
+        message = 'Number of samples in transaction : 2, number of failing samples : '
+        rows = [[START + i, 10, 'S02_ログイン', '200' if n == '0' else '', message + n, 'true'] for i, n in enumerate(['0', '1', '10', '0'])]
+        requests = [[START, 5, 'S02-1_認証', 200, 'OK', 'true'], [START, 5, 'S02-1_認証', 200, 'OK', 'false']]
+        tags = ''.join('<sample t="%d" ts="%d" lb="%s" rc="%s" rm="%s" s="%s"/>' % (r[1], r[0], r[2], r[3], r[4], r[5])
+                       for r in rows + requests)
+        jtl = self.result / 'result.jtl'
+        log = self.result / 'scrn_result.log'
+        for kind in ('csv', 'xml', 'log'):
+            with self.subTest(kind=kind):
+                if kind == 'csv':
+                    write_csv(jtl, [HEADER] + rows + requests)
+                elif kind == 'xml':
+                    jtl.write_text('<testResults version="1.2">' + tags + '</testResults>', encoding='utf-8')
+                else:
+                    jtl.unlink()
+                    log.write_text(''.join('2026-01-01 12:00:00.00%d\t画面操作\tOK\t200\t10\t0\tS02_ログイン\t\tT 1-1\t%s\n' % (i, r[4])
+                                           for i, r in enumerate(rows)), encoding='utf-8')
+                # run_info.txt of an older JMX counted only success=false
+                (self.result / 'run_info.txt').write_text('tx_total=4\ntx_ng=0\n', encoding='utf-8')
+                out = self.report()
+                self.assertIn('画面操作 4 件 / エラー率 50.00%', out)
+                self.assertIn('総合判定: 不合格', out)
+                if kind != 'log':
+                    self.assertIn(['4 / 2', '4 / 2', '一致'], [r[1:4] for r in sheet_rows(self.book, '試験情報')])
 
     def test_screen_throughput_and_apdex(self):
         rows = [HEADER] + [[START + 1000 * i, 800, 'S01_検索', 200, TX + '0', 'true'] for i in range(4)]
@@ -89,7 +98,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn('画面操作の基準', summary[tile + 2][-1])
         total = next(r for r in sheet_rows(self.book, '画面別統計') if r[0] == '全体（合計）')
         self.assertEqual(detail[6], total[-2])
-        self.assertIn('満足 1000 ms 以下・許容 3000 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        self.assertIn('満足 1,000 ms 以下・許容 3,000 ms 以下', str(sheet_rows(self.book, '試験情報')))
 
         self.assertIn('総合判定: 要確認', self.report('-ApdexSatisfied', 500, '-ApdexTolerated', 1500))
         summary = sheet_rows(self.book, 'サマリー')
@@ -109,15 +118,15 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(request[6], 2 / 1.501)
         self.assertEqual(request[7], 0.75)
         self.assertIn('注意', next(r for r in summary if str(r[0]).startswith('Apdex（T=')))
-        self.assertIn('満足 500 ms 以下・許容 1500 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        self.assertIn('満足 500 ms 以下・許容 1,500 ms 以下', str(sheet_rows(self.book, '試験情報')))
         (self.result / 'jmeter.log').write_text(
             '2026-01-01 12:00:00,000 INFO o.a.j.JMeter: Setting JMeter property: '
             'jmeter.reportgenerator.apdex_satisfied_threshold=1600\n', encoding='utf-8')
         self.report()
-        self.assertIn('満足 1600 ms 以下・許容 4800 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        self.assertIn('満足 1,600 ms 以下・許容 4,800 ms 以下', str(sheet_rows(self.book, '試験情報')))
         write_csv(path, rows + [[START, 800, 'S01_検索', 200, TX + '0', 'true']])
         self.report('-ResponseTimeLimit', 2401)
-        self.assertIn('満足 800 ms 以下・許容 2401 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        self.assertIn('満足 800 ms 以下・許容 2,401 ms 以下', str(sheet_rows(self.book, '試験情報')))
 
     def test_cookie_warnings_are_counted_by_severity(self):
         write_csv(self.result / 'result.jtl', [HEADER, [START, 10, '検索', 200, 'OK', 'true']])
@@ -314,6 +323,27 @@ class ReportTest(unittest.TestCase):
         self.assertIn('総合判定: 要確認', out)
         self.assertIn('成功と推定', out)
         self.assertIn(['全体', 1, 1, 0, 0, 1], sheet_rows(self.book, '応答時間分布'))
+
+    def test_labels_are_listed_in_screen_order(self):
+        rows = [HEADER]
+        for i, n in enumerate((10, 2, 1, 11, 9)):
+            rows += [[START + i, 100, f'S01-{n}_部品', '200', 'OK', 'true'],
+                     [START + i, 100, f'S{n:02d}_画面', '200', TX + '0', 'true']]
+        write_csv(self.result / 'result.jtl', rows)
+        self.report()
+        labels = [r[1] for r in sheet_rows(self.book, 'リクエスト別統計') if str(r[1:2]).startswith("['S01-")]
+        self.assertEqual(labels[:5], [f'S01-{n}_部品' for n in (1, 2, 9, 10, 11)])
+        labels = [r[1] for r in sheet_rows(self.book, '画面別統計') if str(r[1:2]).endswith("_画面']")]
+        self.assertEqual(labels[:5], [f'S{n:02d}_画面' for n in (1, 2, 9, 10, 11)])
+
+    def test_error_kinds_over_limit_are_noted(self):
+        rows = [HEADER] + [[START + i, 100, 'S01-1_検索', '500', 'E' + ''.join(chr(97 + int(c)) for c in f'{i:03d}'), 'false']
+                           for i in range(105)]
+        write_csv(self.result / 'result.jtl', rows)
+        self.report()
+        text = str(sheet_rows(self.book, 'エラー分析'))
+        self.assertIn('105 種類', text)
+        self.assertIn('上位 100 種類', text)
 
     def test_optional_counts_and_log_warnings(self):
         write_csv(self.result / 'result.jtl', [HEADER, [START, 1, '検索', 200, 'OK', 'true']])

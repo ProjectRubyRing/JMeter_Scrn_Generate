@@ -4021,7 +4021,6 @@ namespace JmCsvEditor
             int n = Math.Max(1, Math.Max(Doc.ColumnCount, Doc.VarNames.Length));
             if (ColumnCount < n)
             {
-                int unit = Math.Max(5, TextRenderer.MeasureText("0000000000", Font).Width / 10);
                 List<DataGridViewColumn> add = new List<DataGridViewColumn>();
                 for (int k = ColumnCount; k < n; k++) add.Add(NewColumn(k, (int)(110 * UiScale)));
                 Columns.AddRange(add.ToArray());
@@ -5635,8 +5634,7 @@ namespace JmCsvEditor
             "yyyy-MM-ddTHH:mm:ss", "yyyy-MM-ddTHH:mm:ssZ",
             "yyyy-MM-ddTHH:mm:ss.fff", "yyyy-MM-ddTHH:mm:ss.fffZ",
             "yyyy-MM-ddTHH:mm:sszzz", "yyyy-MM-ddTHH:mm:ss.fffzzz",
-            "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm",
-            "yyyyMMdd"
+            "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm"
         };
 
         public static string PreviewValue(string s, int maxLen)
@@ -5800,8 +5798,8 @@ namespace JmCsvEditor
                 }
                 else
                 {
-                    string sep = (b == k - 1) ? " ～ " : " ～未満 ";
-                    hb.Label = FormatEdge(lo, intBin) + sep + FormatEdge(hi, intBin);
+                    // 最後の区間だけは上限の値を含む
+                    hb.Label = FormatEdge(lo, intBin) + " ～ " + FormatEdge(hi, intBin) + (b == k - 1 ? "" : " 未満");
                 }
                 bins.Add(hb);
             }
@@ -5964,7 +5962,7 @@ namespace JmCsvEditor
             {
                 AddAlert(fd, 1, "（行全体）", "重複行",
                     "完全一致する重複行が " + dupRows.ToString("N0") + " 行（" + (fd.DupRowRate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%）あります。",
-                    "意図した繰り返しデータか確認してください（一意IDが必要なAPIでは重複エラーの原因になります）。");
+                    "意図した繰り返しかを確認してください（会員 ID など重複できない値の登録では、重複エラーの原因になります）。");
             }
 
             int topN = opt != null ? Math.Max(1, Math.Min(100, opt.TopN)) : 10;
@@ -6091,7 +6089,7 @@ namespace JmCsvEditor
                     cd.DistLabel = "全て空白";
                     cd.HasWarning = true;
                     cd.Notes.Add("全行が空白（100%）");
-                    AddAlert(fd, 2, cd.ColName, "空白", "すべてのデータ行（" + dataRows.ToString("N0") + " 行）が空白です。", "不要な列か、値の設定漏れがないか確認してください。");
+                    AddAlert(fd, 2, cd.ColName, "空白", "すべてのデータ行（" + dataRows.ToString("N0") + " 行）が空白です。", "使わない列か、値の設定漏れかを確認してください。");
                 }
                 else
                 {
@@ -6293,7 +6291,7 @@ namespace JmCsvEditor
                         cd.Notes.Add("空白率 " + (cd.EmptyRate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%");
                         AddAlert(fd, 1, cd.ColName, "空白率",
                             "空白が " + emptyCnt.ToString("N0") + " 件（" + (cd.EmptyRate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%）あります。",
-                            "必須項目でないか、データ生成漏れがないか確認してください。");
+                            "必須項目の列であれば、値の設定漏れがないかを確認してください。");
                     }
                     else if (emptyCnt > 0)
                     {
@@ -6304,16 +6302,16 @@ namespace JmCsvEditor
                         cd.HasCaution = true;
                         cd.Notes.Add("単一値（固定）");
                         AddAlert(fd, 1, cd.ColName, "単一値",
-                            "有効値 " + nonEmpty.ToString("N0") + " 件すべてが同一値「" + PreviewValue(cd.ModeValue, 40) + "」です。",
-                            "固定値の列であれば問題ありません。バリエーションが必要な列か確認してください。");
+                            "値のある " + nonEmpty.ToString("N0") + " 件すべてが同じ値「" + PreviewValue(cd.ModeValue, 40) + "」です。",
+                            "固定値でよい列であれば問題ありません。値を変える必要がある列かどうかを確認してください。");
                     }
                     else if (cd.DistinctCount >= 2 && (cd.Top1Rate >= 0.80 || (!double.IsNaN(cd.NormEntropy) && cd.NormEntropy < 0.50)))
                     {
                         cd.HasCaution = true;
-                        cd.Notes.Add("偏り大（Top1 " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%）");
+                        cd.Notes.Add("偏り大（最頻値 " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%）");
                         AddAlert(fd, 1, cd.ColName, "分布の偏り",
-                            "最頻値「" + PreviewValue(cd.ModeValue, 40) + "」が " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "% を占有しています（均等度 " + cd.NormEntropy.ToString("0.000", CultureInfo.InvariantCulture) + "）。",
-                            "負荷試験の想定比率と一致しているか確認してください。");
+                            "最頻値「" + PreviewValue(cd.ModeValue, 40) + "」が " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "% を占めています（均等度 " + cd.NormEntropy.ToString("0.000", CultureInfo.InvariantCulture) + "）。",
+                            "負荷試験で想定した比率と合っているかを確認してください。");
                     }
                     if (cd.InferredType == "混在(数値/文字)")
                     {
@@ -6321,7 +6319,7 @@ namespace JmCsvEditor
                         cd.Notes.Add("数値/文字列混在");
                         AddAlert(fd, 1, cd.ColName, "型混在",
                             "数値と非数値の文字列が混在しています（数値 " + numCnt.ToString("N0") + " 件 / 有効 " + nonEmpty.ToString("N0") + " 件）。",
-                            "異常値・未置換プレースホルダが紛れていないか確認してください。");
+                            "入力の誤りや、置き換え忘れた仮の値が混ざっていないかを確認してください。");
                     }
                     if (trimCnt > 0)
                     {
@@ -6347,14 +6345,14 @@ namespace JmCsvEditor
             if (fd.JmErrors > 0) notes.Add("JMeterエラー " + fd.JmErrors + " 件");
             if (fd.JmWarnings > 0) notes.Add("JMeter警告 " + fd.JmWarnings + " 件");
             if (warnCols > 0) notes.Add("警告列 " + warnCols + " 列");
-            if (cautionCols > 0) notes.Add("注意・偏り列 " + cautionCols + " 列");
+            if (cautionCols > 0) notes.Add("注意列 " + cautionCols + " 列");
             if (dupRows > 0) notes.Add("重複行 " + dupRows.ToString("N0") + " 行");
             if (fd.EmptyCells > 0 && warnCols == 0 && cautionCols == 0) notes.Add("空白セル " + fd.EmptyCells.ToString("N0") + " 件");
 
             if (fd.JmErrors > 0 || warnCols > 0) fd.Judgment = "要確認";
             else if (fd.JmWarnings > 0 || cautionCols > 0 || dupRows > 0) fd.Judgment = "注意";
             else fd.Judgment = "OK";
-            fd.SummaryNotes = notes.Count > 0 ? string.Join("／", notes.ToArray()) : "分布・形式ともに良好";
+            fd.SummaryNotes = notes.Count > 0 ? string.Join("／", notes.ToArray()) : "分布・形式とも問題なし";
 
             return fd;
         }
@@ -6398,7 +6396,8 @@ namespace JmCsvEditor
                     if (fd.DupRowCount > 0) res.DupRowFileCount++;
                     for (int c = 0; c < fd.Columns.Count; c++)
                     {
-                        if (!double.IsNaN(fd.Columns[c].UniqueRate)) { sumUnique += fd.Columns[c].UniqueRate; uniqCols++; }
+                        // 有効な値が無い列（空欄だけの列）は一意性を計算できないため、平均に含めない
+                        if (fd.Columns[c].NonEmptyCount > 0) { sumUnique += fd.Columns[c].UniqueRate; uniqCols++; }
                         if (fd.Columns[c].IsNumeric) res.NumericColCount++;
                     }
                 }
@@ -7705,15 +7704,19 @@ namespace JmCsvEditor
             book.Save(outPath);
         }
 
+        // -Analyze には、フォルダのほかに CSV ファイルを 1 つだけ指定することもできる
+        static bool IsFileTarget(FolderDist fd) { return File.Exists(fd.TargetDir); }
+        static string TargetText(FolderDist fd) { return (IsFileTarget(fd) ? "対象ファイル: " : "対象フォルダ: ") + fd.TargetDir; }
+
         static void BuildSummarySheet(XlsxSheet sh, FolderDist fd, string colsSheetName, string freqSheetName, string numSheetName,
             Dictionary<string, int> fileFirstColRow, List<KeyValuePair<FileDist, XlsxSheet>> detailSheets)
         {
             const int lastCol = 17; // B..Q (16 cols)
             sh.SetWs(2, 5.5, 30, 9.5, 11.5, 6.5, 8, 11, 7.5, 10, 10, 9.5, 8.5, 9, 9, 8, 34);
-            string sub = "対象フォルダ: " + fd.TargetDir + "  ／  分析日時: " + fd.GeneratedAt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture) +
+            string sub = TargetText(fd) + "  ／  分析日時: " + fd.GeneratedAt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture) +
                 "  ／  対象 CSV: " + fd.TotalFiles.ToString("N0") + " ファイル（総データ行数 " + fd.TotalDataRows.ToString("N0") + " 行）";
-            string desc = "指定フォルダ配下の CSV ファイルごとに、欠損（空白）・一意性・最頻値集中度・均等度（正規化エントロピー）・文字長・数値分布・JMeter 読み込み整合性を分析した結果です。" +
-                "アクセント色（ネイビー）は正常・見出し、バーガンディは警告・注意・偏りが大きい項目を示します。ファイル名をクリックすると詳細へ移動できます。";
+            string desc = "CSV ファイルごとに、空白・値の重複・値の偏り・文字長・数値の分布と、JMeter で正しく読み込めるかを調べた結果です。" +
+                "ネイビーは見出しと正常な項目、バーガンディは警告・注意・偏りの大きい項目です。ファイル名をクリックすると、そのファイルの詳細に移動します。";
             int r = SheetHeader(sh, "CSV データ分布分析レポート", sub, desc, lastCol);
 
             // 総合判定バナー
@@ -7724,28 +7727,29 @@ namespace JmCsvEditor
             sh.SetM(r, 2, r + 2, 4, verdict, hasWarn ? "vng" : (hasCaution ? "vng" : "vok"));
             List<string> lines = new List<string>();
             if (!hasWarn && !hasCaution)
-                lines.Add("すべての対象 CSV で、重大な欠損・極端な偏り・JMeter 読み込みエラーは検出されませんでした。");
+                lines.Add("すべての対象 CSV で、目立つ空白・極端な偏り・JMeter の読み込みエラーはありませんでした。");
             else if (hasWarn)
-                lines.Add("警告（要確認）事項が " + fd.WarnAlertCount.ToString("N0") + " 件、注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件検出されました。下のファイル別一覧および警告・注意一覧を確認してください。");
+                lines.Add("警告が " + fd.WarnAlertCount.ToString("N0") + " 件、注意が " + fd.CautionAlertCount.ToString("N0") + " 件あります。下の「検出された警告・注意一覧」で内容と対応のポイントを確認してください。");
             else
-                lines.Add("重大なエラーはありませんが、データ分布の偏り・単一値・重複行などの注意事項が " + fd.CautionAlertCount.ToString("N0") + " 件あります。");
+                lines.Add("警告はありませんが、値の偏り・単一値・重複行などの注意が " + fd.CautionAlertCount.ToString("N0") + " 件あります。意図したデータであれば問題ありません。");
             lines.Add("分析対象: " + fd.TotalFiles.ToString("N0") + " ファイル（読込成功 " + fd.ReadableFiles.ToString("N0") + " / 失敗 " + fd.ErrorFiles.ToString("N0") +
                 "）・総データ行 " + fd.TotalDataRows.ToString("N0") + " 行・総列数 " + fd.TotalCols.ToString("N0") + " 列・全体空白率 " +
                 (fd.OverallEmptyRate * 100.0).ToString("0.00", CultureInfo.InvariantCulture) + "%");
             lines.Add("JMeter チェック合計: エラー " + fd.TotalJmErrors.ToString("N0") + " 件・警告 " + fd.TotalJmWarnings.ToString("N0") +
-                " 件 ／ 重複行のあるファイル: " + fd.DupRowFileCount.ToString("N0") + " 件 ／ 偏り・注意検出列: " + fd.AlertColCount.ToString("N0") + " 列");
+                " 件 ／ 重複行のあるファイル: " + fd.DupRowFileCount.ToString("N0") + " 件 ／ 警告・注意のある列: " + fd.AlertColCount.ToString("N0") + " 列");
             sh.SetM(r, 5, r + 2, lastCol, string.Join("\n", lines.ToArray()), hasWarn ? "vtx.w" : "vtx");
             sh.SetH(r, 20.0); sh.SetH(r + 1, 20.0); sh.SetH(r + 2, 20.0);
             r += 4;
 
             // 分析概要 KV
             r = H2(sh, r, "分析条件・概要", lastCol);
-            KV(sh, r, 2, 3, 4, 9, "対象フォルダ", fd.TargetDir, "kvv");
+            KV(sh, r, 2, 3, 4, 9, IsFileTarget(fd) ? "対象ファイル" : "対象フォルダ", fd.TargetDir, "kvv");
             KV(sh, r, 10, 11, 12, lastCol, "分析日時", fd.GeneratedAt, "kvv.dt.c");
             sh.SetMinW(12, lastCol, 22.0);
             r++;
-            string scopeText = (fd.Options != null && fd.Options.Recursive ? "サブフォルダを含む" : "直下のみ") +
-                (fd.Options != null && fd.Options.IncludeTsv ? "（*.csv / *.tsv）" : "（*.csv）");
+            string scopeText = IsFileTarget(fd) ? "指定したファイルのみ"
+                : (fd.Options != null && fd.Options.Recursive ? "サブフォルダを含む" : "直下のみ") +
+                  (fd.Options != null && fd.Options.IncludeTsv ? "（*.csv / *.tsv）" : "（*.csv）");
             KV(sh, r, 2, 3, 4, 9, "検索範囲・対象拡張子", scopeText, "kvv");
             KV(sh, r, 10, 11, 12, lastCol, "総ファイルサイズ", Math.Round(fd.TotalBytes / 1024.0, 1).ToString("#,##0.0", CultureInfo.InvariantCulture) + " KB（" + fd.TotalBytes.ToString("#,##0", CultureInfo.InvariantCulture) + " バイト）", "kvv");
             r++;
@@ -7760,13 +7764,13 @@ namespace JmCsvEditor
             object[][] kpis = new object[][]
             {
                 new object[] { "対象 CSV ファイル数", fd.TotalFiles, "int", "読込成功 " + fd.ReadableFiles + " / 失敗 " + fd.ErrorFiles, fd.ErrorFiles > 0 },
-                new object[] { "総データ行数", fd.TotalDataRows, "int", "合計レコード数（見出し除く）", fd.TotalDataRows == 0 },
+                new object[] { "総データ行数", fd.TotalDataRows, "int", "見出し行を除いた合計", fd.TotalDataRows == 0 },
                 new object[] { "分析対象列数", fd.TotalCols, "int", "うち数値列 " + fd.NumericColCount + " 列", false },
                 new object[] { "全体空白率", fd.OverallEmptyRate, "pct", "空白 " + fd.TotalEmptyCells.ToString("N0") + " / 全 " + fd.TotalCells.ToString("N0") + " セル", fd.OverallEmptyRate >= 0.05 },
-                new object[] { "注意・偏り検出列", fd.AlertColCount, "int", "欠損・空白大・単一値・偏り大など", fd.AlertColCount > 0 },
-                new object[] { "重複行ありファイル", fd.DupRowFileCount, "int", "完全一致の重複行を含む CSV 数", fd.DupRowFileCount > 0 },
-                new object[] { "JMeter チェック問題", fd.TotalJmErrors + fd.TotalJmWarnings, "int", "エラー " + fd.TotalJmErrors + " / 警告 " + fd.TotalJmWarnings, (fd.TotalJmErrors + fd.TotalJmWarnings) > 0 },
-                new object[] { "平均ユニーク率", double.IsNaN(fd.AvgUniqueRate) ? (object)"－" : (object)fd.AvgUniqueRate, double.IsNaN(fd.AvgUniqueRate) ? "" : "pct1", "有効列の平均一意性（100%=全件一意）", false }
+                new object[] { "警告・注意のある列", fd.AlertColCount, "int", "列欠損・空白が多い・単一値・偏り大など", fd.AlertColCount > 0 },
+                new object[] { "重複行のあるファイル", fd.DupRowFileCount, "int", "全列が同じ行を含む CSV の数", fd.DupRowFileCount > 0 },
+                new object[] { "JMeter チェックの指摘", fd.TotalJmErrors + fd.TotalJmWarnings, "int", "エラー " + fd.TotalJmErrors + " / 警告 " + fd.TotalJmWarnings, (fd.TotalJmErrors + fd.TotalJmWarnings) > 0 },
+                new object[] { "平均ユニーク率", double.IsNaN(fd.AvgUniqueRate) ? (object)"－" : (object)fd.AvgUniqueRate, double.IsNaN(fd.AvgUniqueRate) ? "" : "pct1", "値のある列の平均（100% = 重複なし）", false }
             };
             for (int ti = 0; ti < kpis.Length; ti++)
             {
@@ -7863,7 +7867,7 @@ namespace JmCsvEditor
             }
             if (fd.Files.Count > detailSheets.Count)
             {
-                sh.SetM(r, 2, r, lastCol, "※ ファイル数が個別シート上限（" + detailSheets.Count + "）を超えているため、残りのファイルは「列別分布一覧」「頻度分布_上位値」で確認できます（-MaxSheets で上限を変更可能）。", "note");
+                sh.SetM(r, 2, r, lastCol, "※ ファイル数が個別シート上限（" + detailSheets.Count + "）を超えているため、残りのファイルは「列別分布一覧」「頻度分布_上位値」で確認できます（上限は -MaxSheets または画面の［個別詳細シート上限］で変更できます）。", "note");
                 r++;
             }
             r++;
@@ -7974,10 +7978,10 @@ namespace JmCsvEditor
             sh.SetH(r, 22.0);
             r++;
             List<string[]> toc = new List<string[]>();
-            toc.Add(new string[] { colsSheetName, "フォルダ配下の全 CSV × 全列の分布指標（型・空白率・ユニーク率・最頻値・Top1/Top3・均等度・文字長・数値要約・所見）を横断一覧化" });
-            toc.Add(new string[] { freqSheetName, "全 CSV × 全列の出現頻度 上位 " + topN + " 値と構成比・累積構成比の一覧（フィルタ対応）" });
+            toc.Add(new string[] { colsSheetName, "すべての CSV の全列の一覧（推定型・空白率・ユニーク率・最頻値と割合・均等度・文字長・数値の統計・所見）" });
+            toc.Add(new string[] { freqSheetName, "すべての CSV の各列で出現回数の多い上位 " + topN + " 値と、構成比・累積構成比の一覧（フィルタで絞り込めます）" });
             if (numSheetName != null)
-                toc.Add(new string[] { numSheetName, "数値列の詳細統計（最小・四分位・中央値・平均・90/95%tile・最大・標準偏差・IQR）および階級別ヒストグラム" });
+                toc.Add(new string[] { numSheetName, "数値列の統計値（最小・四分位・中央値・平均・90/95%tile・最大・標準偏差・IQR）と、値の範囲ごとの件数（ヒストグラム）" });
             for (int i = 0; i < detailSheets.Count; i++)
             {
                 FileDist df = detailSheets[i].Key;
@@ -8000,8 +8004,8 @@ namespace JmCsvEditor
         {
             const int lastCol = 29; // B..AC (28 cols)
             sh.SetWs(2, 5.5, 28, 6.5, 20, 14, 10, 10, 9, 9.5, 8.5, 10, 9.5, 9.5, 24, 9.5, 9.5, 9.5, 9, 11.5, 8, 8.5, 8, 11, 11, 11, 11, 11, 30);
-            string sub = "対象フォルダ: " + fd.TargetDir + "  ／  総列数: " + fd.TotalCols.ToString("N0") + " 列（全 " + fd.TotalFiles.ToString("N0") + " CSV ファイル）";
-            string desc = "全 CSV の全列を横断比較するシートです。均等度（正規化エントロピー）は 1.000 が完全均等、0.000 に近いほど一部値への偏りが大きいことを示します。オートフィルタで特定ファイル・分布特性・空白率の高い列を絞り込めます。";
+            string sub = TargetText(fd) + "  ／  総列数: " + fd.TotalCols.ToString("N0") + " 列（全 " + fd.TotalFiles.ToString("N0") + " CSV ファイル）";
+            string desc = "すべての CSV の全列を 1 行ずつ並べた一覧です。均等度（正規化エントロピー）は、1.000 に近いほど各値が同じ割合で現れ、0.000 に近いほど一部の値に偏っていることを示します。見出しのフィルタで、ファイル・分布特性・空白率などを絞り込めます。";
             int r = SheetHeader(sh, "列別データ分布一覧（全 CSV 横断）", sub, desc, lastCol);
 
             string[] hdr = new string[]
@@ -8009,7 +8013,7 @@ namespace JmCsvEditor
                 "No", "CSV ファイル", "列番号", "列名（変数名）", "推定型",
                 "データ行数", "有効件数", "空白件数", "空白率", "列欠損数",
                 "ユニーク数", "ユニーク率", "重複件数", "最頻値（Mode）", "最頻値件数",
-                "Top1占有率", "Top3占有率", "均等度", "分布特性",
+                "最頻値の割合", "上位3値の割合", "均等度", "分布特性",
                 "最小長", "平均長", "最大長",
                 "数値最小", "数値中央値", "数値平均", "数値90%tile", "数値最大",
                 "注意・所見"
@@ -8095,8 +8099,8 @@ namespace JmCsvEditor
             const int lastCol = 10; // B..J (9 cols)
             int topN = fd.Options != null ? fd.Options.TopN : 10;
             sh.SetWs(2, 28, 7, 22, 13, 8, 42, 11, 11, 11);
-            string sub = "対象フォルダ: " + fd.TargetDir + "  ／  各列の出現頻度 上位 " + topN + " 値（残りは「その他」として集約）";
-            string desc = "出現回数の多い順に構成比・累積構成比を表示します。先頭の 0 はそのまま表示します。列名から認証情報と判断した列は値を伏せます。共有前にほかの列も確認してください。";
+            string sub = TargetText(fd) + "  ／  各列の出現頻度 上位 " + topN + " 値（残りは「その他」として集約）";
+            string desc = "値を出現回数の多い順に並べ、構成比と累積構成比を示します。値の先頭の 0 は省かずに表示します。列名から認証情報と判断した列は値を伏せています。このファイルを共有する前に、ほかの列に個人情報などが含まれていないかも確認してください。";
             int r = SheetHeader(sh, "頻度分布（上位 " + topN + " 値一覧）", sub, desc, lastCol);
 
             string[] hdr = new string[] { "CSV ファイル", "列番号", "列名（変数名）", "推定型", "順位", "値（出現頻度順）", "件数", "構成比", "累積構成比" };
@@ -8167,16 +8171,16 @@ namespace JmCsvEditor
         {
             const int lastCol = 16; // B..P (15 cols)
             sh.SetWs(2, 26, 20, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 9, 9);
-            string sub = "対象フォルダ: " + fd.TargetDir + "  ／  数値列数: " + fd.NumericColCount.ToString("N0") + " 列";
-            string desc = "数値型（整数・小数）と判定された列の要約統計量（四分位数・パーセンタイル・標準偏差・IQR）と、階級別ヒストグラム度数分布です。";
-            int r = SheetHeader(sh, "数値列の統計・ヒストグラム分布", sub, desc, lastCol);
+            string sub = TargetText(fd) + "  ／  数値列数: " + fd.NumericColCount.ToString("N0") + " 列";
+            string desc = "数値（整数・小数）と判定した列の統計値と、値の範囲ごとの件数（ヒストグラム）です。IQR（四分位範囲）は 75%tile から 25%tile を引いた値で、中央の半分のデータが収まる幅を表します。";
+            int r = SheetHeader(sh, "数値列の統計・ヒストグラム", sub, desc, lastCol);
 
             // 表1: 数値統計一覧
-            r = H2(sh, r, "数値列 要約統計量一覧", lastCol);
+            r = H2(sh, r, "数値列の統計値", lastCol);
             string[] hdr1 = new string[]
             {
                 "CSV ファイル", "列名（変数名）", "数値件数", "最小", "25%tile(Q1)", "中央値(50%)",
-                "平均", "75%tile(Q3)", "90%tile", "95%tile", "最大", "標準偏差", "IQR", "0の件数", "負数件数"
+                "平均", "75%tile(Q3)", "90%tile", "95%tile", "最大", "標準偏差", "IQR", "0 の件数", "負数の件数"
             };
             int hdr1Row = r;
             for (int c = 0; c < hdr1.Length; c++) sh.SetC(r, 2 + c, hdr1[c], "th");
@@ -8214,10 +8218,10 @@ namespace JmCsvEditor
             r++;
 
             // 表2: 階級別ヒストグラム
-            r = H2(sh, r, "階級別度数分布（ヒストグラム）", lastCol);
+            r = H2(sh, r, "値の範囲ごとの件数（ヒストグラム）", lastCol);
             sh.SetM(r, 2, r, 3, "CSV ファイル", "th");
             sh.SetM(r, 4, r, 5, "列名（変数名）", "th");
-            sh.SetM(r, 6, r, 9, "階級区間", "th");
+            sh.SetM(r, 6, r, 9, "値の範囲", "th");
             sh.SetM(r, 10, r, 11, "件数", "th");
             sh.SetM(r, 12, r, 13, "構成比", "th");
             sh.SetM(r, 14, r, lastCol, "累積構成比", "th");
@@ -8315,7 +8319,7 @@ namespace JmCsvEditor
             string[] cHdr = new string[]
             {
                 "列", "列名（変数名）", "推定型", "有効件数", "空白率", "ユニーク数", "ユニーク率",
-                "最頻値（Mode）", "Top1占有率", "Top3占有率", "均等度", "分布特性", "文字長(最小/平均/最大)", "注意・所見"
+                "最頻値（Mode）", "最頻値の割合", "上位3値の割合", "均等度", "分布特性", "文字長(最小/平均/最大)", "注意・所見"
             };
             int cHdrRow = r;
             for (int c = 0; c < cHdr.Length; c++) sh.SetC(r, 2 + c, cHdr[c], "th");
@@ -8360,7 +8364,7 @@ namespace JmCsvEditor
                 {
                     ColDist c = f.Columns[ci];
                     string colTitle = "列 " + (c.ColIndex + 1) + ": " + c.ColName + "  [" + c.InferredType + " ／ " + c.DistLabel +
-                        " ／ 有効 " + c.NonEmptyCount.ToString("N0") + " 件・ユニーク " + c.DistinctCount.ToString("N0") + " 種]";
+                        " ／ 有効 " + c.NonEmptyCount.ToString("N0") + " 件・" + c.DistinctCount.ToString("N0") + " 種類]";
                     if (c.IsDate && !string.IsNullOrEmpty(c.DateMinText))
                         colTitle += "  （期間: " + c.DateMinText + " ～ " + c.DateMaxText + "）";
                     r = H3(sh, r, colTitle, lastCol);
@@ -8378,7 +8382,7 @@ namespace JmCsvEditor
                     sh.SetM(r, 3, r, 6, "値", "th");
                     sh.SetC(r, 7, "件数", "th");
                     sh.SetC(r, 8, "構成比", "th");
-                    sh.SetC(r, 9, "累積比", "th");
+                    sh.SetC(r, 9, "累積構成比", "th");
                     sh.SetH(r, 22.0);
                     int freqHdrRow = r;
                     int fr = r + 1;
@@ -8405,7 +8409,7 @@ namespace JmCsvEditor
                         fr++;
                     }
                     sh.SetC(fr, 2, "", "tot.c");
-                    sh.SetM(fr, 3, fr, 6, "有効値 合計", "tot.l");
+                    sh.SetM(fr, 3, fr, 6, "有効な値の合計", "tot.l");
                     sh.SetC(fr, 7, c.NonEmptyCount, "tot.int.r");
                     sh.SetC(fr, 8, 1.0, "tot.pct1.r");
                     sh.SetC(fr, 9, 1.0, "tot.pct1.r");
@@ -8434,16 +8438,16 @@ namespace JmCsvEditor
                         KV(sh, nr, 11, 12, 13, 13, "90%tile", c.NumP90, "kvv.d2.r");
                         KV(sh, nr, 14, 14, 15, 15, "95%tile", c.NumP95, "kvv.d2.r"); nr++;
                         KV(sh, nr, 11, 12, 13, 13, "標準偏差", c.NumStdDev, "kvv.d2.r");
-                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 / 負", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
+                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 / 負数", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
 
                         if (c.Histogram.Count > 0)
                         {
                             nr++;
                             int hHdr = nr;
-                            sh.SetM(nr, 11, nr, 12, "ヒストグラム階級", "th");
+                            sh.SetM(nr, 11, nr, 12, "値の範囲", "th");
                             sh.SetC(nr, 13, "件数", "th");
                             sh.SetC(nr, 14, "構成比", "th");
-                            sh.SetC(nr, 15, "累積比", "th");
+                            sh.SetC(nr, 15, "累積構成比", "th");
                             sh.SetH(nr, 22.0);
                             nr++;
                             int hStart = nr;
@@ -8975,7 +8979,10 @@ function Resolve-CliReadSettings([string]$full) {
         }
     } else {
         $sets = @(Find-JmxDataSets $full)
-        if ($DataSet) { $sets = @($sets | Where-Object { $_.TestName -eq $DataSet }) }
+        if ($DataSet) {
+            $sets = @($sets | Where-Object { $_.TestName -eq $DataSet })
+            if ($sets.Count -eq 0) { Write-Line ('[WARN] このファイルを読む CSV Data Set に、指定された名前のものがありません: ' + $DataSet + '（-Jmx で JMX を指定できます）') Yellow }
+        }
     }
     if ($sets.Count -gt 0) {
         $pick = @($sets | Where-Object { $_.Enabled })
@@ -9197,7 +9204,7 @@ function Invoke-BatchFillMode {
     $target = $(if ($OutPath) { Resolve-UserPath $OutPath } else { $full })
     if ($OutPath) {
         $inProt = New-Object System.Collections.Generic.List[object]
-        if ($rs.UsedJmx) { $inProt.Add(@{ Label = '参照 JMX'; Path = [string]$rs.UsedJmx }) }
+        foreach ($jp in @($rs.UsedJmx)) { if ($jp) { $inProt.Add(@{ Label = '参照 JMX'; Path = $jp }) } }
         if ($ValuesFile -and ($spec.Pattern -eq 'list' -or $spec.Pattern -eq 'fixed')) {
             $vfProt = Resolve-UserPath $ValuesFile
             if ($vfProt) { $inProt.Add(@{ Label = '候補ファイル (-ValuesFile)'; Path = $vfProt }) }
@@ -9380,7 +9387,7 @@ function Invoke-AnalyzeMode {
     $fileItems = @(Get-AnalyzeFileList $targetFull $recursive ([bool]$IncludeTsv))
     if ($fileItems.Count -eq 0) {
         $extLabel = $(if ($IncludeTsv) { 'CSV / TSV' } else { 'CSV' })
-        Write-Line ('[ERROR] 指定されたフォルダ配下に分析対象の ' + $extLabel + ' ファイルが見つかりません: ' + $targetFull) Red
+        Write-Line ('[ERROR] 指定されたフォルダに、分析対象の ' + $extLabel + ' ファイルがありません: ' + $targetFull) Red
         return 3
     }
     $usedJmx = New-Object System.Collections.Generic.List[string]
@@ -9433,10 +9440,11 @@ function Invoke-AnalyzeMode {
     }
     $fd = $job.Result
     Write-Line ($script:ToolName + ' v' + $script:ToolVersion + ' - CSV データ分布分析')
-    Write-Line ('対象パス    : ' + $targetFull + '（' + $(if ($recursive) { 'サブフォルダ含む' } else { '直下のみ' }) + '）')
+    $scope = $(if (Test-Path -LiteralPath $targetFull -PathType Leaf) { '' } elseif ($recursive) { '（サブフォルダを含む）' } else { '（直下のみ）' })
+    Write-Line ('対象パス    : ' + $targetFull + $scope)
     Write-Line ('対象ファイル: ' + $fd.TotalFiles.ToString('N0') + ' 件（読込成功 ' + $fd.ReadableFiles.ToString('N0') + ' / 失敗 ' + $fd.ErrorFiles.ToString('N0') + '）')
     Write-Line ('総データ行  : ' + $fd.TotalDataRows.ToString('N0') + ' 行 ／ 総列数: ' + $fd.TotalCols.ToString('N0') + ' 列（うち数値列 ' + $fd.NumericColCount.ToString('N0') + ' 列）')
-    Write-Line ('全体空白率  : ' + ($fd.OverallEmptyRate * 100.0).ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture) + '% ／ 重複行ありファイル: ' + $fd.DupRowFileCount.ToString('N0') + ' 件')
+    Write-Line ('全体空白率  : ' + ($fd.OverallEmptyRate * 100.0).ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture) + '% ／ 重複行のあるファイル: ' + $fd.DupRowFileCount.ToString('N0') + ' 件')
     Write-Line ('検出事項    : 警告 ' + $fd.WarnAlertCount.ToString('N0') + ' 件・注意 ' + $fd.CautionAlertCount.ToString('N0') + ' 件（JMeter エラー ' + $fd.TotalJmErrors.ToString('N0') + ' / 警告 ' + $fd.TotalJmWarnings.ToString('N0') + '）')
     Write-Line ('出力 Excel  : ' + $outXlsx) Green
 
@@ -10159,7 +10167,6 @@ function Invoke-Fixes($codes, $cr) {
 }
 function Show-CheckDialog($cr, [string]$mode) {
     $App = $script:App
-    $d = $App.Doc
     if ($mode -eq 'check' -and $App.CheckDlg -and -not $App.CheckDlg.IsDisposed) { $App.CheckDlg.Close() }
     $title = 'JMeter 読み込みチェック'
     if ($mode -eq 'save') { $title = '保存前の確認 - JMeter での読み込み' }
@@ -10523,7 +10530,7 @@ function Update-DetailHeader {
         else { $sub.Text = 'JMeter はこの行を読み飛ばします（変数名は JMX の設定を使います）' }
     } else {
         $t.Text = 'データ ' + ($rec - $d.HeaderOffset + 1).ToString('N0') + ' / ' + $d.DataCount.ToString('N0') + ' 行目'
-        if ($r.Orig -eq $null) { $sub.Text = '新しい行（まだ保存していません）' }
+        if ($null -eq $r.Orig) { $sub.Text = '新しい行（まだ保存していません）' }
         elseif ($r.Line -gt 0) { $sub.Text = '元のファイルの ' + $r.Line.ToString('N0') + ' 行目・' + $r.F.Length + ' 列' + $(if ($r.Changed) { '・変更あり' } else { '' }) }
         else { $sub.Text = $r.F.Length.ToString() + ' 列' }
         if ($App.Grid) {
@@ -12525,7 +12532,7 @@ function New-AnalyzeDialog([string]$InitialDir = '') {
     $hdr.BackColor = $T::Panel
     $hdr.Padding = New-Object System.Windows.Forms.Padding((S 10), (S 8), (S 10), (S 8))
     $hdr.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (S 10))
-    $hLbl = New-Label '指定フォルダ配下の CSV について、欠損・一意性・最頻値・均等度・文字長・数値分布・JMeter 整合性を分析し、モノトーン基調（Meiryo UI）の Excel (.xlsx) に出力します。'
+    $hLbl = New-Label 'フォルダ内の CSV について、空白・値の重複・値の偏り・文字長・数値の分布と、JMeter で正しく読み込めるかを調べ、結果を Excel (.xlsx) に出力します。'
     $hLbl.MaximumSize = New-Object System.Drawing.Size((S 620), 0)
     $hLbl.Margin = New-Object System.Windows.Forms.Padding(0)
     $hdr.Controls.Add($hLbl, 0, 0)
@@ -12764,13 +12771,13 @@ JMeter の CSV Data Set Config が読み込む CSV / TSV のテストデータ�
 ・UTF-8 の BOM は除いて読みます。CSV Data Set の文字コードと違う文字コードのファイルは文字化けします。
 
 ■ フォルダ内 CSV データ分布分析（Excel 出力 / Ctrl+Shift+D）
-・指定したフォルダ配下（サブフォルダ含む）の CSV ファイルを一括で読み込み、ファイル別・列別のデータ分布を
-  モノトーン基調（Meiryo UI・#333333・アクセント #1A2B4C・警告/注意 #800020）の Excel (.xlsx) に出力します。
-・分析内容: 欠損（空白率・列欠損）・完全重複行・推定データ型・ユニーク率・最頻値（Top1/Top3占有率）・
+・指定したフォルダ（サブフォルダを含む）の CSV ファイルをまとめて読み込み、ファイル別・列別のデータ分布を
+  Excel (.xlsx) に出力します（ネイビー = 見出し・正常、バーガンディ = 警告・注意）。
+・分析内容: 空白（空白率・列欠損）・重複行・推定データ型・ユニーク率・最頻値（最頻値・上位 3 値の割合）・
   均等度（正規化エントロピー）・文字長（最小/平均/最大）・出現頻度 Top N・数値統計（四分位/パーセンタイル/
   標準偏差/ヒストグラム）・JMeter 読み込み整合性チェック。
-・Excel 不要（OpenXML を直接生成）で、サマリー・列別分布一覧・頻度分布・数値分布・個別 CSV 詳細シートと
-  分布グラフを自動生成します。
+・サマリー・列別分布一覧・頻度分布・数値分布・CSV ごとの詳細の各シートと、分布のグラフを作成します。
+  作成するパソコンに Excel がなくても出力できます。
 
 ■ コマンドでの実行（バッチ・自動化向け）
   jmeter_csv_editor.bat -Check <ファイル> [-Jmx <JMX>] [-ReportJson <JSON>]

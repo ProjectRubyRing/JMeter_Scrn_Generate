@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-21 21:54:23 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-22 00:11:58 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
 実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
@@ -311,13 +311,13 @@ if (ct &amp;&amp; !(ct.contains(&apos;html&apos;) || ct.contains(&apos;xml&apos;
 if (res.getResponseData().length &gt; 20000000) {
     return
 }
-String body = res.getResponseDataAsString()
-if (!body || body.length() &gt; 20000000) {
-    return
-}
 List&lt;String&gt; names = (Parameters ?: &apos;&apos;).split(&apos;,&apos;).collect { it.trim() }.findAll { it }
 if (names.isEmpty()) {
     return
+}
+String body = res.getResponseDataAsString()
+if (!body || body.length() &gt; 20000000 || !names.any { body.contains(it) }) {
+    return    // 項目の名前がどこにも出てこない画面は、HTML を解析しない（負荷をかける側の CPU を使わないため）
 }
 Map&lt;String, String&gt; found = [:]
 def collectToken = { String name, String type, String value -&gt;
@@ -542,8 +542,14 @@ String reason = null
 if (loginPath) {
     try {
         URL u = res.getURL()
-        if (u != null &amp;&amp; u.getPath() == loginPath) {
-            reason = &apos;ログイン画面に戻されました（&apos; + url + &apos;）&apos;
+        // %XX は大文字・小文字の違いをなくすために戻し、;jsessionid=... などのパラメータは除いて比べる
+        def norm = { String s -&gt; URLDecoder.decode(s.replace(&apos;+&apos;, &apos;%2B&apos;), &apos;ISO-8859-1&apos;) }
+        if (u != null) {
+            String path = u.getPath() ?: &apos;/&apos;
+            int semi = path.indexOf(&apos;;&apos;)
+            if (norm(path) == norm(loginPath) || (semi &gt;= 0 &amp;&amp; norm(path.substring(0, semi)) == norm(loginPath))) {
+                reason = &apos;ログイン画面に戻されました（&apos; + url + &apos;）&apos;
+            }
         }
     } catch (Exception ignored) {
     }
@@ -601,12 +607,52 @@ if (action == &apos;next_iteration&apos;) {
           <intProp name="Assertion.test_type">20</intProp>
         </ResponseAssertion>
         <hashTree/>
-        <ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="[任意] スループット制御 (Constant Throughput Timer)" enabled="false">
-          <stringProp name="TestPlan.comments">[任意] スループット制御。全スレッドのリクエストを 1 分あたり -JTHROUGHPUT 件（既定 60）に抑えます。
+        <JSR223Timer guiclass="TestBeanGUI" testclass="JSR223Timer" testname="[任意] スループット制御 (JSR223 Timer)" enabled="false">
+          <stringProp name="TestPlan.comments">[任意] スループット制御。全スレッドの HTTP リクエストの合計を 1 分あたり -JTHROUGHPUT 件（既定 60。パラメータ欄）以下に抑えます。思考時間・デバッグサンプラーは件数に数えません。
 無効の場合は、使うときに右クリック → 有効（Enable）にしてください。</stringProp>
-          <intProp name="calcMode">4</intProp>
-          <stringProp name="throughput">${__P(THROUGHPUT,60)}</stringProp>
-        </ConstantThroughputTimer>
+          <stringProp name="scriptLanguage">groovy</stringProp>
+          <stringProp name="parameters">${__P(THROUGHPUT,60)}</stringProp>
+          <stringProp name="filename"></stringProp>
+          <stringProp name="cacheKey">true</stringProp>
+          <stringProp name="script">// ============================================================
+// [任意] スループット制御（JSR223 Timer。スレッドグループ直下 = すべてのリクエストの直前に実行）
+//  全スレッドの HTTP リクエストの合計が、1 分あたりの目標件数を超えないように、送信の間隔をそろえます。
+//  ・思考時間（Flow Control Action）とデバッグサンプラーは、件数に数えず待ち時間も入れません
+//    （Constant Throughput Timer はこれらも 1 件と数えるため、リクエストの件数が目標より少なくなります）。
+//  ・待った時間は応答時間に含みません。応答が遅い・スレッドが足りない場合は、目標の件数に届きません。
+//  パラメータ欄: 1 分あたりの目標件数（-JTHROUGHPUT で変更できます）
+//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
+// ============================================================
+import java.util.concurrent.atomic.AtomicLong
+import java.util.function.Function
+import org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase
+
+if (!(sampler instanceof HTTPSamplerBase)) {
+    return 0L
+}
+String target = (Parameters ?: &apos;&apos;).trim()
+double perMinute = target.isNumber() ? target.toDouble() : 0d
+if (perMinute &lt;= 0d) {
+    return 0L    // 目標の指定がない場合は待たない
+}
+long interval = Math.round(60000000000d / perMinute)    // 1 件あたりの間隔（ナノ秒）
+long now = System.nanoTime()
+AtomicLong next = (AtomicLong) props.get(&apos;SCRN_THROUGHPUT_NEXT&apos;)
+if (next == null) {
+    next = (AtomicLong) props.computeIfAbsent(&apos;SCRN_THROUGHPUT_NEXT&apos;, { k -&gt; new AtomicLong(now) } as Function)
+}
+// 次に送ってよい時刻を 1 件分ずつ予約する（遅れた分はまとめて送らず、今の時刻から数え直す）
+long slot
+while (true) {
+    long reserved = next.get()
+    slot = (reserved - now) &gt; 0L ? reserved : now
+    if (next.compareAndSet(reserved, slot + interval)) {
+        break
+    }
+}
+return Math.round((slot - now) / 1000000d)
+</stringProp>
+        </JSR223Timer>
         <hashTree/>
         <TransactionController guiclass="TransactionControllerGui" testclass="TransactionController" testname="S01_SC01_ログイン_初期表示" enabled="true">
           <stringProp name="TestPlan.comments">画面操作 S01: SC01 / ログイン / 初期表示（画面一覧の 5 行目）。配下のリクエストの応答時間の合計を、この名前で計測します（思考時間は含みません）。</stringProp>
@@ -1364,7 +1410,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
           <stringProp name="cacheKey">true</stringProp>
           <stringProp name="script">// ============================================================
 // [任意] テスト終了処理（tearDown Thread Group / JSR223 Sampler）
-//  全スレッドの終了後に 1 回だけ実行されます。GUI の停止ボタン（■）・終了ボタンで止めた場合も実行されます
+//  全スレッドの終了後に 1 回だけ実行されます。GUI の「停止」「シャットダウン」ボタンで止めた場合も実行されます
 //  （テストプランの「メインスレッドの終了後に tearDown スレッドグループを実行」が有効なため）。
 //  ・画面操作・リクエストの件数（成功 / 失敗）と経過時間を jmeter.log と run_info.txt に書きます。
 //  ・結果ログ（scrn_result.log）を閉じます。
@@ -1374,9 +1420,9 @@ Flow Control Action はサンプルを記録しないため、レポートの件
 // ============================================================
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
+import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.text.SimpleDateFormat
 import org.apache.jmeter.services.FileServer
 import org.apache.jmeter.util.JMeterUtils
@@ -1453,57 +1499,49 @@ try {
     if (src.getCanonicalPath() == out.getCanonicalPath()) {
         return
     }
-    byte[] bytes = Files.readAllBytes(src.toPath())
-    String text
-    try {
-        text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-    } catch (CharacterCodingException ignored) {
-        text = new String(bytes, Charset.defaultCharset())
-    }
-    def fmt = new SimpleDateFormat(&apos;yyyy-MM-dd HH:mm:ss,SSS&apos;)
-    long from = start - 2000L
-    List&lt;String&gt; all = text.readLines()
-    // ログの行の時刻（ログの行でなければ null）
-    def timeOf = { String line -&gt;
-        if (line.length() &gt;= 23 &amp;&amp; line.charAt(4) == (&apos;-&apos; as char) &amp;&amp; line.charAt(10) == (&apos; &apos; as char)) {
-            try {
-                return fmt.parse(line.substring(0, 23)).getTime()
-            } catch (Exception ignored) {
-            }
-        }
-        return null
-    }
-    int first = -1
-    for (int i = 0; i &lt; all.size(); i++) {
-        Long t = timeOf(all[i])
-        if (t != null &amp;&amp; t &gt;= from) {
-            first = i
-            break
-        }
-    }
-    StringBuilder sb = new StringBuilder()
-    if (first &gt;= 0) {
-        // JMeter の起動時の行（バージョン・Java・OS・ホスト・-J のプロパティ）を先頭に付ける。
-        // JMX の読み込みに時間がかかると、起動時の行はテストの開始の 2 秒より前になるため
-        int vi = -1
-        for (int i = 0; i &lt; first; i++) {
-            if (all[i].contains(&apos; o.a.j.JMeter: Version &apos;)) {
-                vi = i
-            }
-        }
-        if (vi &gt;= 0) {
-            for (int i = vi; i &lt; first &amp;&amp; i &lt; vi + 120; i++) {
-                if (all[i].contains(&apos; o.a.j.JMeter: &apos;)) {
-                    sb.append(all[i]).append(&apos;\n&apos;)
+    // 長時間の試験で jmeter.log が大きくなってもメモリを使い切らないよう、1 行ずつ読んで書く
+    String from = new SimpleDateFormat(&apos;yyyy-MM-dd HH:mm:ss,SSS&apos;).format(new Date(start - 2000L))
+    def copyLog = { CharsetDecoder decoder -&gt;
+        src.withInputStream { is -&gt;
+            BufferedReader reader = new BufferedReader(new InputStreamReader(is, decoder))
+            out.withWriter(&apos;UTF-8&apos;) { w -&gt;
+                // JMeter の起動時の行（バージョン・Java・OS・ホスト・-J のプロパティ）は、最後の起動の分を先頭に付ける。
+                // JMX の読み込みに時間がかかると、起動時の行はテストの開始の 2 秒より前になるため
+                List&lt;String&gt; boot = []
+                int since = -1
+                boolean started = false
+                String line
+                while ((line = reader.readLine()) != null) {
+                    if (!started) {
+                        // 行の先頭の時刻（yyyy-MM-dd HH:mm:ss,SSS）は、文字列のまま比べられる
+                        started = line.length() &gt;= 23 &amp;&amp; Character.isDigit(line.charAt(0)) &amp;&amp; line.charAt(4) == (&apos;-&apos; as char) &amp;&amp;
+                                line.charAt(10) == (&apos; &apos; as char) &amp;&amp; line.substring(0, 23).compareTo(from) &gt;= 0
+                        if (!started) {
+                            if (line.contains(&apos; o.a.j.JMeter: Version &apos;)) {
+                                boot.clear()
+                                since = 0
+                            }
+                            if (since &gt;= 0 &amp;&amp; since &lt; 120) {
+                                since++
+                                if (line.contains(&apos; o.a.j.JMeter: &apos;)) {
+                                    boot &lt;&lt; line
+                                }
+                            }
+                            continue
+                        }
+                        boot.each { w.write(it + &apos;\n&apos;) }
+                    }
+                    w.write(line)
+                    w.write(&apos;\n&apos;)
                 }
             }
         }
-        for (int i = first; i &lt; all.size(); i++) {
-            sb.append(all[i]).append(&apos;\n&apos;)
-        }
     }
-    out.withWriter(&apos;UTF-8&apos;) { w -&gt; w.write(sb.toString()) }
+    try {
+        copyLog(StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT))
+    } catch (CharacterCodingException ignored) {
+        copyLog(Charset.defaultCharset().newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE))
+    }
     log.info(&apos;[画面テスト] jmeter.log の写しを作成しました: &apos; + out.getAbsolutePath())
 } catch (Exception e) {
     log.warn(&apos;[画面テスト] jmeter.log の写しを作成できません: &apos; + e.getMessage())
@@ -1759,10 +1797,15 @@ try {
 //  件数の集計（画面操作・リクエストの成功 / 失敗）は、テスト終了処理が jmeter.log と run_info.txt に書きます。
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
-import java.text.SimpleDateFormat
+import groovy.transform.Field
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Function
 import org.apache.jmeter.services.FileServer
+
+@Field static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern(&apos;yyyy-MM-dd HH:mm:ss.SSS&apos;).withZone(ZoneId.systemDefault())
 
 def res = sampleResult
 if (res == null) {
@@ -1773,18 +1816,21 @@ def at = { int i -&gt; p.length &gt; i ? p[i].trim() : &apos;&apos; }
 String runId = at(1)
 String mode = (at(2) ?: &apos;error&apos;).toLowerCase()
 int maxChars = at(3).isInteger() ? at(3).toInteger() : 1000
-boolean isTx = (res.getResponseMessage() ?: &apos;&apos;).startsWith(&apos;Number of samples in transaction&apos;)
+String message = res.getResponseMessage() ?: &apos;&apos;
+boolean isTx = message.startsWith(&apos;Number of samples in transaction&apos;)
+// 途中で次の反復へ移った画面操作は、JMeter が最後のリクエストの成否だけを記録する。失敗したリクエストの件数が 1 以上なら失敗とする
+boolean ok = res.isSuccessful() &amp;&amp; !(isTx &amp;&amp; message =~ &apos;failing samples : [1-9]&apos;)
 
 // 件数の集計（テスト終了処理で出力）
-def count = { String key -&gt; props.computeIfAbsent(key, { k -&gt; new AtomicLong(0) } as Function).incrementAndGet() }
+def count = { String key -&gt; ((AtomicLong) (props.get(key) ?: props.computeIfAbsent(key, { k -&gt; new AtomicLong(0) } as Function))).incrementAndGet() }
 if (isTx) {
     count(&apos;SCRN_TX_TOTAL&apos;)
-    if (!res.isSuccessful()) {
+    if (!ok) {
         count(&apos;SCRN_TX_NG&apos;)
     }
 } else {
     count(&apos;SCRN_RESULT_TOTAL&apos;)
-    count(res.isSuccessful() ? &apos;SCRN_RESULT_OK&apos; : &apos;SCRN_RESULT_NG&apos;)
+    count(ok ? &apos;SCRN_RESULT_OK&apos; : &apos;SCRN_RESULT_NG&apos;)
 }
 
 // 出力ファイル（RUN_ID ごとに作成し、全スレッドで共有。GUI で続けて実行すると新しい RUN_ID のフォルダに切り替える）
@@ -1814,27 +1860,27 @@ synchronized (props) {
     }
 }
 
-// 改行・タブを除き、最大文字数で切り詰める
+// 最大文字数で切り詰め、改行・タブを除く（長い本文を丸ごと置き換えないよう、先に切り詰める）
 def oneLine = { String s, int limit -&gt;
     if (s == null) {
         return &apos;&apos;
     }
-    String t = s.replace(&apos;\r&apos;, &apos;&apos;).replace(&apos;\n&apos;, &apos;\\n&apos;).replace(&apos;\t&apos;, &apos; &apos;)
-    return (limit &gt; 0 &amp;&amp; t.length() &gt; limit) ? t.substring(0, limit) + &apos;...(全&apos; + t.length() + &apos;文字)&apos; : t
+    boolean cut = limit &gt; 0 &amp;&amp; s.length() &gt; limit
+    String t = (cut ? s.substring(0, limit) : s).replace(&apos;\r&apos;, &apos;&apos;).replace(&apos;\n&apos;, &apos;\\n&apos;).replace(&apos;\t&apos;, &apos; &apos;)
+    return cut ? t + &apos;...(全&apos; + s.length() + &apos;文字)&apos; : t
 }
 String request = &apos;&apos;
 if (res instanceof org.apache.jmeter.protocol.http.sampler.HTTPSampleResult) {
     request = (res.getHTTPMethod() ?: &apos;&apos;) + &apos; &apos; + (res.getUrlAsString() ?: &apos;&apos;)
 }
-String message = res.getResponseMessage() ?: &apos;&apos;
 def failures = res.getAssertionResults().findAll { it.isFailure() || it.isError() }
 if (failures) {
     message += &apos; / &apos; + failures.collect { it.getName() + &apos;: &apos; + it.getFailureMessage() }.join(&apos; / &apos;)
 }
-String time = new SimpleDateFormat(&apos;yyyy-MM-dd HH:mm:ss.SSS&apos;).format(new Date(res.getTimeStamp()))
-def cols = [time, isTx ? &apos;画面操作&apos; : &apos;リクエスト&apos;, res.isSuccessful() ? &apos;OK&apos; : &apos;NG&apos;, res.getResponseCode(), String.valueOf(res.getTime()),
+String time = TIME_FORMAT.format(Instant.ofEpochMilli(res.getTimeStamp()))
+def cols = [time, isTx ? &apos;画面操作&apos; : &apos;リクエスト&apos;, ok ? &apos;OK&apos; : &apos;NG&apos;, res.getResponseCode(), String.valueOf(res.getTime()),
             String.valueOf(res.getBytesAsLong()), res.getSampleLabel(), request, res.getThreadName(), oneLine(message, 500)]
-boolean withBody = !isTx &amp;&amp; (mode == &apos;all&apos; || (mode == &apos;error&apos; &amp;&amp; !res.isSuccessful()))
+boolean withBody = !isTx &amp;&amp; (mode == &apos;all&apos; || (mode == &apos;error&apos; &amp;&amp; !ok))
 synchronized (writer) {
     writer.println(cols.collect { oneLine(String.valueOf(it), 0) }.join(&apos;\t&apos;))
     if (withBody) {

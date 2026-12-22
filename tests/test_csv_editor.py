@@ -6,7 +6,7 @@ import stat
 import unittest
 import zipfile
 
-from support import IS_WINDOWS, ROOT, Workspace, run_ps, write_csv
+from support import IS_WINDOWS, ROOT, Workspace, run_ps, sheet_rows, write_csv
 
 
 @unittest.skipUnless(IS_WINDOWS, 'CSV editor requires Windows PowerShell 5.1 and Windows Forms')
@@ -43,6 +43,20 @@ class CsvEditorTest(unittest.TestCase):
             self.assertIsNone(column['numMin'])
         self.assertEqual(columns[3]['numMean'], 15)
 
+    def test_blank_column_does_not_lower_average_unique_rate(self):
+        # A column with no values has no unique rate, so the average uses only the columns that have values.
+        ws = Workspace('csvavg')
+        self.addCleanup(ws.cleanup)
+        source = ws.path('sample.csv')
+        book = ws.path('distribution.xlsx')
+        write_csv(source, [['ID', '区分', '未使用'], ['U1', 'A', ''], ['U2', 'A', '']])
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', source, '-OutPath', book, sta=True)
+        self.assertEqual(code, 0, out)
+        # The target is one file, so the output does not mention subfolders.
+        self.assertNotIn('サブフォルダ', out)
+        rows = sheet_rows(book, 'サマリー')
+        i, j = next((i, row.index('平均ユニーク率')) for i, row in enumerate(rows) if '平均ユニーク率' in row)
+        self.assertAlmostEqual(rows[i + 1][j], 0.75)
 
     def test_update_column_preserves_read_only_file(self):
         ws = Workspace('readonly')

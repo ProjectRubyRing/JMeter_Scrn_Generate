@@ -13,7 +13,7 @@ startup_delay,開始遅延(秒),,（空欄）,スレッドグループの開始�
 same_user_on_next_iteration,反復ごとに同一ユーザー扱い,true,true,true = スレッドグループの各ループを同一ユーザーとして扱う（既定）/ false = 反復ごとに別ユーザーとして扱う（JMeter 5.6.3 の Thread Group 設定）
 delay_thread_creation,必要時までスレッド作成を遅延,false,false,true = スレッドを必要になるまで作成しない（Delay Thread creation until needed。ランプアップが長い大規模試験で初期メモリ消費を抑えます）
 on_sample_error,エラー時の動作,continue,continue,リクエストが失敗したときの動作。continue = 続行 / startnextloop = 次のループへ / stopthread = スレッド停止 / stoptest = テスト停止 / stoptestnow = 即時停止（ログイン失敗・セッション切れは下の login_failure_action / session_expired_action で別に指定します）
-throughput_per_min,目標スループット(件/分),60,60,差し込み要素 throughput_timer（スループット制御）の目標値（全スレッドのリクエストの合計。-JTHROUGHPUT）
+throughput_per_min,目標スループット(件/分),60,60,差し込み要素 throughput_timer（スループット制御）の目標値（全スレッドの HTTP リクエストの合計。思考時間は数えません。-JTHROUGHPUT）
 #■ ログイン・セッション,,,,
 login_mode,ログイン方式,each,each,each = 毎回ログイン（1 回の反復 = ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して新しいセッションにする）/ once = 初回のみログイン（スレッドごとに最初の 1 回だけログインし、業務の画面を繰り返す。セッション切れを検出したら次の反復でログインし直す。ログアウトの行は無効で生成）
 login_failure_action,ログイン失敗時の動作,next_iteration,next_iteration,処理区分「ログイン」のリクエストが 1 件でも失敗したとき。next_iteration = 業務の画面を飛ばして次の反復へ（次の反復でログインし直す）/ continue = そのまま業務の画面へ / stop_thread = スレッドを停止
