@@ -6479,7 +6479,6 @@ function Build-ItemBook($book, $Rep, [string]$reportName) {
     }
     $r++
     $r = H2 $sh $r '対象のレポート' $last
-    $A = $Rep.A
     $kvs = New-Object System.Collections.Generic.List[object]
     $kvs.Add(@('レポートのファイル', $reportName))
     foreach ($ov in $Rep.Overview) { if ($ov[0] -eq 'テストプラン' -or $ov[0] -eq '構成' -or $ov[0] -eq 'RUN ID') { $kvs.Add(@($ov[0], [string]$ov[1])) } }

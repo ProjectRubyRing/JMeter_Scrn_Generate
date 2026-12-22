@@ -6841,7 +6841,6 @@ function Get-WuTargetsText([string]$jmxPath, [string]$text) {
 # 既にあるファイルは上書きしない（-Force で作り直す）。どれも ASCII だけのため BOM は付けない（.bat・.ps1 は CRLF）
 function Write-Warmup([string]$jmxPath, [bool]$force = $false) {
     $dir = [System.IO.Path]::GetDirectoryName((FullPath $jmxPath))
-    $jmx = [System.IO.Path]::GetFileName($jmxPath)
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($jmxPath)
     $text = (New-Object System.Text.UTF8Encoding($false)).GetString([System.IO.File]::ReadAllBytes((FullPath $jmxPath)))
     $wd = [string]$script:Wup.dir

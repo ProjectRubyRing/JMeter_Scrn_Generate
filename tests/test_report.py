@@ -3,7 +3,6 @@
 import json
 import os
 import unittest
-import xml.etree.ElementTree as ET
 import zipfile
 
 from support import REPORT, Workspace, run_ps, sheet_rows, write_csv, xlsx_text

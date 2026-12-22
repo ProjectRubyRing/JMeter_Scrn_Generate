@@ -143,6 +143,20 @@ class Base64Test(unittest.TestCase):
             self.assertEqual(code, 1, name + ': ' + out)
             self.assertFalse((work / (name + '.xlsx')).exists(), name)
 
+    def test_unreadable_file_does_not_stop_the_others(self):
+        work = self.ws.path('unreadable')
+        work.mkdir()
+        shutil.copyfile(self.b64, work / 'b_base64.txt')
+        # a link whose target is gone is listed in the folder but cannot be read
+        try:
+            (work / 'a_base64.txt').symlink_to(work / 'missing.txt')
+        except OSError as ex:
+            self.skipTest('symbolic links are not available: %s' % ex)
+        code, out = run_ps(DECODE, str(work))
+        self.assertEqual(code, 1, out)
+        self.assertIn('a_base64.txt', out)
+        self.assertEqual((work / 'b.xlsx').read_bytes(), self.xlsx.read_bytes())
+
     def test_invalid_padding_cannot_overwrite_existing_file(self):
         work = self.ws.path('padding')
         work.mkdir()

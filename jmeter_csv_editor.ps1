@@ -10167,7 +10167,6 @@ function Invoke-Fixes($codes, $cr) {
 }
 function Show-CheckDialog($cr, [string]$mode) {
     $App = $script:App
-    $d = $App.Doc
     if ($mode -eq 'check' -and $App.CheckDlg -and -not $App.CheckDlg.IsDisposed) { $App.CheckDlg.Close() }
     $title = 'JMeter 読み込みチェック'
     if ($mode -eq 'save') { $title = '保存前の確認 - JMeter での読み込み' }
@@ -10531,7 +10530,7 @@ function Update-DetailHeader {
         else { $sub.Text = 'JMeter はこの行を読み飛ばします（変数名は JMX の設定を使います）' }
     } else {
         $t.Text = 'データ ' + ($rec - $d.HeaderOffset + 1).ToString('N0') + ' / ' + $d.DataCount.ToString('N0') + ' 行目'
-        if ($r.Orig -eq $null) { $sub.Text = '新しい行（まだ保存していません）' }
+        if ($null -eq $r.Orig) { $sub.Text = '新しい行（まだ保存していません）' }
         elseif ($r.Line -gt 0) { $sub.Text = '元のファイルの ' + $r.Line.ToString('N0') + ' 行目・' + $r.F.Length + ' 列' + $(if ($r.Changed) { '・変更あり' } else { '' }) }
         else { $sub.Text = $r.F.Length.ToString() + ' 列' }
         if ($App.Grid) {
