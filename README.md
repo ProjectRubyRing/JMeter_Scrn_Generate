@@ -77,6 +77,33 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 - `token_names` に指定した名前について、hidden または type を省略した input と meta から同名の最後の値を採用します。フォームごとに値が異なる場合は、対象フォームから CSS 抽出した値を送信データに指定してください。
 - 共通エラー文字列 `error_texts` の既定は「システムエラー」と「Internal Server Error」です。既存の設定に `Exception` があれば引き続き検出します。ログイン失敗など特定の画面に固有の文言は、その行の「エラー検出文字列」に指定してください。
 
+## 非同期で DOM が書き換わる画面の GET
+
+JMeter の HTTP リクエストではページ内の JavaScript が動かないため、待ち時間を延ばしても後から作られたリンクや iframe は抽出できません。ブラウザの開発者ツールの「ネットワーク」で後続 GET のクエリを調べ、その値を返した通信を画面一覧に記入します。
+
+[記入例の CSV](input/async_dom.csv) では、ボタン押下後の Ajax が返した商品番号と表示名を使い、iframe の GET を組み立てます。
+
+| 順番 | 種別・メソッド・URL | クエリパラメータ | 抽出欄 |
+|---|---|---|---|
+| 1 | 画面 POST `/prepare` | | CSS抽出に `!TICKET=#slot@data-ticket` |
+| 2 | Ajax GET `/api/selection` | `ticket=${TICKET}` | JSON抽出に `!ITEM_ID=$.item.id` と `!LABEL=$.item.label` を改行して記入 |
+| 3 | 画面 GET `/preview` | `key=ITEM-${ITEM_ID}&label=${LABEL}` | |
+
+POST が直接 JSON を返す場合は、その行に JSON抽出を書いて中間の Ajax 行を省きます。GET のパラメータには未エンコードの値を渡します。
+
+**必須抽出**を使うには、正規表現抽出・CSS抽出・JSON抽出の変数名の先頭に `!` を付けます。抽出前に前回の値を消し、未設定・空・空白だけ・`NOT_FOUND` のときは抽出元を失敗にします。必須抽出を指定したリクエストが失敗すると、`on_sample_error=continue` でもそのスレッドの今回の反復の残り（ログアウトを含む）を飛ばします。全件抽出とは併用できません。`!` を付けない既存の定義は従来どおりです。
+
+付属の検証用アプリで試すには、別のターミナルで `python -X utf8 tests\mock_webapp.py 18080` を起動し、次のコマンドを実行します。
+
+```powershell
+.\jmeter_scrn_tool.bat generate -i input\async_dom.csv -s input\scrn_definition_settings.csv -e input\scrn_definition_elements.csv -o output\async_dom -n async_dom.jmx
+.\output\async_dom\async_dom_gui.bat
+```
+
+GUI の共通変数を `PROTOCOL=http`、`HOST=127.0.0.1`、`PORT=18080`、`THREADS=1`、`LOOPS=1` にして開始します。結果ツリーで最後の GET の応答が「プレビュー完了」になれば、同じセッションの商品番号と記号を含む表示名が正しく渡っています。検証用アプリは Ctrl+C で終了できます。
+
+URL 全体からの取り出し、JavaScript の計算の再現、完了待ち、実ブラウザとの使い分け、JMeter での手動設定は、[利用方法の第18章](docs/JMeter_Scrn_Usage_Guide.xlsx)と[手動設定ガイドの第11章](docs/JMeter_Manual_Controller_Guide.xlsx)にあります。
+
 ## GUI での実行・監視・停止
 
 1. `output\JMX名_gui.bat` をダブルクリック（または `jmeter_scrn_tool.bat gui`）して JMeter の GUI を開きます。

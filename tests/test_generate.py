@@ -675,6 +675,49 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(len([w for w in warnings if 'URL のある行' in w]), 1, out)
         self.assertEqual(len(warnings), 5, out)
 
+    def test_polling_condition_is_not_truncated_in_controller_name(self):
+        path = self.ws.path('input', 'poll.csv')
+        condition = "${__groovy(vars.get('STATE') == 'PENDING' && vars.get('COUNT').toInteger() < 10)}"
+        write_csv(path, [['URL', 'メソッド', 'コントローラ'], ['/status', 'GET', 'req:while:' + condition]])
+        code, out = self.ws.tool('generate', '-i', path, '-s', 'input/scrn_definition_settings.csv', '-o', 'out_poll')
+        self.assertEqual(code, 0, out)
+        controller = ET.parse(self.ws.path('out_poll', 'scrn_test.jmx')).find('.//WhileController')
+        self.assertIsNotNone(controller)
+        self.assertNotIn('${', controller.get('testname'))
+        self.assertEqual(controller.findtext("stringProp[@name='WhileController.condition']"), condition)
+
+    def test_required_extractions(self):
+        csv_path = self.ws.path('input', 'required.csv')
+        write_csv(csv_path, [
+            ['URL', 'メソッド', '正規表現抽出', 'CSS抽出', 'JSON抽出', '期待ステータス'],
+            ['/page', 'GET', '!CODE=code=(\\d+)', '!ROW[2]=a@data-id', '', '200'],
+            ['/data', 'GET', '', '', '!ID=$.id\n!LABEL=$.label\nOPTIONAL=$.other', '200'],
+            ['/detail', 'GET', '', '', 'OLD=$.id', '200']])
+        code, out = self.ws.tool('generate', '-i', csv_path, '-s', 'input/scrn_definition_settings.csv',
+                                 '-o', 'out_required')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(self.ws.path('out_required', 'scrn_test.jmx'))
+        checks = [e for e in root.iter('JSR223Assertion') if '必須抽出' in e.get('testname')]
+        self.assertEqual([e.findtext("stringProp[@name='parameters']") for e in checks],
+                         ['CODE ROW', 'ID LABEL'])
+        self.assertEqual(root.findtext(".//HtmlExtractor/stringProp[@name='HtmlExtractor.match_number']"), '2')
+        self.assertEqual([e.findtext("stringProp[@name='JSONPostProcessor.referenceNames']")
+                          for e in root.iter('JSONPostProcessor')], ['ID', 'LABEL', 'OPTIONAL', 'OLD'])
+        for check in checks:
+            self.assertNotIn('${', check.findtext("stringProp[@name='script']"))
+
+    def test_invalid_required_extraction_stops_generation(self):
+        path = self.ws.path('input', 'invalid_required.csv')
+        for expr in ['!ID[*]=$.rows', '!ID[-1]=$.rows', '!ID=', '!bad-name=$.id', '!ID=$.id\nID=$.other']:
+            with self.subTest(expr=expr):
+                write_csv(path, [['URL', 'メソッド', 'JSON抽出'], ['/data', 'GET', expr]])
+                code, out = self.ws.tool('generate', '-i', path, '-s', 'input/scrn_definition_settings.csv',
+                                         '-o', 'out_invalid_required')
+                self.assertNotEqual(code, 0, out)
+                self.assertIn('2行目', out)
+                self.assertIn('必須抽出', out)
+                self.assertFalse(self.ws.path('out_invalid_required', 'scrn_test.jmx').exists())
+
     def test_definition_without_add_vars_column_still_works(self):
         rows = read_csv(self.ws.path('input', 'scrn_definition.csv'))
         i = rows[0].index('変数加算')

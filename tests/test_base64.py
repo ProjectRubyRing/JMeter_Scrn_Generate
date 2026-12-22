@@ -4,7 +4,7 @@ import base64
 import shutil
 import unittest
 
-from support import DECODE, ROOT, Workspace, run_ps, xlsx_sheets, xlsx_text
+from support import DECODE, ROOT, Workspace, run_ps, sheet_rows, xlsx_sheets, xlsx_text
 
 
 class Base64Test(unittest.TestCase):
@@ -25,10 +25,20 @@ class Base64Test(unittest.TestCase):
     def test_manual_sheets(self):
         sheets = xlsx_sheets(self.xlsx)
         self.assertEqual(sheets[0], '表紙')
-        self.assertEqual(len(sheets), 18)
+        self.assertEqual(len(sheets), 19)
         self.assertIn('8.GUIでの実行', sheets)
         self.assertIn('16.Base64からの復元', sheets)
         self.assertIn('17.ロジックコントローラ', sheets)
+
+    def test_async_dom_in_both_guides(self):
+        for book, chapter in [(self.xlsx, '18.非同期DOMと後続GET'), (self.ctrl_xlsx, '11.非同期DOMと後続GET')]:
+            with self.subTest(book=book.name):
+                text = '\n'.join(cell for row in sheet_rows(book, chapter) for cell in row)
+                for example in ['!TICKET=#slot@data-ticket', '!ITEM_ID=$.item.id', '!LABEL=$.item.label',
+                                'key=ITEM-${ITEM_ID}&label=${LABEL}', 'NOT_FOUND', 'URLDecoder.decode',
+                                'req:while:', 'Selenium', 'デバッグサンプラー']:
+                    self.assertIn(example, text)
+                self.assertNotIn('@@', text)
 
     def test_manual_base64_is_identical_one_line(self):
         data = self.b64.read_bytes()
@@ -48,6 +58,7 @@ class Base64Test(unittest.TestCase):
             '8.XML直接編集リファレンス',
             '9.動作確認とトラブル対処',
             '10.definition反映とBase64復元',
+            '11.非同期DOMと後続GET',
         ]
         self.assertTrue(self.ctrl_xlsx.is_file() and self.ctrl_b64.is_file())
         self.assertEqual(xlsx_sheets(self.ctrl_xlsx), expected_sheets)

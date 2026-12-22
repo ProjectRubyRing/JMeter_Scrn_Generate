@@ -1,0 +1,5 @@
+﻿No,画面ID,画面名,操作,種別,リクエスト名,メソッド,URL,クエリパラメータ,期待ステータス,画面検証文字列,CSS抽出,JSON抽出
+1,SC01,商品,表示ボタン押下,画面,表示準備,POST,/prepare,,200,,!TICKET=#slot@data-ticket,
+2,SC01,商品,表示ボタン押下,Ajax,選択データ,GET,/api/selection,ticket=${TICKET},200,,,"!ITEM_ID=$.item.id
+!LABEL=$.item.label"
+3,SC01,商品,表示ボタン押下,画面,プレビュー,GET,/preview,key=ITEM-${ITEM_ID}&label=${LABEL},200,プレビュー完了,,

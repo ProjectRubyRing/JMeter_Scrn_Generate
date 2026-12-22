@@ -105,6 +105,43 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, json.dumps(STATS, ensure_ascii=False), 'application/json')
             return
         sid, s = self.session()
+        if path == '/prepare':
+            if self.command == 'GET':
+                self.send(200, '<form method="post"><button>表示</button></form>')
+                return
+            if s is None:
+                sid, s = self.new_session()
+            s['ticket'] = secrets.token_hex(6)
+            self.send(200, """<div id="slot" data-ticket="%s"></div>
+<script>
+const slot = document.querySelector('#slot');
+fetch('/api/selection?ticket=' + slot.dataset.ticket, {headers: {'X-Requested-With': 'XMLHttpRequest'}})
+  .then(r => r.json()).then(({item}) => {
+    const frame = document.createElement('iframe');
+    frame.src = '/preview?' + new URLSearchParams({key: 'ITEM-' + item.id, label: item.label});
+    slot.replaceChildren(frame);
+  });
+</script>""" % s['ticket'], headers=[('Set-Cookie', 'JSESSIONID=%s; Path=/; HttpOnly' % sid)])
+            return
+        if path == '/api/selection':
+            if (not s or not s.get('ticket') or qs.get('ticket') != s['ticket']
+                    or self.headers.get('X-Requested-With') != 'XMLHttpRequest'):
+                self.send(400, '{}', 'application/json')
+                return
+            s['item'] = {'id': secrets.token_hex(5), 'label': '東京 A+B&C=1#%'}
+            if qs.get('missing'):
+                del s['item']['label']
+            self.send(200, json.dumps({'item': s['item']}), 'application/json')
+            return
+        if path == '/preview':
+            item = s and s.get('item')
+            if not item or 'label' not in item or parse_qs(u.query, keep_blank_values=True) != {
+                    'key': ['ITEM-' + item['id']], 'label': [item['label']]}:
+                self.send(400, 'invalid query')
+                return
+            stat('preview_ok')
+            self.send(200, 'プレビュー完了')
+            return
         if s is not None and s['user']:
             s['n'] += 1
             if MAX_REQ and s['n'] > MAX_REQ:

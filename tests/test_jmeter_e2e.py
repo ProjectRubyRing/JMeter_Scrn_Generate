@@ -12,7 +12,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from support import (IS_WINDOWS, REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
+from support import (IS_WINDOWS, REPORT, ROOT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
                      free_port, newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
                      sheet_rows, update_rows,
                      write_controllers, write_csv, xlsx_sheets, xlsx_text)
@@ -268,6 +268,52 @@ assert run('B=A', [A: '1', B: 'old']) == 'old' && log.w[-1].contains('パラメ�
         x, _ = self.report(d, 'scrn_add')
         self.assertTrue(any('[変数加算]' in str(r) and '加算する変数の値が整数ではないため計算できませんでした' in str(r)
                             for r in sheet_rows(x, 'ログ分析')))
+
+    def test_async_dom_query(self):
+        """Replay the iframe URL built from Ajax data, including encoded punctuation and per-session values."""
+        before = self.mock.stats()
+        code, out = self.ws.tool('generate', '-i', ROOT / 'input' / 'async_dom.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'async_dom.jmx')
+        self.assertEqual(code, 0, out)
+        d, _ = self.run_test(self.out / 'async_dom.jmx', 'THREADS=2', 'LOOPS=2', *FAST)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('12', '0'),
+                         (d / 'scrn_result.log').read_text(encoding='utf-8'))
+        self.assertEqual(self.mock.stats().get('preview_ok', 0) - before.get('preview_ok', 0), 4)
+
+    def test_missing_ajax_value_skips_get(self):
+        """A second Ajax response without label must not reuse the first value, even with on_sample_error=continue."""
+        rows = read_csv(ROOT / 'input' / 'async_dom.csv')
+        missing = rows[2].copy()
+        missing[rows[0].index('クエリパラメータ')] += '&missing=1'
+        path = self.ws.path('input', 'missing.csv')
+        write_csv(path, rows + [missing, rows[3]])
+        code, out = self.ws.tool('generate', '-i', path, '-s', 'input/scrn_definition_settings.csv',
+                                 '-o', 'output', '-n', 'missing.jmx')
+        self.assertEqual(code, 0, out)
+        before = self.mock.stats()
+        d, _ = self.run_test(self.out / 'missing.jmx', 'THREADS=1', 'LOOPS=2', *FAST)
+        stats = self.mock.stats()
+        self.assertEqual(stats.get('req GET /preview', 0) - before.get('req GET /preview', 0), 2)
+        self.assertEqual(stats.get('preview_ok', 0) - before.get('preview_ok', 0), 2)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('8', '2'))
+        errors = (d / 'error_detail.xml').read_text(encoding='utf-8')
+        self.assertIn('必須抽出に失敗しました: LABEL', errors)
+
+    def test_required_extraction_stops_login_and_counts_failure(self):
+        path = self.ws.path('input', 'missing_login.csv')
+        path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        self.assertEqual(update_rows(path, 'リクエスト名', 'ログイン画面',
+                                     {'正規表現抽出': '!MISSING=data-ticket="([^"]+)"'}), 1)
+        code, out = self.ws.tool('generate', '-i', path, '-s', 'input/once_settings.csv',
+                                 '-o', 'output', '-n', 'missing_login.jmx')
+        self.assertEqual(code, 0, out)
+        d, _ = self.run_test(self.out / 'missing_login.jmx', 'THREADS=1', 'LOOPS=2', *FAST)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('2', '2'))
+        self.assertEqual((info['login_ok'], info['login_ng']), ('0', '2'))
 
     def test_throughput_timer_counts_only_requests(self):
         """The think time (Flow Control Action) must not use up the target number of requests; symbols in a password are kept."""
