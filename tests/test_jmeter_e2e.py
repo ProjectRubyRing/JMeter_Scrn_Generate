@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from support import (IS_WINDOWS, REPORT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
-                     newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
+                     free_port, newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
                      update_rows,
                      write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
@@ -264,8 +264,11 @@ assert !expired('http://h/app/login', '/login')
         with MockWebApp() as m:
             time.sleep(1.1)
             prefix = ['cmd', '/c', str(JMETER)] if IS_WINDOWS else [str(JMETER)]
+            # a port of its own: the default (4445) could belong to another JMeter on this machine
+            port = free_port()
             args = prefix + ['-n', '-t', self.jmx.name, '-j', 'shutdown_run.log', '-JTHREADS=1', '-JLOOPS=-1',
-                             '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0']
+                             '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0',
+                             '-Jjmeterengine.nongui.port=%d' % port, '-Jjmeterengine.nongui.maxport=%d' % port]
             proc = subprocess.Popen(args, cwd=str(self.out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 started = time.time()
@@ -277,7 +280,7 @@ assert !expired('http://h/app/login', '/login')
                         break
                     time.sleep(0.5)
                 shutdown = Path(JMETER).with_name('shutdown.cmd' if IS_WINDOWS else 'shutdown.sh')
-                sd_args = ['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]
+                sd_args = (['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]) + [str(port)]
                 subprocess.run(sd_args, capture_output=True, timeout=60)
                 out, _ = proc.communicate(timeout=120)
             finally:
