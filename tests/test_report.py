@@ -6,28 +6,11 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from support import REPORT, Workspace, run_ps, write_csv, xlsx_sheets, xlsx_text
+from support import REPORT, Workspace, run_ps, sheet_rows, write_csv, xlsx_text
 
 HEADER = ['timeStamp', 'elapsed', 'label', 'responseCode', 'responseMessage', 'success']
 TX = 'Number of samples in transaction : 1, number of failing samples : '
 START = 1700000000000
-
-
-def sheet_rows(path, sheet):
-    index = xlsx_sheets(path).index(sheet) + 1
-    with zipfile.ZipFile(path) as book:
-        strings = [''.join(s.itertext()) for s in ET.fromstring(book.read('xl/sharedStrings.xml'))]
-        root = ET.fromstring(book.read(f'xl/worksheets/sheet{index}.xml'))
-    rows = []
-    for row in root.findall('.//{*}row'):
-        values = []
-        for cell in row.findall('{*}c'):
-            value = cell.findtext('{*}v')
-            if value is not None:
-                values.append(strings[int(value)] if cell.get('t') == 's' else float(value))
-        if values:
-            rows.append(values)
-    return rows
 
 
 class ReportTest(unittest.TestCase):
@@ -117,7 +100,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn('満足 1,600 ms 以下・許容 4,800 ms 以下', str(sheet_rows(self.book, '試験情報')))
         write_csv(path, rows + [[START, 800, 'S01_検索', 200, TX + '0', 'true']])
         self.report('-ResponseTimeLimit', 2401)
-        self.assertIn('満足 800 ms 以下・許容 2401 ms 以下', str(sheet_rows(self.book, '試験情報')))
+        self.assertIn('満足 800 ms 以下・許容 2,401 ms 以下', str(sheet_rows(self.book, '試験情報')))
 
     def test_cookie_warnings_are_counted_by_severity(self):
         write_csv(self.result / 'result.jtl', [HEADER, [START, 10, '検索', 200, 'OK', 'true']])

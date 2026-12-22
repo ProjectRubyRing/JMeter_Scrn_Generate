@@ -240,8 +240,14 @@ function Get-StemOf([string]$path) {
 
 function Restore-File([string]$path, [string]$outPath) {
     $full = FullPath $path
-    $text = [System.IO.File]::ReadAllText($full)
-    return (Restore-One $text $full $outPath ([System.IO.Path]::GetDirectoryName($full)) (Get-StemOf $full))
+    # A file that cannot be read or written is counted as an error; the remaining files are still restored.
+    try {
+        $text = [System.IO.File]::ReadAllText($full)
+        return (Restore-One $text $full $outPath ([System.IO.Path]::GetDirectoryName($full)) (Get-StemOf $full))
+    } catch {
+        Write-Err ($full + ': ' + $_.Exception.Message)
+        return 'error'
+    }
 }
 
 # ---------------------------------------------------------------------------- main

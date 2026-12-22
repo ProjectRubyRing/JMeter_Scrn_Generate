@@ -222,6 +222,24 @@ def xlsx_sheets(path):
     return re.findall(r'<(?:\w+:)?sheet [^>]*name="([^"]+)"', wb)
 
 
+def sheet_rows(path, sheet):
+    """Rows of one sheet as lists of the filled cells (numbers as float)."""
+    index = xlsx_sheets(path).index(sheet) + 1
+    with zipfile.ZipFile(path) as book:
+        strings = [''.join(s.itertext()) for s in ET.fromstring(book.read('xl/sharedStrings.xml'))]
+        root = ET.fromstring(book.read(f'xl/worksheets/sheet{index}.xml'))
+    rows = []
+    for row in root.findall('.//{*}row'):
+        values = []
+        for cell in row.findall('{*}c'):
+            value = cell.findtext('{*}v')
+            if value is not None:
+                values.append(strings[int(value)] if cell.get('t') == 's' else float(value))
+        if values:
+            rows.append(values)
+    return rows
+
+
 def xlsx_text(path):
     """All cell strings of an xlsx (shared strings and inline strings)."""
     with zipfile.ZipFile(str(path)) as z:
