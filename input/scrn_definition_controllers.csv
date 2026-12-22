@@ -3,5 +3,5 @@
 #例1,Y,LC01,,loop,検索～詳細ループ,3,prop=SEARCH_LOOPS,画面操作,使う場合は No の「#」を消し、画面一覧の「コントローラ」列に LC01 と記入（-JSEARCH_LOOPS で回数変更可）
 #例2,Y,LC02,LC01,if,商品ID取得時のみ詳細表示,"${__jexl3(""${ITEM_ID}"" != ""NOT_FOUND"")}",use_expression=true;evaluate_all=false,画面操作,親コントローラID=LC01 を指定しているため、LC01 の内側に入れ子で生成されます
 #例3,Y,LC03,,foreach,検索結果の全商品詳細を表示,ITEM_ID->CUR_ITEM_ID,separator=true,画面操作,前の画面の正規表現抽出で ITEM_ID[-1]=/detail\?id=([0-9]+) と全件抽出した値を ${CUR_ITEM_ID} で順に参照
-#例4,Y,LC04,,throughput,詳細画面を30%の確率で実行,30%,per_thread=false,画面操作,全スレッド合計の 30% の反復だけで配下を実行します（per_thread=true でスレッド別）
-#例5,Y,LC05,,while,集計完了待ちAjaxポーリング,"${__jexl3(""${JOB_STATUS}"" != ""DONE"")}",,リクエスト,適用単位=リクエストにすると Transaction Controller の内側で個別リクエストを繰り返します
+#例4,Y,LC04,,throughput,詳細画面を30%の割合で実行,30%,per_thread=false,画面操作,全スレッド合計の 30% の反復だけで配下を実行します（per_thread=true でスレッド別）
+#例5,Y,LC05,,while,集計完了待ちAjaxポーリング,"${__jexl3(""${JOB_STATUS}"" != ""DONE"")}",,リクエスト,適用単位=リクエストにすると Transaction Controller の内側で個別リクエストを繰り返します。DONE にならないと繰り返しが終わらないため、実際には回数の上限も条件に加えます（手動コントローラ追加手順書のポーリングの例を参照）
