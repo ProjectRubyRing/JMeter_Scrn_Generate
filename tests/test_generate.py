@@ -222,11 +222,11 @@ class GenerateTest(unittest.TestCase):
         args = [e.get('name') for e in sampler.iter('elementProp') if e.get('elementType') == 'HTTPArgument']
         self.assertEqual(args, ['comment'])
 
-    def generate_with(self, name, values):
+    def generate_with(self, name, values, *extra):
         settings = self.ws.path('input', name + '_settings.csv')
         settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
         set_settings(settings, values)
-        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-o', name)
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', settings, '-o', name, *extra)
         self.assertEqual(code, 0, out)
         return ET.parse(self.ws.path(name, 'scrn_test.jmx')).getroot(), out
 
@@ -310,6 +310,100 @@ class GenerateTest(unittest.TestCase):
                 self.assertNotIn('${', script)
         params, _ = self.session_params(self.generate_with('sess_pipe', {'session_login_url': '.*(login|signin).*'})[0])
         self.assertIn(r'.*(login\|signin).*', params)
+
+    def test_session_login_url_below_context_path(self):
+        cases = [('/login', '/app/login'),            # written like the URL column of the screen list
+                 ('/app/login', '/app/login'),
+                 ('/sso/login', '/sso/login'),        # not in the screen list: used as it is
+                 ('', '/app/login')]
+        for i, (value, path) in enumerate(cases):
+            with self.subTest(session_login_url=value):
+                root, _ = self.generate_with('ctx%d' % i, {'base_url': 'http://localhost:8080/app/', 'session_login_url': value})
+                self.assertEqual(self.split_session_params(self.session_params(root)[0])[1], path)
+        root, _ = self.generate_with('ctx_ja', {'session_login_url': '/ログイン'})
+        self.assertEqual(self.split_session_params(self.session_params(root)[0])[1], '/%E3%83%AD%E3%82%B0%E3%82%A4%E3%83%B3')
+
+    def test_property_default_with_symbols(self):
+        """( ) without a partner or an open ${ in a value would stop JMeter from reading the whole test plan."""
+        cases = [('pa)ss', 'pa${__char(41)}ss'), ('a(b)c', 'a(b)c'), (')(', '${__char(41)}${__char(40)}'),
+                 ('x\\y,z', 'x\\\\y\\,z'), ('a${b', 'a${__char(36)}{b'), ('${V}(', '${V}${__char(40)}')]
+        for i, (value, expected) in enumerate(cases):
+            with self.subTest(value=value):
+                elements = self.ws.path('input', 'auth_elements.csv')
+                elements.write_bytes(self.ws.path('input', 'scrn_definition_elements.csv').read_bytes())
+                set_elements(elements, {'auth_manager': ('', 'ON')})
+                root, _ = self.generate_with('sym%d' % i, {'auth_user': 'u', 'auth_password': value, 'user_variables': 'NOTE=' + value},
+                                             '-e', 'input/auth_elements.csv')
+                values = {e.get('name'): e.findtext("stringProp[@name='Argument.value']") for e in root.iter('elementProp')
+                          if e.get('elementType') == 'Argument'}
+                self.assertEqual(values['AUTH_PASSWORD'], '${__P(AUTH_PASSWORD,' + expected + ')}')
+                self.assertEqual(values['NOTE'], value if '${' in value else '${__P(NOTE,' + expected + ')}')
+
+    def test_blank_step_of_debug_row_does_not_split_login(self):
+        csv_path = self.ws.path('input', 'dbg_login.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        rows = read_csv(csv_path)
+        idx = {h: i for i, h in enumerate(rows[0])}
+        pos = next(i for i, r in enumerate(rows) if r[idx['URL']] == '/login' and r[idx['メソッド']] == 'POST')
+        debug = [''] * len(rows[0])
+        debug[idx['種別']], debug[idx['リクエスト名']] = 'デバッグ', 'ログイン前の確認'
+        after = list(debug)
+        after[idx['リクエスト名']] = '業務の前の確認'
+        first_search = next(i for i, r in enumerate(rows) if r[idx['URL']] == '/search')
+        rows.insert(first_search, after)
+        rows.insert(pos, debug)
+        write_csv(csv_path, rows)
+        settings = self.ws.path('input', 'dbg_login_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(settings, {'login_mode': 'once'})
+        code, out = self.ws.tool('generate', '-i', 'input/dbg_login.csv', '-s', settings, '-o', 'out_dbg_login')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(str(self.ws.path('out_dbg_login', 'scrn_test.jmx'))).getroot()
+        self.assertEqual(len(list(root.iter('IfController'))), 1)
+        judges = [e.findtext("stringProp[@name='parameters']").split('|')[1] for e in root.iter('JSR223Assertion')
+                  if 'ログイン判定' in e.get('testname') or 'ログイン結果' in e.get('testname')]
+        self.assertEqual(judges, ['first', 'middle', 'last'])
+        emap = self.element_children_map(root)
+        login_tree = next(sub for (tag, _), (_, sub) in emap.items() if tag == 'IfController')
+        inside = [e.get('testname') for e in login_tree.iter('DebugSampler')]
+        self.assertEqual(inside, ['[任意] ログイン前の確認 (Debug Sampler)'])   # the row before 業務 stays outside
+
+    def test_disabled_include_row_and_wave_dash_think_time(self):
+        csv_path = self.ws.path('input', 'inc.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        update_rows(csv_path, 'URL', '/search', {'思考時間(ms)': '1000〜3000'})
+        write_controllers(self.ws.path('input', 'inc_controllers.csv'), [
+            {'コントローラID': 'INC1', 'コントローラ種別': 'include', 'コントローラ名': '部品1', '設定値': 'parts/a.jmx'},
+            {'コントローラID': 'INC2', 'コントローラ種別': 'include', 'コントローラ名': '部品2', '設定値': 'parts/b.jmx'}])
+        add_rows_before(csv_path, '/logout', [{'有効': 'N', 'コントローラ': 'INC1'}, {'有効': 'Y', 'コントローラ': 'INC2'}])
+        code, out = self.ws.tool('generate', '-i', 'input/inc.csv', '-c', 'input/inc_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_inc')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('思考時間「', out)
+        found = {n: en for t, n, en in jmx_elements(self.ws.path('out_inc', 'scrn_test.jmx')) if t == 'IncludeController'}
+        self.assertEqual(found, {'部品1': 'false', '部品2': 'true'})
+        timers = [''.join(e.itertext()) for e in ET.parse(str(self.ws.path('out_inc', 'scrn_test.jmx'))).getroot().iter()
+                  if e.tag in ('UniformRandomTimer', 'TestAction')]
+        self.assertTrue(any('1000' in t and '2000' in t for t in timers), timers)
+
+    def test_query_uses_content_encoding(self):
+        csv_path = self.ws.path('input', 'sjis_query.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        add_rows_before(csv_path, '/logout', [
+            {'画面ID': 'SC08', '操作': '送信', 'メソッド': 'POST', 'URL': '/帳票', 'クエリパラメータ': 'q=表示', '送信データ': 'a=1'},
+            {'画面ID': 'SC08', '操作': '検索', 'メソッド': 'GET', 'URL': '/find', 'クエリパラメータ': 'q=%41表'}])
+        settings = self.ws.path('input', 'sjis_settings.csv')
+        settings.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        for encoding, post, get in [('UTF-8', '%E8%A1%A8%E7%A4%BA', '%41%E8%A1%A8'), ('Windows-31J', '%95%5C%8E%A6', '%41%95%5C')]:
+            with self.subTest(encoding=encoding):
+                set_settings(settings, {'content_encoding': encoding})
+                code, out = self.ws.tool('generate', '-i', 'input/sjis_query.csv', '-s', settings, '-o', 'out_sjis')
+                self.assertEqual(code, 0, out)
+                root = ET.parse(str(self.ws.path('out_sjis', 'scrn_test.jmx'))).getroot()
+                paths = [e.findtext("stringProp[@name='HTTPSampler.path']") for e in root.iter('HTTPSamplerProxy')]
+                self.assertIn('/%E5%B8%B3%E7%A5%A8?q=' + post, paths)      # the path is always UTF-8 like in browsers
+                find = next(e for e in root.iter('HTTPSamplerProxy') if e.findtext("stringProp[@name='HTTPSampler.path']") == '/find')
+                self.assertEqual(find.findtext(".//stringProp[@name='Argument.value']"), get)
 
     @unittest.skipUnless(IS_WINDOWS, 'Windows cmd.exe test')
     def test_gui_batch_windows_scale(self):
