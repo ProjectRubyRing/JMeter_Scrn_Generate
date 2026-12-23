@@ -158,8 +158,35 @@ class ReportTest(unittest.TestCase):
         total = next(r for r in sheet_rows(self.book, '画面別統計') if r[0] == '全体（合計）')
         self.assertAlmostEqual(total[-3], 125 ** 0.5)
         series = sheet_rows(self.book, '時系列')
-        self.assertTrue(any(15 in r and 4 in r and 2 in r for r in series), series[:12])
-        self.assertTrue(any(35 in r and 4 in r and 2 in r for r in series), series[:12])
+        self.assertTrue(any(15 in r and 240 in r and 2 in r for r in series), series[:12])
+        self.assertTrue(any(35 in r and 240 in r and 2 in r for r in series), series[:12])
+
+    def test_many_failing_labels_are_limited_and_worst_is_named(self):
+        rows = [HEADER]
+        for n in range(1, 21):
+            for i in range(20):
+                ok = i >= n
+                rows.append([START + i * 100 + n, 10, 'S%02d_画面' % n, 200 if ok else 500,
+                             TX + ('0' if ok else '1'), str(ok).lower()])
+        write_csv(self.result / 'result.jtl', rows)
+        self.report()
+        summary = sheet_rows(self.book, 'サマリー')
+        self.assertIn('最も高いのは「S20_画面」の 100.00%', str(summary))
+        critical = [r for r in summary if r[0] == '重大']
+        self.assertEqual([r[2] for r in critical if str(r[2]).startswith('S')], ['S%02d_画面' % n for n in range(6, 21)])
+        self.assertIn('ほか 5 種類', [r[2] for r in critical])
+
+    def test_resource_type_ignores_session_id_and_query(self):
+        head = HEADER + ['URL']
+        rows = [head, [START, 9, 'S01-1_表示', 200, 'OK', 'true', 'http://h/a.do'],
+                [START, 9, 'S01_表示', 200, TX + '0', 'true', 'null']]
+        for i, name in enumerate(['a.css;jsessionid=1.png', 'b.js?v=1.css', 'c.png#x.js']):
+            rows.append([START, 1, 'S01-1_表示-%d' % i, 200, 'OK', 'true', 'http://h/' + name])
+        write_csv(self.result / 'result.jtl', rows)
+        self.report()
+        kinds = {r[0]: r[1] for r in sheet_rows(self.book, '埋め込みリソース') if len(r) > 1}
+        for kind in ('CSS', 'JavaScript', '画像'):
+            self.assertEqual(kinds.get(kind), 1, kinds)
 
     def test_latest_run_and_label_failure_below_global_limit(self):
         old = self.result / 'old_20250101_000000'

@@ -5663,7 +5663,11 @@ namespace JmCsvEditor
 
         static bool IsZeroPaddedCode(string s)
         {
-            if (s.Length < 2 || s[0] != '0') return false;
+            return s.Length >= 2 && s[0] == '0' && IsAllDigits(s);
+        }
+
+        static bool IsAllDigits(string s)
+        {
             for (int i = 0; i < s.Length; i++)
             {
                 char c = s[i];
@@ -5898,9 +5902,9 @@ namespace JmCsvEditor
                     string line = "[" + iss.LevelText + "] " + iss.Title + "（" + iss.Where(off) + (iss.Count > 1 ? "・" + iss.Count.ToString("N0") + " 件" : "") + "）";
                     fd.JmIssueLines.Add(line);
                     if (iss.Level >= 2)
-                        AddAlert(fd, 2, "（JMeter）", "JMeterチェック", iss.Title + "（" + iss.Count.ToString("N0") + " 件）", "JMeter CSV エディタのチェック機能（-Check / F5）で修正案を確認してください。");
+                        AddAlert(fd, 2, "（JMeter）", "JMeter チェック", iss.Title + "（" + iss.Count.ToString("N0") + " 件）", "JMeter CSV エディタのチェック機能（-Check / F5）で修正案を確認してください。");
                     else if (iss.Level == 1)
-                        AddAlert(fd, 1, "（JMeter）", "JMeterチェック", iss.Title + "（" + iss.Count.ToString("N0") + " 件）", "JMeter 読み込み設定および CSV の構造を確認してください。");
+                        AddAlert(fd, 1, "（JMeter）", "JMeter チェック", iss.Title + "（" + iss.Count.ToString("N0") + " 件）", "JMeter 読み込み設定および CSV の構造を確認してください。");
                 }
             }
 
@@ -5996,6 +6000,7 @@ namespace JmCsvEditor
                 int numCnt = 0;
                 int decCnt = 0;
                 int zeroPadCnt = 0;
+                int digitCnt = 0, digitMin = int.MaxValue, digitMax = 0;    // 数字だけの値の件数と桁数
                 int boolCnt = 0;
                 int dateCnt = 0;
                 DateTime minDt = DateTime.MaxValue;
@@ -6032,6 +6037,12 @@ namespace JmCsvEditor
                     if (v.IndexOf('\n') >= 0 || v.IndexOf('\r') >= 0 || v.IndexOf('\t') >= 0) multiTabCnt++;
 
                     if (hideValues) continue;
+                    if (IsAllDigits(v))
+                    {
+                        digitCnt++;
+                        if (len < digitMin) digitMin = len;
+                        if (len > digitMax) digitMax = len;
+                    }
                     if (Json.LooksLike(v))
                     {
                         if (v.IndexOf("${", StringComparison.Ordinal) >= 0 || Json.Check(v) < 0) jsonValid++; else jsonInvalid++;
@@ -6086,7 +6097,7 @@ namespace JmCsvEditor
                 if (nonEmpty == 0)
                 {
                     cd.InferredType = "空のみ";
-                    cd.DistLabel = "全て空白";
+                    cd.DistLabel = "すべて空白";
                     cd.HasWarning = true;
                     cd.Notes.Add("全行が空白（100%）");
                     AddAlert(fd, 2, cd.ColName, "空白", "すべてのデータ行（" + dataRows.ToString("N0") + " 行）が空白です。", "使わない列か、値の設定漏れかを確認してください。");
@@ -6117,14 +6128,15 @@ namespace JmCsvEditor
                     {
                         cd.InferredType = "真偽値";
                     }
+                    // 0 埋めの値があり、数字だけの値の桁数がそろっている列は、番号やコード（例: 0001～2000 の 1001 以降も同じコード）
+                    else if (zeroPadCnt >= nonEmpty * 0.8 || (zeroPadCnt > 0 && digitMin == digitMax && digitCnt >= nonEmpty * 0.9))
+                    {
+                        cd.InferredType = "コード(0埋め)";
+                    }
                     else if (numCnt >= nonEmpty * 0.9)
                     {
                         cd.InferredType = (decCnt == 0) ? "数値(整数)" : "数値(小数)";
                         cd.IsNumeric = true;
-                    }
-                    else if (zeroPadCnt >= nonEmpty * 0.8)
-                    {
-                        cd.InferredType = "コード(0埋め)";
                     }
                     else if (dateCnt >= nonEmpty * 0.9)
                     {
@@ -7605,7 +7617,7 @@ namespace JmCsvEditor
 
         static string DistLabelStyle(string lbl, string zebra)
         {
-            if (lbl == "全て空白" || lbl == "データなし") return "td.c.wb" + zebra;
+            if (lbl == "すべて空白" || lbl == "データなし") return "td.c.wb" + zebra;
             if (lbl == "偏り大" || lbl == "単一値(固定)") return "td.c.w" + zebra;
             if (lbl == "全件一意" || lbl == "均等分布") return "td.c.nv" + zebra;
             return "td.c" + zebra;
@@ -7755,7 +7767,7 @@ namespace JmCsvEditor
             r++;
             int topN = fd.Options != null ? fd.Options.TopN : 10;
             int maxSh = fd.Options != null ? fd.Options.MaxDetailSheets : 30;
-            KV(sh, r, 2, 3, 4, 9, "頻度上位表示数 (Top N)", topN.ToString() + " 件（その他は集約表示）", "kvv");
+            KV(sh, r, 2, 3, 4, 9, "各列で表示する上位の値の数", topN.ToString() + " 件（その他は集約表示）", "kvv");
             KV(sh, r, 10, 11, 12, lastCol, "個別ファイル詳細シート", detailSheets.Count.ToString() + " / " + fd.TotalFiles.ToString() + " ファイル（上限設定: " + maxSh.ToString() + "）", "kvv");
             r += 2;
 
@@ -8012,7 +8024,7 @@ namespace JmCsvEditor
             {
                 "No", "CSV ファイル", "列番号", "列名（変数名）", "推定型",
                 "データ行数", "有効件数", "空白件数", "空白率", "列欠損数",
-                "ユニーク数", "ユニーク率", "重複件数", "最頻値（Mode）", "最頻値件数",
+                "ユニーク数", "ユニーク率", "重複件数", "最頻値", "最頻値件数",
                 "最頻値の割合", "上位3値の割合", "均等度", "分布特性",
                 "最小長", "平均長", "最大長",
                 "数値最小", "数値中央値", "数値平均", "数値90%tile", "数値最大",
@@ -8319,7 +8331,7 @@ namespace JmCsvEditor
             string[] cHdr = new string[]
             {
                 "列", "列名（変数名）", "推定型", "有効件数", "空白率", "ユニーク数", "ユニーク率",
-                "最頻値（Mode）", "最頻値の割合", "上位3値の割合", "均等度", "分布特性", "文字長(最小/平均/最大)", "注意・所見"
+                "最頻値", "最頻値の割合", "上位3値の割合", "均等度", "分布特性", "文字長(最小/平均/最大)", "注意・所見"
             };
             int cHdrRow = r;
             for (int c = 0; c < cHdr.Length; c++) sh.SetC(r, 2 + c, cHdr[c], "th");
@@ -8438,7 +8450,7 @@ namespace JmCsvEditor
                         KV(sh, nr, 11, 12, 13, 13, "90%tile", c.NumP90, "kvv.d2.r");
                         KV(sh, nr, 14, 14, 15, 15, "95%tile", c.NumP95, "kvv.d2.r"); nr++;
                         KV(sh, nr, 11, 12, 13, 13, "標準偏差", c.NumStdDev, "kvv.d2.r");
-                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 / 負数", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
+                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 の件数 / 負数の件数", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
 
                         if (c.Histogram.Count > 0)
                         {
@@ -9305,6 +9317,9 @@ function New-AnalyzeTargets([object[]]$fileItems, [bool]$useCliOverrides, [strin
         if (-not (Test-Path -LiteralPath $jf -PathType Leaf)) { throw ('JMX が見つかりません: ' + $jf) }
         if ($null -ne $usedJmxOut -and -not $usedJmxOut.Contains($jf)) { $usedJmxOut.Add($jf) }
         $explicitAll = @(Read-JmxDataSets $jf)
+        if ($explicitDataSet -and @($explicitAll | Where-Object { $_.TestName -eq $explicitDataSet }).Count -eq 0) {
+            Write-Line ('[WARN] JMX に指定された名前の CSV Data Set がありません: ' + $explicitDataSet + '（' + $jf + '）。読み込みの設定は拡張子から推定します') Yellow
+        }
     }
     $targets = New-Object 'System.Collections.Generic.List[JmCsvEditor.AnalyzeTarget]'
     foreach ($fi in $fileItems) {
@@ -12591,7 +12606,7 @@ function New-AnalyzeDialog([string]$InitialDir = '') {
     $pNum = New-Flow
     $pNum.Dock = 'Top'
     $pNum.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (S 4))
-    $pNum.Controls.Add((New-Label '頻度上位表示件数 (Top N)'))
+    $pNum.Controls.Add((New-Label '各列で表示する上位の値の数'))
     $numTopN = New-NumBox 1 100 10 72
     $pNum.Controls.Add($numTopN)
     $lMaxSh = New-Label '個別詳細シート上限'

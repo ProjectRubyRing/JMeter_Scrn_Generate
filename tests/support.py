@@ -22,6 +22,8 @@ TOOL = ROOT / 'jmeter_scrn_tool.ps1'
 REPORT = ROOT / 'jmeter_report.ps1'
 DECODE = ROOT / 'jmeter_base64_decode.ps1'
 IS_WINDOWS = os.name == 'nt'
+# This variable stops cmd.exe from finding a .bat in the current folder; the tests start them by name.
+os.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
 POWERSHELL = (os.environ.get('POWERSHELL_BIN')
               or (shutil.which('powershell.exe') if IS_WINDOWS else None)
               or shutil.which('pwsh')

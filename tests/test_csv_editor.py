@@ -58,6 +58,21 @@ class CsvEditorTest(unittest.TestCase):
         i, j = next((i, row.index('平均ユニーク率')) for i, row in enumerate(rows) if '平均ユニーク率' in row)
         self.assertAlmostEqual(rows[i + 1][j], 0.75)
 
+    def test_zero_padded_codes_of_one_length_are_codes(self):
+        # 0001-2000 and 001-999 are codes, not a mixture of numbers and text; 1-500 is a number.
+        ws = Workspace('csvcode')
+        self.addCleanup(ws.cleanup)
+        source = ws.path('codes.csv')
+        report = ws.path('codes.json')
+        write_csv(source, [['CODE4', 'CODE3', 'QTY', 'MIXED']]
+                  + [['%04d' % i, '%03d' % ((i - 1) % 999 + 1), i % 500 + 1, 'A%d' % i if i % 3 else i] for i in range(1, 2001)])
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', source, '-OutPath', ws.path('codes.xlsx'),
+                           '-ReportJson', report, sta=True)
+        self.assertEqual(code, 0, out)
+        columns = json.loads(report.read_text(encoding='utf-8-sig'))['files'][0]['columns']
+        self.assertEqual([c['inferredType'] for c in columns], ['コード(0埋め)', 'コード(0埋め)', '数値(整数)', '混在(数値/文字)'])
+        self.assertEqual([c['numMin'] for c in columns], [None, None, 1, None])
+
     def test_update_column_preserves_read_only_file(self):
         ws = Workspace('readonly')
         self.addCleanup(ws.cleanup)

@@ -589,6 +589,43 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(len(thru_nodes), 1)
         self.assertEqual(thru_nodes[0].findtext("stringProp[@name='ThroughputController.percentThroughput']"), '40')
 
+    def test_controller_below_cycle_duplicate_id_and_request_parsing(self):
+        csv_path = self.ws.path('input', 'dup.csv')
+        ctrl_path = self.ws.path('input', 'dup_controllers.csv')
+        csv_path.write_bytes(self.ws.path('input', 'scrn_definition.csv').read_bytes())
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'CHILD', '親コントローラID': 'CYC1', 'コントローラ種別': 'simple', 'コントローラ名': '循環の下'},
+            {'コントローラID': 'CYC1', '親コントローラID': 'CYC2', 'コントローラ種別': 'simple', 'コントローラ名': '循環1'},
+            {'コントローラID': 'CYC2', '親コントローラID': 'CYC1', 'コントローラ種別': 'simple', 'コントローラ名': '循環2'},
+            {'コントローラID': 'DUP', 'コントローラ種別': 'loop', 'コントローラ名': '先', '設定値': '2', 'オプション': 'prop=DUP_LOOPS'},
+            {'コントローラID': 'DUP', 'コントローラ種別': 'loop', 'コントローラ名': '後', '設定値': '7', 'オプション': 'prop=DUP_LOOPS'},
+        ])
+        update_rows(csv_path, 'URL', '/search', {
+            'コントローラ': 'CHILD > DUP', 'クエリパラメータ': 'cond=${__jexl3("a" == "b" && 1 < 2)}&page=1',
+            '正規表現抽出': 'PAREN=x[(]\\d+\nGROUPED=\\\\([a-z]+)\nESCAPED=f\\(\\d+\\)'})
+        code, out = self.ws.tool('generate', '-i', 'input/dup.csv', '-c', 'input/dup_controllers.csv',
+                                 '-s', 'input/scrn_definition_settings.csv', '-e', 'input/scrn_definition_elements.csv', '-o', 'out_dup')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count('循環参照'), 1, out)
+        self.assertIn('重複しています', out)
+        # Only CYC2 is unused: the parent of CYC1 was removed. The replaced DUP is not reported.
+        self.assertEqual(out.count('参照されていないため'), 1, out)
+        self.assertIn('ロジックコントローラ: 3 件を適用', out)
+        root = ET.parse(str(self.ws.path('out_dup', 'scrn_test.jmx'))).getroot()
+        emap = self.element_children_map(root)
+        self.assertIn('循環の下', [e.get('testname') for e in emap[('GenericController', '循環1')][1]])
+        self.assertIn(('LoopController', '後'), emap)
+        self.assertNotIn(('LoopController', '先'), emap)
+        text = self.ws.path('out_dup', 'scrn_test.jmx').read_text(encoding='utf-8')
+        self.assertIn('${__P(DUP_LOOPS,7)}', text)
+        self.assertNotIn('${__P(DUP_LOOPS,2)}', text)
+        values = [e.text for e in root.iter('stringProp') if e.get('name') == 'Argument.value']
+        self.assertIn('${__jexl3("a" == "b" && 1 < 2)}', values)
+        templates = {e.findtext("stringProp[@name='RegexExtractor.refname']"): e.findtext("stringProp[@name='RegexExtractor.template']")
+                     for e in root.iter('RegexExtractor')}
+        self.assertEqual({k: templates[k] for k in ('PAREN', 'GROUPED', 'ESCAPED')},
+                         {'PAREN': '$0$', 'GROUPED': '$1$', 'ESCAPED': '$0$'})
+
     def test_logic_controllers_request_scope_and_random_branch_wrapping(self):
         csv_path = self.ws.path('input', 'scope.csv')
         ctrl_path = self.ws.path('input', 'scope_controllers.csv')
