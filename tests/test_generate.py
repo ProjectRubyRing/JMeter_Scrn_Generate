@@ -2,12 +2,14 @@
 """init / generate / gui -DryRun of jmeter_scrn_tool (no JMeter needed)."""
 import base64
 import os
+import re
 import subprocess
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 
-from support import (IS_WINDOWS, ROOT, Workspace, add_rows_before, jmx_elements, read_csv, set_elements,
-                     set_settings, update_rows, write_controllers, write_csv, xlsx_sheets, xlsx_text)
+from support import (IS_WINDOWS, ROOT, Workspace, add_rows_before, edit_xlsx_cells, jmx_elements, read_csv,
+                     set_elements, set_settings, update_rows, write_controllers, write_csv, xlsx_sheets, xlsx_text)
 
 
 class GenerateTest(unittest.TestCase):
@@ -404,6 +406,33 @@ class GenerateTest(unittest.TestCase):
                 self.assertIn('/%E5%B8%B3%E7%A5%A8?q=' + post, paths)      # the path is always UTF-8 like in browsers
                 find = next(e for e in root.iter('HTTPSamplerProxy') if e.findtext("stringProp[@name='HTTPSampler.path']") == '/find')
                 self.assertEqual(find.findtext(".//stringProp[@name='Argument.value']"), get)
+
+    def test_functions_keep_quoted_braces_and_form_ampersands(self):
+        # ${...} の引用符の中の } は式の終わりではない。&& はフォームの区切りでもない。
+        path = self.ws.path('input', 'brace_form.csv')
+        expr = '${__jexl3("a}" == "b" && 1)}'
+        groovy = "${__groovy(vars.get('A') != '}')}"
+        write_csv(path, [
+            ['URL', 'メソッド', '送信データ', 'クエリパラメータ'],
+            ['/search', 'POST', 'cond=${__jexl3("a" == "b" && 1 < 2)}&page=1', ''],
+            ['/find', 'GET', '', 'q=' + expr + '&page=1'],
+            ['/p/' + groovy, 'GET', '', ''],
+        ])
+        code, out = self.ws.tool('generate', '-i', path, '-s', 'input/scrn_definition_settings.csv', '-o', 'out_brace_form')
+        self.assertEqual(code, 0, out)
+        root = ET.parse(self.ws.path('out_brace_form', 'scrn_test.jmx')).getroot()
+        by_path = {e.findtext("stringProp[@name='HTTPSampler.path']"): e for e in root.iter('HTTPSamplerProxy')}
+
+        def args_of(sampler):
+            return [(e.get('name'), e.findtext("stringProp[@name='Argument.value']"))
+                    for e in sampler.iter('elementProp') if e.get('elementType') == 'HTTPArgument']
+
+        post = by_path['/search']
+        self.assertIsNone(post.find("boolProp[@name='HTTPSampler.postBodyRaw']"))
+        self.assertEqual(args_of(post), [('cond', '${__jexl3("a" == "b" && 1 < 2)}'), ('page', '1')])
+        self.assertEqual(args_of(by_path['/find']), [('q', expr), ('page', '1')])
+        self.assertIn('/p/' + groovy, by_path)
+        self.assertNotIn('%7D', by_path['/p/' + groovy].findtext("stringProp[@name='HTTPSampler.path']"))
 
     @unittest.skipUnless(IS_WINDOWS, 'Windows cmd.exe test')
     def test_gui_batch_windows_scale(self):
@@ -964,6 +993,196 @@ class GenerateTest(unittest.TestCase):
                                       '-s', err_settings, '-e', 'input/scrn_definition_elements.csv', '-o', 'out_dbg_warn')
         self.assertEqual(code, 0, out_warn)
         self.assertIn('view_tree_errors_only = true', out_warn)
+
+    def test_excel_async_settings_and_poll_controller(self):
+        """Excel-native async configuration: 設定 sheet async keys, pre_wait_ms, #非同期1..3, poll, interval_ms."""
+        tpl = self.ws.path('input', 'scrn_definition.xlsx')
+        tpl_text = xlsx_text(tpl)
+        for token in ['ajax_requested_with', 'ajax_accept', 'required_extract_failure_action',
+                      'async_poll_interval_ms', 'async_poll_max_count', 'リクエスト前待機(ms)', '#非同期1']:
+            self.assertIn(token, tpl_text)
+
+        set_rows = {}
+        with zipfile.ZipFile(str(tpl)) as z:
+            s_idx = xlsx_sheets(tpl).index('設定') + 1
+            strings = [''.join(s.itertext()) for s in ET.fromstring(z.read('xl/sharedStrings.xml'))]
+            s_root = ET.fromstring(z.read(f'xl/worksheets/sheet{s_idx}.xml'))
+            for row in s_root.findall('.//{*}row'):
+                rn = int(row.get('r'))
+                cells = row.findall('{*}c')
+                if cells:
+                    v = cells[0].findtext('{*}v')
+                    if v is not None and cells[0].get('t') == 's':
+                        set_rows[strings[int(v)]] = rn
+
+            r_idx = xlsx_sheets(tpl).index('画面一覧') + 1
+            r_root = ET.fromstring(z.read(f'xl/worksheets/sheet{r_idx}.xml'))
+            r_cols = {}
+            header_row = 0
+            for row in r_root.findall('.//{*}row'):
+                vals = {}
+                for c in row.findall('{*}c'):
+                    v = c.findtext('{*}v')
+                    if v is not None and c.get('t') == 's':
+                        m = re.match(r'^([A-Z]+)', c.get('r'))
+                        n = 0
+                        for ch in m.group(1):
+                            n = n * 26 + (ord(ch) - 64)
+                        vals[strings[int(v)]] = n
+                if 'URL' in vals:
+                    r_cols = vals
+                    header_row = int(row.get('r'))
+                    break
+
+            c_idx = xlsx_sheets(tpl).index('ロジックコントローラ') + 1
+            c_root = ET.fromstring(z.read(f'xl/worksheets/sheet{c_idx}.xml'))
+            c_cols = {}
+            c_header_row = 0
+            for row in c_root.findall('.//{*}row'):
+                vals = {}
+                for c in row.findall('{*}c'):
+                    v = c.findtext('{*}v')
+                    if v is not None and c.get('t') == 's':
+                        m = re.match(r'^([A-Z]+)', c.get('r'))
+                        n = 0
+                        for ch in m.group(1):
+                            n = n * 26 + (ord(ch) - 64)
+                        vals[strings[int(v)]] = n
+                if 'コントローラID' in vals:
+                    c_cols = vals
+                    c_header_row = int(row.get('r'))
+                    break
+
+        edited = self.ws.path('input', 'async_excel.xlsx')
+        edit_xlsx_cells(tpl, edited, {
+            '設定': {
+                (set_rows['ajax_requested_with'], 3): 'false',
+                (set_rows['ajax_accept'], 3): '',
+                (set_rows['required_extract_failure_action'], 3): 'continue',
+                (set_rows['async_poll_interval_ms'], 3): '250',
+                (set_rows['async_poll_max_count'], 3): '7',
+            },
+            '画面一覧': {
+                (header_row + 4, r_cols['リクエスト前待機(ms)']): '150',
+                (header_row + 4, r_cols['JSON抽出']): '!NOTICE_COUNT=$.count',
+                (header_row + 7, r_cols['リクエスト前待機(ms)']): '100-300',
+                (header_row + 7, r_cols['コントローラ']): 'LC_POLL',
+                (header_row + 5, r_cols['コントローラ']): 'LC_WHILE',
+            },
+            'ロジックコントローラ': {
+                (c_header_row + 8, c_cols['No']): '1',
+                (c_header_row + 8, c_cols['有効']): 'Y',
+                (c_header_row + 8, c_cols['コントローラID']): 'LC_POLL',
+                (c_header_row + 8, c_cols['コントローラ種別']): 'poll',
+                (c_header_row + 8, c_cols['コントローラ名']): 'ジョブ完了待ち',
+                (c_header_row + 8, c_cols['設定値']): 'JOB_STATUS=DONE',
+                (c_header_row + 8, c_cols['オプション']): 'fail_values=ERROR;skip_first_wait=true',
+                (c_header_row + 8, c_cols['適用単位']): 'リクエスト',
+                (c_header_row + 9, c_cols['No']): '2',
+                (c_header_row + 9, c_cols['有効']): 'Y',
+                (c_header_row + 9, c_cols['コントローラID']): 'LC_WHILE',
+                (c_header_row + 9, c_cols['コントローラ種別']): 'while',
+                (c_header_row + 9, c_cols['コントローラ名']): '待機付きWhile',
+                (c_header_row + 9, c_cols['設定値']): 'LAST',
+                (c_header_row + 9, c_cols['オプション']): 'interval_ms=400',
+            },
+        })
+        code, out = self.ws.tool('generate', '-i', edited, '-o', 'out_async_xl')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('[WARN]', out)
+        jmx_path = self.ws.path('out_async_xl', 'scrn_test.jmx')
+        jmx_text = jmx_path.read_text(encoding='utf-8')
+        self.assertNotIn('@@', jmx_text)
+        root = ET.parse(str(jmx_path)).getroot()
+        emap = self.element_children_map(root)
+
+        _, ajax_tree = emap[('HTTPSamplerProxy', 'S02-2_お知らせ件数')]
+        ajax_hdrs = {el.findtext("stringProp[@name='Header.name']"): el.findtext("stringProp[@name='Header.value']")
+                     for el in ajax_tree.iter('elementProp') if el.get('elementType') == 'Header'}
+        self.assertNotIn('X-Requested-With', ajax_hdrs)
+        self.assertNotIn('Accept', ajax_hdrs)
+        ct = next(e for e in ajax_tree if e.tag == 'ConstantTimer')
+        self.assertEqual(ct.findtext("stringProp[@name='ConstantTimer.delay']"), '150')
+        self.assertIn('150ms', ct.get('testname'))
+        req_chk = next(e for e in ajax_tree if e.tag == 'JSR223Assertion' and '必須抽出' in e.get('testname'))
+        self.assertEqual(req_chk.findtext("stringProp[@name='parameters']"), 'continue|NOTICE_COUNT')
+
+        _, det_tree = emap[('HTTPSamplerProxy', 'S05-1_商品詳細')]
+        urt = next(e for e in det_tree if e.tag == 'UniformRandomTimer')
+        self.assertEqual(urt.findtext("stringProp[@name='ConstantTimer.delay']"), '100')
+        self.assertEqual(urt.findtext("stringProp[@name='RandomTimer.range']"), '200')
+
+        _, poll_wrap = emap[('GenericController', 'ジョブ完了待ち')]
+        poll_direct = [e for e in poll_wrap if e.tag != 'hashTree']
+        self.assertEqual([e.tag for e in poll_direct], ['JSR223Sampler', 'WhileController'])
+        self.assertIn('LC_POLL', poll_direct[0].get('testname'))
+        cond = poll_direct[1].findtext("stringProp[@name='WhileController.condition']")
+        self.assertTrue(cond.startswith('${__groovy('))
+        self.assertNotIn(',', cond)
+        self.assertIn('c<7', cond)
+        _, poll_while_tree = emap[('WhileController', poll_direct[1].get('testname'))]
+        pw_tags = [e.tag for e in poll_while_tree if e.tag != 'hashTree']
+        self.assertIn('JSR223Timer', pw_tags)
+        self.assertIn('JSR223Assertion', pw_tags)
+        self.assertIn('HTTPSamplerProxy', pw_tags)
+        ptimer = next(e for e in poll_while_tree if e.tag == 'JSR223Timer')
+        self.assertTrue(ptimer.findtext("stringProp[@name='parameters']").endswith('|250'))
+        for jsr in poll_wrap.iter():
+            if jsr.tag.startswith('JSR223'):
+                self.assertNotIn('${', jsr.findtext("stringProp[@name='script']") or '')
+
+        _, w_tree = emap[('WhileController', '待機付きWhile')]
+        w_ct = next(e for e in w_tree if e.tag == 'ConstantTimer')
+        self.assertEqual(w_ct.findtext("stringProp[@name='ConstantTimer.delay']"), '400')
+        self.assertIn('LC_WHILE', w_ct.get('testname'))
+
+    def test_bug_fixes_regression(self):
+        """Regression checks: allow_empty, invalid embedded_exclude, named regex, consecutive includes, unused prop, multipart &/%20."""
+        root, _ = self.generate_with('allow_empty', {'error_texts': '', 'session_expired_texts': ''})
+        err_asserts = [e for e in root.iter('ResponseAssertion') if 'エラー文字列検出' in e.get('testname')]
+        # Only the per-row login error check remains; global error_texts (システムエラー / Internal Server Error) were cleared
+        self.assertEqual(len(err_asserts), 1)
+        err_strs = [s.text for s in err_asserts[0].findall(".//collectionProp[@name='Asserion.test_strings']/stringProp")]
+        self.assertNotIn('システムエラー', err_strs)
+        self.assertNotIn('Internal Server Error', err_strs)
+        sess = next(e for e in root.iter('JSR223Assertion') if 'セッション切れ' in e.get('testname'))
+        self.assertEqual(sess.findtext("stringProp[@name='parameters']").split('|')[2], '')
+
+        bad_set = self.ws.path('input', 'bad_emb_settings.csv')
+        bad_set.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(bad_set, {'embedded_exclude': '*invalid'})
+        code, out = self.ws.tool('generate', '-i', 'input/scrn_definition.csv', '-s', bad_set, '-o', 'out_bad_emb')
+        self.assertEqual(code, 0, out)
+        self.assertIn('[WARN]', out)
+        self.assertIn('embedded_exclude', out)
+        self.assertIn('正規表現', out)
+
+        csv_path = self.ws.path('input', 'reg.csv')
+        write_csv(csv_path, [
+            ['No', '処理区分', 'コントローラ', '画面ID', '画面名', '操作', 'リクエスト名', '種別', 'メソッド', 'URL', '送信形式', '送信データ', '正規表現抽出', '期待ステータス'],
+            ['1', '業務', '', 'SC01', '検索', '実行', '検索', '画面', 'GET', '/search', '', '', 'ITEM=(?<id>[0-9]+)', '200'],
+            ['2', '業務', '', 'SC02', '添付', '送信', '添付', '画面', 'POST', '/upload', 'multipart', 'note=A&B\nupfile=@data/my%20file.txt', '', '200'],
+            ['3', '業務', 'include:fragments/a.jmx', '', '', '', '', '', '', '', '', '', '', ''],
+            ['4', '業務', 'include:fragments/b.jmx', '', '', '', '', '', '', '', '', '', '', ''],
+        ])
+        ctrl_path = self.ws.path('input', 'reg_controllers.csv')
+        write_controllers(ctrl_path, [
+            {'コントローラID': 'UNUSED_LC', 'コントローラ種別': 'loop', 'コントローラ名': '未使用', '設定値': '5', 'オプション': 'prop=UNUSED_PROP'},
+        ])
+        code, out = self.ws.tool('generate', '-i', csv_path, '-c', ctrl_path, '-s', 'input/scrn_definition_settings.csv', '-o', 'out_reg')
+        self.assertEqual(code, 0, out)
+        reg_root = ET.parse(str(self.ws.path('out_reg', 'scrn_test.jmx'))).getroot()
+        self.assertNotIn('UNUSED_PROP', self.udv_map(reg_root))
+        inc_paths = [e.findtext("stringProp[@name='IncludeController.includepath']") for e in reg_root.iter('IncludeController')]
+        self.assertEqual(inc_paths, ['fragments/a.jmx', 'fragments/b.jmx'])
+        rx = next(e for e in reg_root.iter('RegexExtractor') if e.findtext("stringProp[@name='RegexExtractor.refname']") == 'ITEM')
+        self.assertEqual(rx.findtext("stringProp[@name='RegexExtractor.template']"), '$1$')
+        up = next(e for e in reg_root.iter('HTTPSamplerProxy') if e.get('testname').endswith('添付'))
+        args = {el.findtext("stringProp[@name='Argument.name']"): el.findtext("stringProp[@name='Argument.value']")
+                for el in up.iter('elementProp') if el.get('elementType') == 'HTTPArgument'}
+        self.assertEqual(args.get('note'), 'A&B')
+        files = [el.findtext("stringProp[@name='File.path']") for el in up.iter('elementProp') if el.get('elementType') == 'HTTPFileArg']
+        self.assertEqual(files, ['data/my%20file.txt'])
 
 
 if __name__ == '__main__':

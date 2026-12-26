@@ -1042,7 +1042,18 @@ namespace JmCsvEditor
             for (int i = 0; i < Recs.Count; i++)
             {
                 Rec r = Recs[i];
-                if (r.F.Length < at) continue;
+                if (r.F.Length < at)
+                {
+                    if (i < off)
+                    {
+                        string[] pad = new string[at + 1];
+                        Array.Copy(r.F, 0, pad, 0, r.F.Length);
+                        for (int p = r.F.Length; p < at; p++) pad[p] = "";
+                        pad[at] = name ?? "";
+                        targets.Add(r); after.Add(pad);
+                    }
+                    continue;
+                }
                 string[] a = new string[r.F.Length + 1];
                 Array.Copy(r.F, 0, a, 0, at);
                 a[at] = (i < off) ? (name ?? "") : "";
@@ -1702,10 +1713,11 @@ namespace JmCsvEditor
                     return "文字数（最大）は最小文字数以上・" + MaxRandomLength.ToString("N0") + " 以下で指定してください。";
                 if (spec.Unique)
                 {
+                    int needDistinct = (int)(((long)count + spec.RepeatEach - 1L) / spec.RepeatEach);
                     string distinct = DistinctChars(chars);
-                    long cap = EstimateCapacity(distinct.Length, spec.MinLength, spec.MaxLength, (long)count + 1L);
-                    if (cap < count)
-                        return "指定した文字種・文字数では重複なしで " + count.ToString("N0") + " 件を生成できません（最大 " + cap.ToString("N0") + " 通り）。文字数を増やすか「重複しない」を外してください。";
+                    long cap = EstimateCapacity(distinct.Length, spec.MinLength, spec.MaxLength, (long)needDistinct + 1L);
+                    if (cap < needDistinct)
+                        return "指定した文字種・文字数では重複なしで " + needDistinct.ToString("N0") + " 種類を生成できません（最大 " + cap.ToString("N0") + " 通り）。文字数を増やすか「重複しない」を外してください。";
                 }
                 return null;
             }
@@ -1718,7 +1730,7 @@ namespace JmCsvEditor
             }
             if (pat == "range")
             {
-                if (spec.Step == 0) return "ステップ（間隔）には 1 以上を指定してください。";
+                if (spec.Step < 1) return "ステップ（間隔）には 1 以上を指定してください。";
                 if (spec.PadWidth < 0 || spec.PadWidth > MaxPadWidth) return "ゼロ埋め桁数は 0 ～ " + MaxPadWidth + " で指定してください。";
                 string ord = (spec.Order ?? "cycle").Trim().ToLowerInvariant();
                 if (ord != "cycle" && ord != "bounce" && ord != "random") return "繰り返し順の指定が正しくありません（cycle / bounce / random）。";
@@ -1813,15 +1825,88 @@ namespace JmCsvEditor
             string err = Validate(spec, count);
             if (err != null) throw new ArgumentException(err);
             string pat = (spec.Pattern ?? "").Trim().ToLowerInvariant();
+            int rep = Math.Max(1, spec.RepeatEach);
             if (!IsRandomPattern(spec))
             {
                 string[] res = new string[count];
+                string padFmt = spec.PadWidth > 0 ? ("D" + spec.PadWidth) : null;
+                if (pat == "seq")
+                {
+                    long start = spec.Start, step = spec.Step;
+                    for (int i = 0; i < count; i++)
+                    {
+                        long v = start + ((long)i / rep) * step;
+                        res[i] = padFmt != null ? v.ToString(padFmt, CultureInfo.InvariantCulture) : v.ToString(CultureInfo.InvariantCulture);
+                    }
+                    return res;
+                }
+                if (pat == "prefix-seq")
+                {
+                    long start = spec.Start, step = spec.Step;
+                    string pre = spec.Prefix ?? "", suf = spec.Suffix ?? "";
+                    for (int i = 0; i < count; i++)
+                    {
+                        long v = start + ((long)i / rep) * step;
+                        string ns = padFmt != null ? v.ToString(padFmt, CultureInfo.InvariantCulture) : v.ToString(CultureInfo.InvariantCulture);
+                        res[i] = pre + ns + suf;
+                    }
+                    return res;
+                }
+                if (pat == "list")
+                {
+                    string[] items = spec.Items;
+                    int m = items.Length;
+                    bool bounce = string.Equals((spec.Order ?? "cycle").Trim(), "bounce", StringComparison.OrdinalIgnoreCase) && m > 1;
+                    long period = bounce ? 2L * (m - 1) : 0L;
+                    for (int i = 0; i < count; i++)
+                    {
+                        long slot = (long)i / rep;
+                        int k;
+                        if (bounce)
+                        {
+                            int p = (int)(slot % period);
+                            k = p < m ? p : (int)(period - p);
+                        }
+                        else k = (int)(slot % m);
+                        res[i] = items[k] ?? "";
+                    }
+                    return res;
+                }
+                if (pat == "range")
+                {
+                    ulong stepMag; bool asc;
+                    ulong span = RangeSpan(spec.Start, spec.End, spec.Step, out stepMag, out asc);
+                    bool bounce = string.Equals((spec.Order ?? "cycle").Trim(), "bounce", StringComparison.OrdinalIgnoreCase) && span > 1UL && span <= (ulong.MaxValue / 2UL);
+                    ulong period = bounce ? 2UL * (span - 1UL) : 0UL;
+                    string pre = spec.Prefix ?? "", suf = spec.Suffix ?? "";
+                    long start = spec.Start;
+                    for (int i = 0; i < count; i++)
+                    {
+                        ulong slot = (ulong)((long)i / rep);
+                        ulong offset;
+                        if (bounce)
+                        {
+                            ulong p = slot % period;
+                            offset = p < span ? p : (period - p);
+                        }
+                        else offset = slot % span;
+                        long v = RangeValueAt(start, stepMag, asc, offset);
+                        string ns = padFmt != null ? v.ToString(padFmt, CultureInfo.InvariantCulture) : v.ToString(CultureInfo.InvariantCulture);
+                        res[i] = pre + ns + suf;
+                    }
+                    return res;
+                }
+                if (pat == "fixed")
+                {
+                    string fv = spec.FixedValue ?? "";
+                    for (int i = 0; i < count; i++) res[i] = fv;
+                    return res;
+                }
                 for (int i = 0; i < count; i++) res[i] = DeterministicAt(spec, i);
                 return res;
             }
             bool seeded;
             Random rng = CreateRng(spec.Seed, out seeded);
-            int rep = Math.Max(1, spec.RepeatEach);
             if (pat == "list")
             {
                 string[] res = new string[count];
@@ -1839,6 +1924,7 @@ namespace JmCsvEditor
                 ulong stepMag; bool asc;
                 ulong span = RangeSpan(spec.Start, spec.End, spec.Step, out stepMag, out asc);
                 string pre = spec.Prefix ?? "", suf = spec.Suffix ?? "";
+                string padFmt = spec.PadWidth > 0 ? ("D" + spec.PadWidth) : null;
                 string[] res = new string[count];
                 string cur = "";
                 for (int i = 0; i < count; i++)
@@ -1847,10 +1933,19 @@ namespace JmCsvEditor
                     {
                         ulong off = NextULong(rng, span);
                         long v = RangeValueAt(spec.Start, stepMag, asc, off);
-                        cur = pre + FormatNumber(v, spec.PadWidth) + suf;
+                        string ns = padFmt != null ? v.ToString(padFmt, CultureInfo.InvariantCulture) : v.ToString(CultureInfo.InvariantCulture);
+                        cur = pre + ns + suf;
                     }
                     res[i] = cur;
                 }
+                return res;
+            }
+            if (rep > 1)
+            {
+                int slots = (int)(((long)count + rep - 1L) / rep);
+                string[] raw = GenerateRandom(spec, slots, rng, seeded);
+                string[] res = new string[count];
+                for (int i = 0; i < count; i++) res[i] = raw[i / rep];
                 return res;
             }
             return GenerateRandom(spec, count, rng, seeded);
@@ -2010,7 +2105,7 @@ namespace JmCsvEditor
     }
     public static class Codec
     {
-        public static readonly string[] SaveKeys = { "UTF-8", "UTF-8-BOM", "Shift_JIS", "EUC-JP", "UTF-16LE", "UTF-16BE" };
+        public static readonly string[] SaveKeys = { "UTF-8", "UTF-8-BOM", "Shift_JIS", "EUC-JP", "UTF-16LE", "UTF-16LE-NOBOM", "UTF-16BE", "UTF-16BE-NOBOM" };
         public static string EncLabel(string key)
         {
             switch (key)
@@ -2020,7 +2115,9 @@ namespace JmCsvEditor
                 case "Shift_JIS": return "Shift_JIS（CP932）";
                 case "EUC-JP": return "EUC-JP";
                 case "UTF-16LE": return "UTF-16 LE（BOM 付き）";
+                case "UTF-16LE-NOBOM": return "UTF-16 LE（BOM なし）";
                 case "UTF-16BE": return "UTF-16 BE（BOM 付き）";
+                case "UTF-16BE-NOBOM": return "UTF-16 BE（BOM なし）";
             }
             return key;
         }
@@ -2033,8 +2130,8 @@ namespace JmCsvEditor
                 case "UTF-8": case "UTF-8-BOM": return Get(65001, ef, df);
                 case "Shift_JIS": return Get(932, ef, df);
                 case "EUC-JP": return Get(51932, ef, df);
-                case "UTF-16LE": return Get(1200, ef, df);
-                case "UTF-16BE": return Get(1201, ef, df);
+                case "UTF-16LE": case "UTF-16LE-NOBOM": return Get(1200, ef, df);
+                case "UTF-16BE": case "UTF-16BE-NOBOM": return Get(1201, ef, df);
             }
             throw new ArgumentException("文字コード: " + key);
         }
@@ -2108,10 +2205,11 @@ namespace JmCsvEditor
             if (Array.IndexOf(b, (byte)0) >= 0)
             {
                 string u16Key = SaveKeyForJava(jmeterEncoding);
-                if ((u16Key == "UTF-16LE" || u16Key == "UTF-16BE") && (n % 2 == 0))
+                if ((u16Key == "UTF-16LE-NOBOM" || u16Key == "UTF-16BE-NOBOM" || u16Key == "UTF-16LE" || u16Key == "UTF-16BE") && (n % 2 == 0))
                 {
-                    Encoding u16 = u16Key == "UTF-16LE" ? Encoding.Unicode : Encoding.BigEndianUnicode;
-                    d.EncKey = u16Key;
+                    bool isLe = (u16Key == "UTF-16LE-NOBOM" || u16Key == "UTF-16LE");
+                    Encoding u16 = isLe ? Encoding.Unicode : Encoding.BigEndianUnicode;
+                    d.EncKey = isLe ? "UTF-16LE-NOBOM" : "UTF-16BE-NOBOM";
                     d.Text = u16.GetString(b);
                     return d;
                 }
@@ -2167,8 +2265,9 @@ namespace JmCsvEditor
                 case "UTF-8": case "UTF8": return "UTF-8";
                 case "SHIFT-JIS": case "SJIS": case "MS932": case "WINDOWS-31J": case "CP932": case "CSWINDOWS31J": case "X-SJIS": case "MS-KANJI": return "Shift_JIS";
                 case "EUC-JP": case "EUCJP": case "EUCJIS": return "EUC-JP";
-                case "UTF-16LE": return "UTF-16LE";
-                case "UTF-16BE": case "UTF-16": return "UTF-16BE";
+                case "UTF-16LE": case "UNICODELITTLEUNMARKED": return "UTF-16LE-NOBOM";
+                case "UTF-16BE": case "UNICODEBIGUNMARKED": return "UTF-16BE-NOBOM";
+                case "UTF-16": case "UTF16": return "UTF-16BE";
             }
             return null;
         }
@@ -2811,6 +2910,50 @@ namespace JmCsvEditor
             }
             return false;
         }
+        // [INFO] memo や {USER_ID} のような JSON 以外の括弧文字列を不正 JSON として誤検出しないための構造判定
+        public static bool LooksLikeStructured(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return false;
+            int s = 0, e = v.Length - 1;
+            while (s <= e && (v[s] == ' ' || v[s] == '\t' || v[s] == '\r' || v[s] == '\n')) s++;
+            if (s > e) return false;
+            char open = v[s];
+            if (open != '{' && open != '[') return false;
+            while (e > s && (v[e] == ' ' || v[e] == '\t' || v[e] == '\r' || v[e] == '\n')) e--;
+            int p = s + 1;
+            while (p <= e && (v[p] == ' ' || v[p] == '\t' || v[p] == '\r' || v[p] == '\n')) p++;
+            if (open == '{')
+            {
+                if (p > e) return false;
+                if (v[p] == '}') return p == e;
+                if (v[p] == '"' || v[p] == '\'') return true;
+                return v.IndexOf(':', p, e - p + 1) >= 0;
+            }
+            if (p > e) return false;
+            if (v[p] == ']') return p == e;
+            char nch = v[p];
+            bool jsonStart = (nch == '"' || nch == '{' || nch == '[' || nch == '-' || (nch >= '0' && nch <= '9'));
+            if (!jsonStart)
+            {
+                int rem = e - p + 1;
+                if ((rem >= 4 && string.CompareOrdinal(v, p, "true", 0, 4) == 0 && (rem == 4 || v[p + 4] == ',' || v[p + 4] == ']' || v[p + 4] <= ' '))
+                    || (rem >= 5 && string.CompareOrdinal(v, p, "false", 0, 5) == 0 && (rem == 5 || v[p + 5] == ',' || v[p + 5] == ']' || v[p + 5] <= ' '))
+                    || (rem >= 4 && string.CompareOrdinal(v, p, "null", 0, 4) == 0 && (rem == 4 || v[p + 4] == ',' || v[p + 4] == ']' || v[p + 4] <= ' ')))
+                    jsonStart = true;
+            }
+            if (!jsonStart) return false;
+            if (v[e] != ']')
+            {
+                int close = v.IndexOf(']', p, e - p + 1);
+                if (close >= 0 && close < e)
+                {
+                    int after = close + 1;
+                    while (after <= e && (v[after] == ' ' || v[after] == '\t' || v[after] == '\r' || v[after] == '\n')) after++;
+                    if (after <= e && v[after] != ',' && v[after] != ']' && v[after] != '}') return false;
+                }
+            }
+            return true;
+        }
         // -1 = 正しい。それ以外は誤りの位置（0 から）
         public static int Check(string s)
         {
@@ -3286,7 +3429,7 @@ namespace JmCsvEditor
                 split.Add(rIdx, -1, o.RecLine[rIdx], "前の行の値の一部として読まれます");
             }
             if (cr.EmuCount == 0 && nv > 0)
-                get("E_NO_DATA", 2, "データ行がありません", "JMeter は変数に値を設定できず、変数の値が <EOF> になります。2 行目以降に 1 回分ずつデータを入れてください。").Count++;
+                get("E_NO_DATA", 2, "データ行がありません", "JMeter は変数に値を設定できず、変数の値が <EOF> になります。" + (off > 0 ? "2 行目以降に" : "1 行目以降に") + " 1 回分ずつデータを入れてください。").Count++;
 
             // 変数名を指定した設定で、1 行目の扱い
             if (!s.NamesFromHeader && nv > 0)
@@ -3344,7 +3487,7 @@ namespace JmCsvEditor
                         }
                         sp.Add(rIdx, c, o.RecLine[rIdx], null);
                     }
-                    if (jsonChecked < 200000 && (c0 == '{' || c0 == '[' || c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '\n') && Json.LooksLike(v) && v.IndexOf("${", StringComparison.Ordinal) < 0)
+                    if (jsonChecked < 200000 && (c0 == '{' || c0 == '[' || c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '\n') && Json.LooksLikeStructured(v) && v.IndexOf("${", StringComparison.Ordinal) < 0)
                     {
                         jsonChecked++;
                         int pos = Json.Check(v);
@@ -3603,12 +3746,15 @@ namespace JmCsvEditor
         static void CheckJavaShiftJis(CsvDoc d, Output o, Func<string, int, string, string, Issue> get, string jn)
         {
             string t = o.Text;
+            int len = t.Length;
+            int firstNonAscii = -1;
+            for (int p = 0; p < len; p++) { if (t[p] >= 0x80) { firstNonAscii = p; break; } }
+            if (firstNonAscii < 0) return;
             Encoding cp = Encoding.GetEncoding(932);
             char[] c1 = new char[1];
             byte[] b4 = new byte[4];
             Issue x = null;
-            int len = t.Length;
-            for (int p = 0; p < len; p++)
+            for (int p = firstNonAscii; p < len; p++)
             {
                 char ch = t[p];
                 if (ch < 0x80) continue;
@@ -4813,6 +4959,7 @@ namespace JmCsvEditor
                 for (int i = 0; i < sel.Count; i++) rows.Add(Doc.NewRowFields());
                 at = below ? sel[sel.Count - 1] + 1 : sel[0];
             }
+            int dataInserted = rows.Count;
             if (Doc.Recs.Count == 0 && Doc.S.HasHeader)
             {
                 string[] h = Doc.NewRowFields();
@@ -4824,7 +4971,7 @@ namespace JmCsvEditor
             ClearSelection();
             GoTo(Math.Max(Doc.HeaderOffset, at), col);
             RaiseDetailSync();
-            if (Notify != null) Notify((duplicate ? "行を複製しました" : "行を挿入しました") + "（" + rows.Count + " 行）");
+            if (Notify != null) Notify((duplicate ? "行を複製しました" : "行を挿入しました") + "（" + dataInserted + " 行）");
         }
         public void DeleteSelectedRows()
         {
@@ -5100,6 +5247,19 @@ namespace JmCsvEditor
             Columns[1].DefaultCellStyle.Font = new Font(Font, FontStyle.Bold);
             if (prevBold != null && !ReferenceEquals(prevBold, Font)) prevBold.Dispose();
         }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Columns.Count > 1)
+            {
+                Font f = Columns[1].DefaultCellStyle.Font;
+                if (f != null && !ReferenceEquals(f, Font))
+                {
+                    Columns[1].DefaultCellStyle.Font = null;
+                    f.Dispose();
+                }
+            }
+            base.Dispose(disposing);
+        }
         public void Bind(CsvDoc d, int rec)
         {
             if (IsCurrentCellInEditMode)
@@ -5352,6 +5512,7 @@ namespace JmCsvEditor
         [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
         [DllImport("kernel32.dll")] static extern uint GetConsoleProcessList(uint[] list, uint count);
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
         public static void DpiAware() { try { SetProcessDPIAware(); } catch (Exception) { } }
         public static void Cue(TextBox t, string text) { try { SendMessage(t.Handle, 0x1501, (IntPtr)1, text); } catch (Exception) { } }
         // このアプリのために作られたコンソール（ほかのプロセスが使っていない）だけを隠す（利用者のコンソールから起動した場合は隠さない）
@@ -5623,7 +5784,7 @@ namespace JmCsvEditor
     {
         // Excel、グラフ、JSON、注意文が共有する集計結果に認証情報の値を残さない。
         static readonly Regex CredentialColumn = new Regex(
-            @"password|passwd|passphrase|secret|token|(?:api|private|access)[\s_-]*key|cookie|authorization|(?:^|[^a-z0-9])(?:pwd|pass|pin)(?:$|[^a-z0-9])|パスワード|暗証番号|トークン|秘密鍵",
+            @"password|passwd|passphrase|passcode|credential|(?<!\w)secret(?!ar)|secret(?:$|[^a-z]|_?key)|(?:client|api|app|shared|signing|jwt|oauth|webhook)[\s_-]*secret|token(?!iz)|(?:api|private|access|secret|signing|encryption|auth)[\s_-]*key|jsessionid|session[\s_-]*id|csrf|xsrf|(?:^|[^a-z0-9])(?:jwt|bearer)(?:$|[^a-z0-9])|cookie(?![\s_-]*(?:consent|policy|banner|notice))|authorization|(?:user|login|admin|db|ftp|ssh|smtp|proxy|account)[\s_-]*(?:pwd|pass|pin)\d*|(?:^|[^a-z0-9])(?:pwd|pass|pin)\d*(?!(?:[\s_-]*(?:count|cnt|flag|flg|rate|ratio|score|status|result|num|total)|ing|ed))(?:$|[^a-z0-9])|パスワード|暗証番号|トークン|秘密鍵|認証キー|シークレット",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         static readonly string[] DateFormats = new string[]
@@ -5702,18 +5863,30 @@ namespace JmCsvEditor
             return DateTime.TryParseExact(s, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out dt);
         }
 
-        static double PercentileInc(double[] sorted, double p)
+        static double ValueAtWeightedIndex(KeyValuePair<double, int>[] sorted, long[] cum, long idx)
         {
-            int n = sorted.Length;
-            if (n == 0) return double.NaN;
-            if (n == 1) return sorted[0];
+            int lo = 0, hi = cum.Length - 1;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (cum[mid] > idx) hi = mid; else lo = mid + 1;
+            }
+            return sorted[lo].Key;
+        }
+
+        static double PercentileIncWeighted(KeyValuePair<double, int>[] sorted, long[] cum, long n, double p)
+        {
+            if (n <= 0 || sorted.Length == 0) return double.NaN;
+            if (n == 1) return sorted[0].Key;
             double pos = p * (n - 1);
-            int lo = (int)Math.Floor(pos);
-            int hi = (int)Math.Ceiling(pos);
+            long lo = (long)Math.Floor(pos);
+            long hi = (long)Math.Ceiling(pos);
             if (lo < 0) lo = 0;
             if (hi >= n) hi = n - 1;
-            if (lo == hi) return sorted[lo];
-            return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+            double vlo = ValueAtWeightedIndex(sorted, cum, lo);
+            if (lo == hi) return vlo;
+            double vhi = ValueAtWeightedIndex(sorted, cum, hi);
+            return vlo + (pos - lo) * (vhi - vlo);
         }
 
         static string FormatEdge(double v, bool integerLike)
@@ -5726,13 +5899,12 @@ namespace JmCsvEditor
             return v.ToString("0.####", CultureInfo.InvariantCulture);
         }
 
-        static List<HistBin> BuildHistogram(double[] sorted, bool allInt)
+        static List<HistBin> BuildHistogramWeighted(KeyValuePair<double, int>[] sorted, int n, bool allInt)
         {
             List<HistBin> bins = new List<HistBin>();
-            int n = sorted.Length;
-            if (n < 2) return bins;
-            double min = sorted[0];
-            double max = sorted[n - 1];
+            if (n < 2 || sorted.Length < 2) return bins;
+            double min = sorted[0].Key;
+            double max = sorted[sorted.Length - 1].Key;
             if (max <= min) return bins;
             double range = max - min;
             if (double.IsNaN(range) || double.IsInfinity(range) || range <= 0.0) return bins;
@@ -5743,12 +5915,12 @@ namespace JmCsvEditor
                 if (span >= 2 && span <= 10)
                 {
                     int[] icounts = new int[span];
-                    for (int i = 0; i < n; i++)
+                    for (int i = 0; i < sorted.Length; i++)
                     {
-                        int bi = (int)Math.Round(sorted[i] - min);
+                        int bi = (int)Math.Round(sorted[i].Key - min);
                         if (bi < 0) bi = 0;
                         if (bi >= span) bi = span - 1;
-                        icounts[bi]++;
+                        icounts[bi] += sorted[i].Value;
                     }
                     int icum = 0;
                     for (int b = 0; b < span; b++)
@@ -5774,13 +5946,13 @@ namespace JmCsvEditor
 
             double width = range / k;
             int[] counts = new int[k];
-            for (int i = 0; i < n; i++)
+            for (int i = 0; i < sorted.Length; i++)
             {
-                double v = sorted[i];
+                double v = sorted[i].Key;
                 int bi = (int)Math.Floor((v - min) / width);
                 if (bi < 0) bi = 0;
                 if (bi >= k) bi = k - 1;
-                counts[bi]++;
+                counts[bi] += sorted[i].Value;
             }
 
             bool intBin = allInt && Math.Abs(width - Math.Round(width)) < 1e-9;
@@ -5930,35 +6102,51 @@ namespace JmCsvEditor
                 return fd;
             }
 
-            // 完全重複行の検出（64bitハッシュ + 厳密比較）
-            Dictionary<ulong, List<int>> rowBuckets = new Dictionary<ulong, List<int>>(Math.Min(dataRows, 65536));
+            // 完全重複行の検出（64bitハッシュ + 厳密比較。衝突時のみ List を確保し GC 負荷を抑制）
+            Dictionary<ulong, int> rowFirst = new Dictionary<ulong, int>(Math.Min(dataRows, 65536));
+            Dictionary<ulong, List<int>> rowOverflow = null;
             int dupRows = 0;
             int distinctRows = 0;
             for (int r = off; r < doc.Recs.Count; r++)
             {
-                if (cancelled != null && cancelled()) return fd;
+                if ((r & 4095) == 0 && cancelled != null && cancelled()) return fd;
                 string[] rf = doc.Recs[r].F;
                 ulong h = HashRow(rf);
-                List<int> list;
-                if (!rowBuckets.TryGetValue(h, out list))
+                int firstIdx;
+                if (!rowFirst.TryGetValue(h, out firstIdx))
                 {
-                    list = new List<int>(1);
-                    list.Add(r);
-                    rowBuckets[h] = list;
+                    rowFirst[h] = r;
                     distinctRows++;
+                }
+                else if (RowsEqual(doc.Recs[firstIdx].F, rf))
+                {
+                    dupRows++;
                 }
                 else
                 {
-                    bool found = false;
-                    for (int k = 0; k < list.Count; k++)
+                    if (rowOverflow == null) rowOverflow = new Dictionary<ulong, List<int>>();
+                    List<int> list;
+                    if (!rowOverflow.TryGetValue(h, out list))
                     {
-                        if (RowsEqual(doc.Recs[list[k]].F, rf)) { found = true; break; }
+                        list = new List<int>(2);
+                        list.Add(r);
+                        rowOverflow[h] = list;
+                        distinctRows++;
                     }
-                    if (found) dupRows++;
-                    else { list.Add(r); distinctRows++; }
+                    else
+                    {
+                        bool found = false;
+                        for (int k = 0; k < list.Count; k++)
+                        {
+                            if (RowsEqual(doc.Recs[list[k]].F, rf)) { found = true; break; }
+                        }
+                        if (found) dupRows++;
+                        else { list.Add(r); distinctRows++; }
+                    }
                 }
             }
-            rowBuckets = null;
+            rowFirst = null;
+            rowOverflow = null;
             fd.DupRowCount = dupRows;
             fd.DistinctRowCount = distinctRows;
             fd.DupRowRate = (double)dupRows / dataRows;
@@ -5988,8 +6176,7 @@ namespace JmCsvEditor
                 bool hideValues = CredentialColumn.IsMatch(cd.ColName);
                 cd.TotalRows = dataRows;
 
-                Dictionary<string, int> freq = new Dictionary<string, int>(StringComparer.Ordinal);
-                List<double> nums = new List<double>();
+                Dictionary<string, int> freq = new Dictionary<string, int>(Math.Min(dataRows, 1024), StringComparer.Ordinal);
                 int emptyCnt = 0;
                 int missingCnt = 0;
                 int trimCnt = 0;
@@ -6000,6 +6187,7 @@ namespace JmCsvEditor
                 int numCnt = 0;
                 int decCnt = 0;
                 int zeroPadCnt = 0;
+                int zeroPadZeroCnt = 0;
                 int digitCnt = 0, digitMin = int.MaxValue, digitMax = 0;    // 数字だけの値の件数と桁数
                 int boolCnt = 0;
                 int dateCnt = 0;
@@ -6028,32 +6216,55 @@ namespace JmCsvEditor
                     int cur;
                     if (freq.TryGetValue(v, out cur)) freq[v] = cur + 1;
                     else freq[v] = 1;
+                }
 
+                // ユニーク値ごとに型・長さ・JSON・数値・日時を1回ずつ解析（重複値の再解析を排除）
+                List<KeyValuePair<double, int>> numPairs = null;
+                List<KeyValuePair<double, int>> zeroPadPairs = null;
+                foreach (KeyValuePair<string, int> kv in freq)
+                {
+                    string v = kv.Key;
+                    int cnt = kv.Value;
                     int len = v.Length;
                     if (len < minLen) minLen = len;
                     if (len > maxLen) maxLen = len;
-                    sumLen += len;
-                    if (char.IsWhiteSpace(v[0]) || char.IsWhiteSpace(v[len - 1])) trimCnt++;
-                    if (v.IndexOf('\n') >= 0 || v.IndexOf('\r') >= 0 || v.IndexOf('\t') >= 0) multiTabCnt++;
+                    sumLen += (long)len * cnt;
+                    if (char.IsWhiteSpace(v[0]) || char.IsWhiteSpace(v[len - 1])) trimCnt += cnt;
+                    if (v.IndexOf('\n') >= 0 || v.IndexOf('\r') >= 0 || v.IndexOf('\t') >= 0) multiTabCnt += cnt;
 
                     if (hideValues) continue;
                     if (IsAllDigits(v))
                     {
-                        digitCnt++;
+                        digitCnt += cnt;
                         if (len < digitMin) digitMin = len;
                         if (len > digitMax) digitMax = len;
                     }
                     if (Json.LooksLike(v))
                     {
-                        if (v.IndexOf("${", StringComparison.Ordinal) >= 0 || Json.Check(v) < 0) jsonValid++; else jsonInvalid++;
+                        if (Json.Check(v) < 0)
+                        {
+                            jsonValid += cnt;
+                        }
+                        else if (Json.LooksLikeStructured(v))
+                        {
+                            if (v.IndexOf("${", StringComparison.Ordinal) >= 0) jsonValid += cnt;
+                            else jsonInvalid += cnt;
+                        }
                     }
                     else if (string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase))
                     {
-                        boolCnt++;
+                        boolCnt += cnt;
                     }
                     else if (IsZeroPaddedCode(v))
                     {
-                        zeroPadCnt++;
+                        zeroPadCnt += cnt;
+                        double zv;
+                        if (double.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out zv) && !double.IsNaN(zv) && !double.IsInfinity(zv))
+                        {
+                            if (zeroPadPairs == null) zeroPadPairs = new List<KeyValuePair<double, int>>();
+                            zeroPadPairs.Add(new KeyValuePair<double, int>(zv, cnt));
+                            if (zv == 0.0) zeroPadZeroCnt += cnt;
+                        }
                     }
                     else
                     {
@@ -6061,18 +6272,19 @@ namespace JmCsvEditor
                         bool isInt;
                         if (TryParseStrictNumber(v, out dv, out isInt))
                         {
-                            numCnt++;
-                            if (!isInt) decCnt++;
-                            if (dv == 0.0) zeroCnt++;
-                            if (dv < 0.0) negCnt++;
-                            nums.Add(dv);
+                            numCnt += cnt;
+                            if (!isInt) decCnt += cnt;
+                            if (dv == 0.0) zeroCnt += cnt;
+                            if (dv < 0.0) negCnt += cnt;
+                            if (numPairs == null) numPairs = new List<KeyValuePair<double, int>>();
+                            numPairs.Add(new KeyValuePair<double, int>(dv, cnt));
                         }
                         else
                         {
                             DateTime dt;
                             if (TryParseStrictDate(v, out dt))
                             {
-                                dateCnt++;
+                                dateCnt += cnt;
                                 if (dt < minDt) minDt = dt;
                                 if (dt > maxDt) maxDt = dt;
                             }
@@ -6113,6 +6325,7 @@ namespace JmCsvEditor
                     sumUniqueRate += cd.UniqueRate;
                     uniqueRateCols++;
 
+                    int effNumCnt = numCnt;
                     // 型判定
                     if (hideValues)
                     {
@@ -6133,8 +6346,15 @@ namespace JmCsvEditor
                     {
                         cd.InferredType = "コード(0埋め)";
                     }
-                    else if (numCnt >= nonEmpty * 0.9)
+                    else if (numCnt + zeroPadCnt >= nonEmpty * 0.9)
                     {
+                        if (zeroPadPairs != null && zeroPadPairs.Count > 0)
+                        {
+                            if (numPairs == null) numPairs = zeroPadPairs;
+                            else numPairs.AddRange(zeroPadPairs);
+                            zeroCnt += zeroPadZeroCnt;
+                        }
+                        effNumCnt = numCnt + zeroPadCnt;
                         cd.InferredType = (decCnt == 0) ? "数値(整数)" : "数値(小数)";
                         cd.IsNumeric = true;
                     }
@@ -6145,14 +6365,16 @@ namespace JmCsvEditor
                         cd.DateMinText = minDt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
                         cd.DateMaxText = maxDt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
                     }
-                    else if (numCnt >= nonEmpty * 0.2)
+                    else if (numCnt + zeroPadCnt >= nonEmpty * 0.2)
                     {
+                        effNumCnt = numCnt + zeroPadCnt;
                         cd.InferredType = "混在(数値/文字)";
                     }
                     else
                     {
                         cd.InferredType = "文字列";
                     }
+                    zeroPadPairs = null;
 
                     // 頻度上位抽出（降順、同数は辞書順）および正規化エントロピー計算
                     // 高カーディナリティ列では全件ソートを避け、上位 keep 件のみ保持する
@@ -6253,32 +6475,40 @@ namespace JmCsvEditor
                     else
                         cd.DistLabel = "均等分布";
 
-                    // 数値統計・ヒストグラム
-                    if (cd.IsNumeric && nums.Count > 0)
+                    // 数値統計・ヒストグラム（ユニーク値×重みで集計し、全件ソートを回避）
+                    if (cd.IsNumeric && numPairs != null && numPairs.Count > 0)
                     {
-                        double[] arr = nums.ToArray();
-                        Array.Sort(arr);
-                        cd.NumericCount = arr.Length;
-                        cd.NumMin = arr[0];
-                        cd.NumMax = arr[arr.Length - 1];
-                        cd.NumQ1 = PercentileInc(arr, 0.25);
-                        cd.NumMedian = PercentileInc(arr, 0.50);
-                        cd.NumQ3 = PercentileInc(arr, 0.75);
-                        cd.NumP90 = PercentileInc(arr, 0.90);
-                        cd.NumP95 = PercentileInc(arr, 0.95);
-                        cd.NumIqr = cd.NumQ3 - cd.NumQ1;
+                        KeyValuePair<double, int>[] arr = numPairs.ToArray();
+                        Array.Sort(arr, delegate(KeyValuePair<double, int> a, KeyValuePair<double, int> b) { return a.Key.CompareTo(b.Key); });
+                        long[] cum = new long[arr.Length];
+                        long totalNum = 0;
                         double sum = 0.0;
-                        for (int i = 0; i < arr.Length; i++) sum += arr[i];
-                        double mean = sum / arr.Length;
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            int w = arr[i].Value;
+                            totalNum += w;
+                            cum[i] = totalNum;
+                            sum += arr[i].Key * w;
+                        }
+                        cd.NumericCount = (int)totalNum;
+                        cd.NumMin = arr[0].Key;
+                        cd.NumMax = arr[arr.Length - 1].Key;
+                        cd.NumQ1 = PercentileIncWeighted(arr, cum, totalNum, 0.25);
+                        cd.NumMedian = PercentileIncWeighted(arr, cum, totalNum, 0.50);
+                        cd.NumQ3 = PercentileIncWeighted(arr, cum, totalNum, 0.75);
+                        cd.NumP90 = PercentileIncWeighted(arr, cum, totalNum, 0.90);
+                        cd.NumP95 = PercentileIncWeighted(arr, cum, totalNum, 0.95);
+                        cd.NumIqr = cd.NumQ3 - cd.NumQ1;
+                        double mean = sum / totalNum;
                         cd.NumMean = mean;
                         double sq = 0.0;
-                        for (int i = 0; i < arr.Length; i++) { double d = arr[i] - mean; sq += d * d; }
-                        cd.NumStdDev = Math.Sqrt(sq / arr.Length);
+                        for (int i = 0; i < arr.Length; i++) { double d = arr[i].Key - mean; sq += d * d * arr[i].Value; }
+                        cd.NumStdDev = Math.Sqrt(sq / totalNum);
                         cd.ZeroCount = zeroCnt;
                         cd.NegativeCount = negCnt;
-                        cd.Histogram = BuildHistogram(arr, decCnt == 0);
+                        cd.Histogram = BuildHistogramWeighted(arr, (int)totalNum, decCnt == 0);
                     }
-                    nums = null;
+                    numPairs = null;
 
                     // 列アラート・所見の付与
                     if (missingCnt > 0)
@@ -6313,16 +6543,20 @@ namespace JmCsvEditor
                     {
                         cd.HasCaution = true;
                         cd.Notes.Add("単一値（固定）");
-                        AddAlert(fd, 1, cd.ColName, "単一値",
-                            "値のある " + nonEmpty.ToString("N0") + " 件すべてが同じ値「" + PreviewValue(cd.ModeValue, 40) + "」です。",
+                        string singleMsg = hideValues
+                            ? ("値のある " + nonEmpty.ToString("N0") + " 件がすべて同一の値です（認証情報を含む可能性があるため値は非表示）。")
+                            : ("値のある " + nonEmpty.ToString("N0") + " 件すべてが同じ値「" + PreviewValue(cd.ModeValue, 40) + "」です。");
+                        AddAlert(fd, 1, cd.ColName, "単一値", singleMsg,
                             "固定値でよい列であれば問題ありません。値を変える必要がある列かどうかを確認してください。");
                     }
                     else if (cd.DistinctCount >= 2 && (cd.Top1Rate >= 0.80 || (!double.IsNaN(cd.NormEntropy) && cd.NormEntropy < 0.50)))
                     {
                         cd.HasCaution = true;
                         cd.Notes.Add("偏り大（最頻値 " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%）");
-                        AddAlert(fd, 1, cd.ColName, "分布の偏り",
-                            "最頻値「" + PreviewValue(cd.ModeValue, 40) + "」が " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "% を占めています（均等度 " + cd.NormEntropy.ToString("0.000", CultureInfo.InvariantCulture) + "）。",
+                        string skewMsg = hideValues
+                            ? ("最頻値（認証情報のため非表示）が " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "% を占めています（均等度 " + cd.NormEntropy.ToString("0.000", CultureInfo.InvariantCulture) + "）。")
+                            : ("最頻値「" + PreviewValue(cd.ModeValue, 40) + "」が " + (cd.Top1Rate * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "% を占めています（均等度 " + cd.NormEntropy.ToString("0.000", CultureInfo.InvariantCulture) + "）。");
+                        AddAlert(fd, 1, cd.ColName, "分布の偏り", skewMsg,
                             "負荷試験で想定した比率と合っているかを確認してください。");
                     }
                     if (cd.InferredType == "混在(数値/文字)")
@@ -6330,7 +6564,7 @@ namespace JmCsvEditor
                         cd.HasCaution = true;
                         cd.Notes.Add("数値/文字列混在");
                         AddAlert(fd, 1, cd.ColName, "型混在",
-                            "数値と非数値の文字列が混在しています（数値 " + numCnt.ToString("N0") + " 件 / 有効 " + nonEmpty.ToString("N0") + " 件）。",
+                            "数値と非数値の文字列が混在しています（数値 " + effNumCnt.ToString("N0") + " 件 / 有効 " + nonEmpty.ToString("N0") + " 件）。",
                             "入力の誤りや、置き換え忘れた仮の値が混ざっていないかを確認してください。");
                     }
                     if (trimCnt > 0)
@@ -6836,7 +7070,6 @@ namespace JmCsvEditor
         public readonly List<XlsxSheet> Sheets = new List<XlsxSheet>();
         readonly HashSet<string> usedSheetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        static readonly Regex BadXml = new Regex("[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]");
         static readonly double[] AsciiW = BuildAsciiWidths();
         static readonly Dictionary<int, double> LineHMap = new Dictionary<int, double>
         {
@@ -6944,15 +7177,69 @@ namespace JmCsvEditor
             return LineHMap.TryGetValue(k, out v) ? v : Math.Round(sz * 1.36, 1);
         }
 
+        static readonly string[] ColCache = BuildColCache();
+        static string[] BuildColCache()
+        {
+            string[] a = new string[65];
+            for (int c = 1; c < a.Length; c++)
+            {
+                int n = c;
+                string s = "";
+                while (n > 0) { int m = (n - 1) % 26; s = (char)(65 + m) + s; n = (n - 1) / 26; }
+                a[c] = s;
+            }
+            return a;
+        }
+
         public static string XEsc(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            string t = BadXml.Replace(s.Replace("\r\n", "\n").Replace("\r", "\n"), "");
-            return t.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+            int n = s.Length;
+            bool clean = true;
+            for (int i = 0; i < n; i++)
+            {
+                char ch = s[i];
+                if (ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\r'
+                    || (ch < 0x20 && ch != '\n' && ch != '\t')
+                    || (ch >= 0xD800 && ch <= 0xDFFF) || ch == 0xFFFE || ch == 0xFFFF)
+                {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) return s;
+            StringBuilder sb = new StringBuilder(n + 16);
+            for (int i = 0; i < n; i++)
+            {
+                char ch = s[i];
+                if (ch == '\r')
+                {
+                    if (i + 1 < n && s[i + 1] == '\n') i++;
+                    sb.Append('\n');
+                }
+                else if (ch == '&') sb.Append("&amp;");
+                else if (ch == '<') sb.Append("&lt;");
+                else if (ch == '>') sb.Append("&gt;");
+                else if (ch == '"') sb.Append("&quot;");
+                else if (ch < 0x20 && ch != '\n' && ch != '\t') { }
+                else if (ch == 0xFFFE || ch == 0xFFFF) { }
+                else if (ch >= 0xD800 && ch <= 0xDBFF)
+                {
+                    if (i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF)
+                    {
+                        sb.Append(ch);
+                        sb.Append(s[++i]);
+                    }
+                }
+                else if (ch >= 0xDC00 && ch <= 0xDFFF) { }
+                else sb.Append(ch);
+            }
+            return sb.ToString();
         }
 
         public static string ColName(int c)
         {
+            if (c >= 1 && c < ColCache.Length) return ColCache[c];
             string s = "";
             while (c > 0)
             {
@@ -7366,7 +7653,7 @@ namespace JmCsvEditor
             return o.ToString();
         }
 
-        public byte[] BuildBytes()
+        void WriteTo(Stream target)
         {
             XlsxStyleTable styles = new XlsxStyleTable();
             Sst sst = new Sst();
@@ -7484,20 +7771,25 @@ namespace JmCsvEditor
             all.Add(new KeyValuePair<string, string>("xl/sharedStrings.xml", sbSst.ToString()));
 
             UTF8Encoding enc = new UTF8Encoding(false);
-            using (MemoryStream ms = new MemoryStream())
+            using (ZipArchive zip = new ZipArchive(target, ZipArchiveMode.Create, true))
             {
-                using (ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Create, true))
+                for (int i = 0; i < all.Count; i++)
                 {
-                    for (int i = 0; i < all.Count; i++)
+                    ZipArchiveEntry entry = zip.CreateEntry(all[i].Key, CompressionLevel.Optimal);
+                    using (Stream st = entry.Open())
                     {
-                        ZipArchiveEntry entry = zip.CreateEntry(all[i].Key, CompressionLevel.Optimal);
-                        using (Stream st = entry.Open())
-                        {
-                            byte[] bytes = enc.GetBytes(all[i].Value);
-                            st.Write(bytes, 0, bytes.Length);
-                        }
+                        byte[] bytes = enc.GetBytes(all[i].Value);
+                        st.Write(bytes, 0, bytes.Length);
                     }
                 }
+            }
+        }
+
+        public byte[] BuildBytes()
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                WriteTo(ms);
                 return ms.ToArray();
             }
         }
@@ -7507,13 +7799,12 @@ namespace JmCsvEditor
             string full = Path.GetFullPath(path);
             string dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-            byte[] data = BuildBytes();
             string tmp = Path.Combine(string.IsNullOrEmpty(dir) ? "." : dir, "." + Path.GetFileName(full) + "." + Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
                 using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    fs.Write(data, 0, data.Length);
+                    WriteTo(fs);
                     fs.Flush(true);
                 }
                 if (File.Exists(full))
@@ -7521,6 +7812,12 @@ namespace JmCsvEditor
                     try
                     {
                         FileUpdate.Replace(tmp, full);
+                    }
+                    catch (IOException)
+                    {
+                        // ネットワークフォルダなど File.Replace に非対応な環境では上書きコピーへフォールバック
+                        File.Copy(tmp, full, true);
+                        try { File.Delete(tmp); } catch { }
                     }
                     catch (PlatformNotSupportedException)
                     {
@@ -7808,7 +8105,7 @@ namespace JmCsvEditor
             {
                 "No", "CSV ファイル（相対パス）", "サイズ(KB)", "文字コード", "改行", "区切り",
                 "データ行数", "列数", "全体空白率", "重複行数", "重複行率",
-                "注意列数", "JMeterエラー", "JMeter警告", "判定", "主な所見"
+                "警告・注意列数", "JMeterエラー", "JMeter警告", "判定", "主な所見"
             };
             int fileHdrRow = r;
             for (int c = 0; c < fHdr.Length; c++) sh.SetC(r, 2 + c, fHdr[c], "th");
@@ -8191,8 +8488,8 @@ namespace JmCsvEditor
             r = H2(sh, r, "数値列の統計値", lastCol);
             string[] hdr1 = new string[]
             {
-                "CSV ファイル", "列名（変数名）", "数値件数", "最小", "25%tile(Q1)", "中央値(50%)",
-                "平均", "75%tile(Q3)", "90%tile", "95%tile", "最大", "標準偏差", "IQR", "0 の件数", "負数の件数"
+                "CSV ファイル", "列名（変数名）", "数値件数", "最小", "25%tile (Q1)", "中央値 (50%)",
+                "平均", "75%tile (Q3)", "90%tile", "95%tile", "最大", "標準偏差", "IQR", "0 の件数", "負数の件数"
             };
             int hdr1Row = r;
             for (int c = 0; c < hdr1.Length; c++) sh.SetC(r, 2 + c, hdr1[c], "th");
@@ -8280,7 +8577,10 @@ namespace JmCsvEditor
         {
             const int lastCol = 15; // B..P (14 cols)
             sh.SetWs(2, 6, 20, 13, 10, 9.5, 10, 9.5, 24, 9.5, 9.5, 9, 11.5, 11, 28);
-            string sub = "相対パス: " + f.RelPath + "  ／  設定: " + f.DelimName + "区切り・引用符" + (f.Quoted ? "あり" : "なし") + "・" + f.EncLabel + "・" + f.Newline + "（" + f.SettingSource + "）";
+            string fmtInfo = string.IsNullOrEmpty(f.LoadError)
+                ? (f.DelimName + "区切り・引用符" + (f.Quoted ? "あり" : "なし") + "・" + f.EncLabel + "・" + f.Newline)
+                : (f.DelimName + "区切り・引用符" + (f.Quoted ? "あり" : "なし") + "・読込失敗");
+            string sub = "相対パス: " + f.RelPath + "  ／  設定: " + fmtInfo + "（" + f.SettingSource + "）";
             int r = SheetHeader(sh, f.FileName + " － データ分布詳細", sub, "", lastCol);
 
             // サマリーへ戻るリンク
@@ -8450,7 +8750,7 @@ namespace JmCsvEditor
                         KV(sh, nr, 11, 12, 13, 13, "90%tile", c.NumP90, "kvv.d2.r");
                         KV(sh, nr, 14, 14, 15, 15, "95%tile", c.NumP95, "kvv.d2.r"); nr++;
                         KV(sh, nr, 11, 12, 13, 13, "標準偏差", c.NumStdDev, "kvv.d2.r");
-                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 の件数 / 負数の件数", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
+                        KV(sh, nr, 14, 14, 15, 15, "IQR / 0 / 負数", FormatNumOrDash(c.NumIqr, "#,##0.##") + " / " + c.ZeroCount + " / " + c.NegativeCount, "kvv.r"); nr++;
 
                         if (c.Histogram.Count > 0)
                         {
@@ -8671,11 +8971,14 @@ JMeter の CSV Data Set Config が読み込む CSV / TSV のテストデータ�
                                                  0 = 問題なし / 1 = 警告あり / 2 = エラーあり / 3 = 読み込めない）
   jmeter_csv_editor.bat -Analyze <フォルダ> [オプション]
                                                  画面を出さずに、指定フォルダ配下の CSV のデータ分布を分析し
-                                                 Excel ファイル（.xlsx）に出力する（単一 CSV ファイル指定も可）
+                                                 Excel ファイル（.xlsx）に出力する（単一 CSV ファイル指定も可。
+                                                 終了コード: 0 = 正常終了 / 3 = エラー）
   jmeter_csv_editor.bat -AutoAdd <ファイル> -Column <列名または列番号> -Count <行数> [生成オプション]
-                                                 画面を出さずに、指定行数分を自動追加する（指定列以外は空白）
+                                                 画面を出さずに、指定行数分を自動追加する（指定列以外は空白。
+                                                 終了コード: 0 = 正常終了 / 3 = エラー）
   jmeter_csv_editor.bat -UpdateColumn <ファイル> -Column <列名または列番号> [生成オプション]
-                                                 画面を出さずに、既存行の指定列を一括更新する（他列は維持）
+                                                 画面を出さずに、既存行の指定列を一括更新する（他列は維持。
+                                                 終了コード: 0 = 正常終了 / 3 = エラー）
 
 共通の読み込みオプション（指定しない項目は、JMX の CSV Data Set → 拡張子 の順に決めます）:
   -Jmx <JMX>              設定を読む JMX（省略時は、ファイルのフォルダとその 2 つ上までの .jmx から探す）
@@ -8864,7 +9167,7 @@ function Get-LinkText($link) {
 function Resolve-UserPath([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return $null }
     $p = $p.Trim().Trim('"')
-    if ($p -match '^(\\\\|[A-Za-z]:)') { return [IO.Path]::GetFullPath($p) }
+    if ([IO.Path]::IsPathRooted($p)) { return [IO.Path]::GetFullPath($p) }
     return [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $p))
 }
 function Get-CanonicalPathKey([string]$p) {
@@ -8913,7 +9216,11 @@ function Write-Utf8TextAtomic([string]$targetPath, [string]$text) {
         $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
         if ([IO.File]::Exists($full)) {
-            [JmCsvEditor.FileUpdate]::Replace($tmp, $full)
+            try { [JmCsvEditor.FileUpdate]::Replace($tmp, $full) }
+            catch [System.IO.IOException] {
+                [IO.File]::Copy($tmp, $full, $true)
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
         } else {
             [IO.File]::Move($tmp, $full)
         }
@@ -8969,6 +9276,12 @@ function Resolve-ColumnIndex($doc, [string]$colSpec) {
     if ($byName -ge 0) { return $byName }
     return $byNumber
 }
+function ConvertTo-StrictBool([string]$paramName, [string]$raw) {
+    $t = if ($null -eq $raw) { '' } else { $raw.Trim().ToLowerInvariant() }
+    if ($t -eq 'true') { return $true }
+    if ($t -eq 'false') { return $false }
+    throw ('-' + $paramName + ' には true または false を指定してください: ' + $raw)
+}
 function Resolve-CliReadSettings([string]$full) {
     $bp = $script:BoundParams
     $settings = New-DefaultSettings $full
@@ -9007,11 +9320,16 @@ function Resolve-CliReadSettings([string]$full) {
         if ($keys.Count -gt 1) { $source += '（設定の異なる CSV Data Set がほかにもあります。-DataSet で選べます）' }
     }
     $over = @()
-    if ($bp.ContainsKey('Delimiter')) { $settings.Delimiter = $Delimiter; $over += '区切り文字' }
-    if ($bp.ContainsKey('Quoted')) { $settings.Quoted = ($Quoted -eq 'true'); $over += '引用符' }
-    if ($bp.ContainsKey('VariableNames')) { $settings.VariableNames = $VariableNames; $over += '変数名' }
-    if ($bp.ContainsKey('IgnoreFirstLine')) { $settings.IgnoreFirstLine = ($IgnoreFirstLine -eq 'true'); $over += '1 行目' }
-    if ($bp.ContainsKey('FileEncoding')) { $settings.FileEncoding = $FileEncoding; $over += '文字コード' }
+    try {
+        if ($bp.ContainsKey('Delimiter')) { $settings.Delimiter = $Delimiter; $over += '区切り文字' }
+        if ($bp.ContainsKey('Quoted')) { $settings.Quoted = (ConvertTo-StrictBool 'Quoted' $Quoted); $over += '引用符' }
+        if ($bp.ContainsKey('VariableNames')) { $settings.VariableNames = $VariableNames; $over += '変数名' }
+        if ($bp.ContainsKey('IgnoreFirstLine')) { $settings.IgnoreFirstLine = (ConvertTo-StrictBool 'IgnoreFirstLine' $IgnoreFirstLine); $over += '1 行目' }
+        if ($bp.ContainsKey('FileEncoding')) { $settings.FileEncoding = $FileEncoding; $over += '文字コード' }
+    } catch {
+        Write-Line ('[ERROR] ' + $_.Exception.Message) Red
+        return @{ Ok = $false; Code = 3 }
+    }
     if ($over.Count -gt 0) { $source += '・コマンドで指定: ' + ($over -join '・') }
     return @{ Ok = $true; Settings = $settings; Source = $source; UsedJmx = $usedJmx.ToArray() }
 }
@@ -9046,12 +9364,12 @@ function Invoke-CheckMode {
     $nl = switch ($doc.Newline) { "`n" { 'LF' } "`r" { 'CR' } default { 'CRLF' } }
 
     Write-Line ($script:ToolName + ' v' + $script:ToolVersion + ' - JMeter での読み込みの確認')
-    Write-Line ('ファイル    : ' + $full + '（' + [JmCsvEditor.Codec]::EncLabel($doc.EncKey) + '・' + $nl + '・' + $doc.Recs.Count.ToString('N0') + ' 件）')
-    Write-Line ('読み込み設定: ' + $settings.Describe())
+    Write-Line ('ファイル      : ' + $full + '（' + [JmCsvEditor.Codec]::EncLabel($doc.EncKey) + '・' + $nl + '・' + $doc.Recs.Count.ToString('N0') + ' 件）')
+    Write-Line ('読み込み設定  : ' + $settings.Describe())
     Write-Line ('設定の出どころ: ' + $source)
     $names = @($cr.Names)
-    Write-Line ('変数名      : ' + ($(if ($names.Count) { $names -join ', ' } else { '（なし）' })) + '（' + $names.Count + ' 個）')
-    Write-Line ('データ      : ' + $cr.EmuCount.ToString('N0') + ' 回分（1 周目）')
+    Write-Line ('変数名        : ' + ($(if ($names.Count) { $names -join ', ' } else { '（なし）' })) + '（' + $names.Count + ' 個）')
+    Write-Line ('データ        : ' + $cr.EmuCount.ToString('N0') + ' 回分（1 周目）')
     Write-Line ''
     foreach ($i in $cr.Issues) {
         $color = switch ($i.Level) { 2 { 'Red' } 1 { 'Yellow' } default { '' } }
@@ -9226,8 +9544,12 @@ function Invoke-BatchFillMode {
     }
     $out = $doc.Build()
     $cr = [JmCsvEditor.Validator]::Run($doc, $out)
-    $w = Write-FileSafely $target $out.Bytes -NoBackup:$NoBackup -NonInteractive
-    if (-not $w.Ok) { Write-Line ('[ERROR] 保存できませんでした: ' + $w.Message) Red; return 3 }
+    $noOpWrite = (-not $AutoAdd) -and (-not $OutPath) -and ($fr.Updated -eq 0)
+    $w = @{ Ok = $true; Backup = $null; BackupError = $null; Message = '' }
+    if (-not $noOpWrite) {
+        $w = Write-FileSafely $target $out.Bytes -NoBackup:$NoBackup -NonInteractive
+        if (-not $w.Ok) { Write-Line ('[ERROR] 保存できませんでした: ' + $w.Message) Red; return 3 }
+    }
 
     Write-Line ($script:ToolName + ' v' + $script:ToolVersion + ' - ' + $(if ($AutoAdd) { '行の自動追加' } else { '列の一括更新' }))
     Write-Line ('対象ファイル: ' + $target)
@@ -9235,6 +9557,8 @@ function Invoke-BatchFillMode {
     Write-Line ('生成内容    : ' + [JmCsvEditor.DataGenerator]::Describe($spec))
     if ($AutoAdd) {
         Write-Line ('結果        : ' + $fr.Added.ToString('N0') + ' 行を追加しました（データ総数: ' + $doc.DataCount.ToString('N0') + ' 行）') Green
+    } elseif ($noOpWrite) {
+        Write-Line ('結果        : 更新対象 0 行のためファイルは変更していません（' + $fr.Skipped.ToString('N0') + ' 行をスキップ・' + $fr.Unchanged.ToString('N0') + ' 行は同値）') Green
     } else {
         Write-Line ('結果        : ' + $fr.Updated.ToString('N0') + ' 行を更新・' + $fr.Skipped.ToString('N0') + ' 行をスキップ・' + $fr.Unchanged.ToString('N0') + ' 行は同値') Green
     }
@@ -9247,6 +9571,12 @@ function Invoke-BatchFillMode {
     }
     return 0
 }
+function Normalize-DirPath([string]$p) {
+    $full = [IO.Path]::GetFullPath($p)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($root -and $full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
+    return $full
+}
 function Get-AnalyzeFileList([string]$targetPath, [bool]$recursive, [bool]$includeTsv) {
     $result = New-Object System.Collections.Generic.List[object]
     if ([string]::IsNullOrWhiteSpace($targetPath)) { return $result.ToArray() }
@@ -9256,7 +9586,8 @@ function Get-AnalyzeFileList([string]$targetPath, [bool]$recursive, [bool]$inclu
         return $result.ToArray()
     }
     if (-not (Test-Path -LiteralPath $targetPath -PathType Container)) { return $result.ToArray() }
-    $baseFull = [IO.Path]::GetFullPath($targetPath).TrimEnd('\', '/')
+    $baseFull = Normalize-DirPath $targetPath
+    $basePrefix = if ($baseFull.EndsWith('\') -or $baseFull.EndsWith('/')) { $baseFull } else { $baseFull + '\' }
     $exts = @('.csv')
     if ($includeTsv) { $exts += '.tsv' }
     $items = @()
@@ -9268,8 +9599,8 @@ function Get-AnalyzeFileList([string]$targetPath, [bool]$recursive, [bool]$inclu
     $filtered = @($items | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() } | Sort-Object { $_.FullName.ToLowerInvariant() })
     foreach ($fi in $filtered) {
         $rel = $fi.FullName
-        if ($rel.StartsWith($baseFull + '\', [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($baseFull.Length + 1) }
-        elseif ($rel.StartsWith($baseFull + '/', [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($baseFull.Length + 1) }
+        if ($rel.StartsWith($basePrefix, [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($basePrefix.Length) }
+        elseif ($rel.StartsWith($basePrefix.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase)) { $rel = $rel.Substring($basePrefix.Length) }
         $result.Add([pscustomobject]@{ FullName = $fi.FullName; RelPath = $rel; Length = $fi.Length; LastWriteTime = $fi.LastWriteTime })
     }
     return $result.ToArray()
@@ -9348,9 +9679,9 @@ function New-AnalyzeTargets([object[]]$fileItems, [bool]$useCliOverrides, [strin
         if ($useCliOverrides) {
             $over = @()
             if ($bp.ContainsKey('Delimiter')) { $settings.Delimiter = $Delimiter; $over += '区切り文字' }
-            if ($bp.ContainsKey('Quoted')) { $settings.Quoted = ($Quoted -eq 'true'); $over += '引用符' }
+            if ($bp.ContainsKey('Quoted')) { $settings.Quoted = (ConvertTo-StrictBool 'Quoted' $Quoted); $over += '引用符' }
             if ($bp.ContainsKey('VariableNames')) { $settings.VariableNames = $VariableNames; $over += '変数名' }
-            if ($bp.ContainsKey('IgnoreFirstLine')) { $settings.IgnoreFirstLine = ($IgnoreFirstLine -eq 'true'); $over += '1 行目' }
+            if ($bp.ContainsKey('IgnoreFirstLine')) { $settings.IgnoreFirstLine = (ConvertTo-StrictBool 'IgnoreFirstLine' $IgnoreFirstLine); $over += '1 行目' }
             if ($bp.ContainsKey('FileEncoding')) { $settings.FileEncoding = $FileEncoding; $over += '文字コード' }
             if ($over.Count -gt 0) { $source += '・コマンドで指定: ' + ($over -join '・') }
         }
@@ -9370,13 +9701,14 @@ function Get-DefaultAnalyzeOutPath([string]$targetPath) {
     if ([string]::IsNullOrWhiteSpace($targetPath)) {
         return (Join-Path (Get-Location).ProviderPath ('csv_distribution_' + $stamp + '.xlsx'))
     }
-    $full = [IO.Path]::GetFullPath($targetPath).TrimEnd('\', '/')
+    $full = Normalize-DirPath $targetPath
     if (Test-Path -LiteralPath $full -PathType Leaf) {
         $dir = [IO.Path]::GetDirectoryName($full)
         $base = [IO.Path]::GetFileNameWithoutExtension($full)
         return (Join-Path $dir ($base + '_distribution_' + $stamp + '.xlsx'))
     }
     $leaf = [IO.Path]::GetFileName($full)
+    if ($leaf) { $leaf = [regex]::Replace($leaf, '[\\/:*?"<>|]+', '').Trim() }
     if ([string]::IsNullOrWhiteSpace($leaf)) { $leaf = 'csv' }
     return (Join-Path $full ('csv_distribution_' + $leaf + '_' + $stamp + '.xlsx'))
 }
@@ -9513,7 +9845,11 @@ function Invoke-AnalyzeMode {
 }
 
 # ----------------------------------------------------------------------------- 画面: 設定の保存（%APPDATA%\JMeterCsvEditor\settings.json）
-function Get-ConfDir { return (Join-Path $env:APPDATA 'JMeterCsvEditor') }
+function Get-ConfDir {
+    $base = $env:APPDATA
+    if (-not $base) { $base = [IO.Path]::GetTempPath() }
+    return (Join-Path $base 'JMeterCsvEditor')
+}
 function Read-Conf {
     $c = [ordered]@{ Recent = @(); Backup = $true; BackupKeep = 20; WordWrap = $true; Window = $null; Split = 0; DetailSplit = 0; Links = @(); Analyze = $null }
     try {
@@ -10055,7 +10391,9 @@ function Get-BackupDir([string]$target) {
     $h = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($target.ToLowerInvariant()))
     $sha.Dispose()
     $hex = -join ($h[0..3] | ForEach-Object { $_.ToString('x2') })
-    return (Join-Path (Join-Path $env:LOCALAPPDATA 'JMeterCsvEditor\backup') ([IO.Path]::GetFileName($target) + '_' + $hex))
+    $base = $env:LOCALAPPDATA
+    if (-not $base) { $base = [IO.Path]::GetTempPath() }
+    return (Join-Path (Join-Path $base 'JMeterCsvEditor\backup') ([IO.Path]::GetFileName($target) + '_' + $hex))
 }
 function Write-FileSafely([string]$target, [byte[]]$bytes, [switch]$NoBackup, [switch]$NonInteractive) {
     # 一時ファイルに書いてから置き換える（途中で失敗しても元のファイルは壊れない）。置き換える前の内容はバックアップに残す
@@ -10379,6 +10717,7 @@ function Fill-CheckDialog($f) {
     $grid.Rows.Clear()
     $st.Locs.Bind($d, $null)
     $st.Detail.Text = ''
+    if ($st.Icon.Image) { $oldImg = $st.Icon.Image; $st.Icon.Image = $null; $oldImg.Dispose() }
     if ($cr.Errors -gt 0) {
         $st.Summary.Text = 'JMeter で読み込むと、意図どおりに変数へ値が設定されない箇所があります（' + (Get-CountText $cr) + '）。'
         $st.Summary.ForeColor = [JmCsvEditor.Theme]::Warn
@@ -10402,12 +10741,14 @@ function Fill-CheckDialog($f) {
     '変数: ' + $names.Count + ' 個（' + $nameText + '）・データ: ' + $cr.EmuCount.ToString('N0') + ' 回分・保存する文字コード: ' + [JmCsvEditor.Codec]::EncLabel($d.EffectiveSaveEnc)
     $st.Desc.Text = $desc
     $off = $d.HeaderOffset
+    $isRo = [bool]($d -and $d.ReadOnly)
     foreach ($i in $cr.Issues) {
         $fixText = '（修正案なし）'
         if ($i.FixCode) { $fixText = $i.FixText }
         $cnt = ''
         if ($i.Count -gt 0) { $cnt = $i.Count.ToString('N0') }
-        $idx = $grid.Rows.Add(@([bool]($i.FixCode -and $i.FixDefault), $i.LevelText, $i.Title, $cnt, $i.Where($off), $fixText))
+        $canFix = [bool]($i.FixCode -and (-not $isRo))
+        $idx = $grid.Rows.Add(@([bool]($canFix -and $i.FixDefault), $i.LevelText, $i.Title, $cnt, $i.Where($off), $fixText))
         $row = $grid.Rows[$idx]
         $row.Tag = $i
         $c = [JmCsvEditor.Theme]::Accent
@@ -10415,7 +10756,7 @@ function Fill-CheckDialog($f) {
         $row.Cells[1].Style.ForeColor = $c
         $row.Cells[1].Style.SelectionForeColor = $c
         if ($i.Level -ge 2) { $row.Cells[1].Style.Font = $App.FontBold }
-        if (-not $i.FixCode) { $row.Cells[0].ReadOnly = $true; $row.Cells[5].Style.ForeColor = [JmCsvEditor.Theme]::Muted; $row.Cells[0].Style.BackColor = [JmCsvEditor.Theme]::Panel }
+        if (-not $canFix) { $row.Cells[0].ReadOnly = $true; $row.Cells[0].Style.BackColor = [JmCsvEditor.Theme]::Panel; if (-not $i.FixCode) { $row.Cells[5].Style.ForeColor = [JmCsvEditor.Theme]::Muted } }
     }
     if ($grid.Rows.Count -gt 0) { $grid.CurrentCell = $grid.Rows[0].Cells[2] }
     Update-CheckDialogDetail $f
@@ -10438,7 +10779,8 @@ function Update-CheckDialogDetail($f) {
 function Update-CheckDialogButtons($f) {
     $st = $f.Tag
     if ($null -eq $st.Apply) { return }
-    $st.Apply.Enabled = ((Get-CheckDialogCodes $f).Count -gt 0)
+    $isRo = [bool]($script:App.Doc -and $script:App.Doc.ReadOnly)
+    $st.Apply.Enabled = (-not $isRo) -and ((Get-CheckDialogCodes $f).Count -gt 0)
 }
 function Get-CheckDialogCodes($f) {
     $codes = New-Object System.Collections.Generic.List[string]
@@ -12413,6 +12755,10 @@ function Invoke-AnalyzeDialogExecute($f) {
     }
     if (-not $out) { $out = Get-DefaultAnalyzeOutPath $dir }
     $outFull = Resolve-UserPath $out
+    if (Test-Path -LiteralPath $outFull -PathType Container) {
+        [void](Show-Msg ('出力先（出力 Excel）に既存のフォルダは指定できません: ' + $outFull) 'OK' 'error')
+        return $false
+    }
     if (-not $outFull.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)) { $outFull += '.xlsx' }
 
     $usedJmx = New-Object System.Collections.Generic.List[string]
@@ -12695,13 +13041,33 @@ function New-AnalyzeDialog([string]$InitialDir = '') {
             }
             $dlg.Dispose()
         })
-    $tbDir.Add_TextChanged({ $frm = $this.FindForm(); if ($frm -and -not $frm.Tag.Loading) { $frm.Tag.OutTouched = $false; Update-AnalyzeDialogPreview $frm } })
+    $dirTimer = New-Object System.Windows.Forms.Timer
+    $dirTimer.Interval = 250
+    $dirTimer.Tag = $f
+    $dirTimer.Add_Tick({
+            $this.Stop()
+            $frm = $this.Tag
+            if ($frm -and -not $frm.IsDisposed) { Update-AnalyzeDialogPreview $frm }
+        })
+    $st.DirTimer = $dirTimer
+    $tbDir.Add_TextChanged({
+            $frm = $this.FindForm()
+            if ($frm -and -not $frm.Tag.Loading) {
+                $frm.Tag.OutTouched = $false
+                $frm.Tag.DirTimer.Stop()
+                $frm.Tag.DirTimer.Start()
+            }
+        })
     $tbOut.Add_TextChanged({ $frm = $this.FindForm(); if ($frm -and -not $frm.Tag.Loading) { $frm.Tag.OutTouched = $true } })
     $chkRec.Add_CheckedChanged({ $frm = $this.FindForm(); if ($frm) { Update-AnalyzeDialogPreview $frm } })
     $chkTsv.Add_CheckedChanged({ $frm = $this.FindForm(); if ($frm) { Update-AnalyzeDialogPreview $frm } })
     $btnRun.Add_Click({
             $frm = $this.FindForm()
+            if ($frm.Tag.DirTimer) { $frm.Tag.DirTimer.Stop() }
             if (Invoke-AnalyzeDialogExecute $frm) { $frm.DialogResult = 'OK'; $frm.Close() }
+        })
+    $f.Add_FormClosed({
+            if ($this.Tag -and $this.Tag.DirTimer) { $this.Tag.DirTimer.Stop(); $this.Tag.DirTimer.Dispose(); $this.Tag.DirTimer = $null }
         })
     $f.Add_Load({ Update-AnalyzeDialogLayout $this })
 
@@ -12952,7 +13318,19 @@ function New-MainForm {
     $form.Size = New-Object System.Drawing.Size((S 1360), (S 860))
     $form.MinimumSize = New-Object System.Drawing.Size((S 900), (S 560))
     $App.Icon = $null
-    try { $bmp = New-Glyph 0xE80A ($T::Accent) 32; if ($bmp) { $App.Icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon()); $form.Icon = $App.Icon } } catch { }
+    try {
+        $bmp = New-Glyph 0xE80A ($T::Accent) 32
+        if ($bmp) {
+            try {
+                $hIcon = $bmp.GetHicon()
+                try {
+                    $tmpIcon = [System.Drawing.Icon]::FromHandle($hIcon)
+                    try { $App.Icon = [System.Drawing.Icon]$tmpIcon.Clone() } finally { $tmpIcon.Dispose() }
+                } finally { [void][JmCsvEditor.Native]::DestroyIcon($hIcon) }
+                $form.Icon = $App.Icon
+            } finally { $bmp.Dispose() }
+        }
+    } catch { }
     $w = $App.Conf.Window
     if ($w -and $w.W -gt 400 -and $w.H -gt 300) {
         $rect = New-Object System.Drawing.Rectangle([int]$w.X, [int]$w.Y, [int]$w.W, [int]$w.H)
@@ -13604,6 +13982,10 @@ function New-MainForm {
             if (-not (Confirm-Discard)) { $e.Cancel = $true; return }
             Save-Conf
         })
+    $form.Add_FormClosed({
+            $a = $script:App
+            if ($a -and $a.Icon) { try { $a.Icon.Dispose() } catch { }; $a.Icon = $null }
+        })
     $form.Add_Activated({ Test-ExternalChange })
     $form.Add_DragEnter({ param($s, $e) if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $e.Effect = 'Copy' } })
     $form.Add_DragDrop({ param($s, $e) $files = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop); if ($files -and $files.Count -gt 0) { Open-CsvFile ([string]$files[0]) } })
@@ -13721,6 +14103,10 @@ function Initialize-AppState {
 
 function Invoke-Main {
     if ($Help -or $Path -in @('/?', '-?', '-h', '--help') -or ($Rest -and ($Rest -contains '/?' -or $Rest -contains '-?' -or $Rest -contains '-h' -or $Rest -contains '--help'))) { Show-Usage; return 0 }
+    if ($Rest -and $Rest.Count -gt 0) {
+        Write-Line ('[ERROR] 不明な引数です: ' + ($Rest -join ' ') + '（使い方は -Help で確認できます）') Red
+        return 3
+    }
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         Write-Host '[ERROR] CSV エディタの実行には Windows PowerShell 5.1 と Windows Forms が必要です'
         return 3
@@ -13730,8 +14116,9 @@ function Invoke-Main {
         Write-Host '[ERROR] -Check / -Analyze / -AutoAdd / -UpdateColumn は同時に指定できません。'
         return 3
     }
-    # Windows PowerShell 5.1（STA）で動かす。PowerShell 7 などから起動された場合は、Windows PowerShell で起動し直す
-    $needRelaunch = ($PSVersionTable.PSEdition -eq 'Core') -or ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA)
+    # Windows PowerShell 5.1（GUI モードは STA）で動かす。CLI モードは PS 5.1 なら MTA のまま再起動なしで実行する
+    $isCli = $Check -or $Analyze -or $AutoAdd -or $UpdateColumn
+    $needRelaunch = ($PSVersionTable.PSEdition -eq 'Core') -or ((-not $isCli) -and ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA))
     if ($needRelaunch) {
         $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $exe)) { Write-Host '[ERROR] Windows PowerShell 5.1 が見つかりません（Windows 11 で実行してください）'; return 3 }

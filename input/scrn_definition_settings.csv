@@ -26,8 +26,14 @@ cookie_domain,クッキーのドメイン,,（空欄）,事前設定クッキー
 #■ CSRF・トークン,,,,
 token_names,引き継ぐ hidden 項目,"_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","_csrf,csrf_token,csrfmiddlewaretoken,authenticity_token,__RequestVerificationToken,_token,org.apache.struts.taglib.html.TOKEN,javax.faces.ViewState,jakarta.faces.ViewState,__VIEWSTATE,__VIEWSTATEGENERATOR,__EVENTVALIDATION","差し込み要素 token_carry（トークン自動引継ぎ）が、画面の HTML の <input type=""hidden"">（type の省略も可） / <meta> から取り出してフォーム送信に付ける項目の名前（カンマ区切り。同名は最後の値）。Spring・Rails・Django・Laravel・ASP.NET・Struts・JSF の標準の名前を既定にしています。業務で使う hidden 項目（例: screenId）を足すこともできます"
 token_header_name,Ajax で送る CSRF ヘッダ,,（空欄）,種別「Ajax」の POST / PUT / PATCH / DELETE に付けるヘッダの名前（例: X-CSRF-TOKEN）。値は取り出した CSRF トークン（${CSRF_TOKEN}）。空欄 = 付けない
+#■ 非同期・Ajax,,,,
+ajax_requested_with,AjaxにX-Requested-Withを付与,true,true,true = 種別「Ajax」（非同期）の行に X-Requested-With: XMLHttpRequest ヘッダを自動付与（既定）/ false = 自動付与しない（fetch API 等で不要な場合）。行のヘッダや common_headers の指定がある場合はそちらを優先
+ajax_accept,AjaxのAcceptヘッダ,"application/json, text/javascript, */*; q=0.01","application/json, text/javascript, */*; q=0.01",種別「Ajax」（非同期）の行に自動付与する Accept ヘッダ。空欄 = 自動付与しない（ブラウザ共通ヘッダのまま）。行のヘッダや common_headers の指定がある場合はそちらを優先
+required_extract_failure_action,必須抽出(!)失敗時の動作,next_iteration,next_iteration,抽出の変数名先頭に「!」を付けた必須抽出（非同期 DOM の後続 GET で使う ID 等の取得）が失敗したときの動作。next_iteration = 失敗として記録し、この反復の残りを飛ばす（既定）/ continue = 失敗として記録して続行 / stop_thread = 失敗にしてスレッドを停止
+async_poll_interval_ms,非同期ポーリング間隔(ms),1000,1000,ロジックコントローラ「poll」（非同期完了待ちポーリング）で interval_ms を省略したときの既定の待機時間（ms）。0 = 待機なし
+async_poll_max_count,非同期ポーリング最大回数,10,10,ロジックコントローラ「poll」（非同期完了待ちポーリング）で max_count を省略したときの既定の最大確認回数（無限ループ防止の上限）
 #■ 画面検証,,,,
-error_texts,共通エラー文字列,"システムエラー,Internal Server Error","システムエラー,Internal Server Error","差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \,）"
+error_texts,共通エラー文字列,"システムエラー,Internal Server Error","システムエラー,Internal Server Error","差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \,）。空欄 = 生成しない"
 #■ ブラウザ,,,,
 user_agent,User-Agent,"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",ブラウザ共通ヘッダの User-Agent（サーバがブラウザを判定する画面では、実際に使うブラウザの値にします）
 accept_language,Accept-Language,"ja,en-US;q=0.9,en;q=0.8","ja,en-US;q=0.9,en;q=0.8",ブラウザ共通ヘッダの Accept-Language

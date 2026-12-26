@@ -140,17 +140,20 @@ function Get-ContentKind([byte[]]$bytes) {
 
 # names of the entries of a ZIP archive in memory ($null if it cannot be read)
 function Get-ZipEntryNames([byte[]]$bytes) {
+    $ms = $null
+    $zip = $null
     try {
         Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
         $ms = New-Object System.IO.MemoryStream(, $bytes)
         $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
-        try {
-            $list = New-Object System.Collections.Generic.List[string]
-            foreach ($e in $zip.Entries) { $list.Add($e.FullName) }
-            return , $list.ToArray()
-        } finally { $zip.Dispose(); $ms.Dispose() }
+        $list = New-Object System.Collections.Generic.List[string]
+        foreach ($e in $zip.Entries) { $list.Add($e.FullName) }
+        return , $list.ToArray()
     } catch {
         return $null
+    } finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+        if ($null -ne $ms) { $ms.Dispose() }
     }
 }
 
@@ -221,8 +224,7 @@ function Restore-One([string]$text, [string]$source, [string]$outPath, [string]$
     } finally {
         if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
     }
-    $written = [System.IO.File]::ReadAllBytes($outPath)
-    if ($written.Length -ne $bytes.Length) {
+    if ((New-Object System.IO.FileInfo($outPath)).Length -ne $bytes.Length) {
         Write-Err ((T '{0} \u306e\u66f8\u304d\u8fbc\u307f\u30b5\u30a4\u30ba\u304c\u4e00\u81f4\u3057\u307e\u305b\u3093') -f $outPath)
         return 'error'
     }

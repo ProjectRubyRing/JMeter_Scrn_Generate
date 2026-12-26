@@ -2,7 +2,7 @@
 <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
   <hashTree>
     <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="画面テスト" enabled="true">
-      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-22 03:41:35 / 入力: scrn_definition.xlsx）
+      <stringProp name="TestPlan.comments">jmeter_scrn_tool v1.0.0 で生成（2026-12-26 21:57:09 / 入力: scrn_definition.xlsx）
 画面テスト用の JMX です。JMeter の GUI で開き、「開始」ボタン（緑の右向き矢印。Ctrl+R）で実行します。
 実行中は「集計レポート」など有効なリスナーで監視し、ループ回数が -1（無限）の場合は
 「停止」ボタン（赤い STOP 標識。Ctrl+.。実行中のリクエストを中断してすぐに停止）または「シャットダウン」ボタン（その右隣。Ctrl+,。実行中のリクエストが終わってから停止）で止めます。
@@ -13,7 +13,7 @@
       <boolProp name="TestPlan.tearDown_on_shutdown">true</boolProp>
       <boolProp name="TestPlan.serialize_threadgroups">false</boolProp>
       <elementProp name="TestPlan.user_defined_variables" elementType="Arguments" guiclass="ArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-        <collectionProp name="Arguments.arguments"/>
+        <collectionProp name="Arguments.arguments"></collectionProp>
       </elementProp>
       <stringProp name="TestPlan.user_define_classpath"></stringProp>
     </TestPlan>
@@ -90,7 +90,7 @@ JMeter の起動時に -J名前=値（例: jmeter -t この JMX -JTHREADS=10）�
         <stringProp name="TestPlan.comments">[必須] 全リクエスト共通の文字コード・タイムアウト・HTTP の実装（HttpClient4）。
 タイムアウトは -JCONNECT_TIMEOUT / -JRESPONSE_TIMEOUT（ミリ秒）で変更できます。無くすとタイムアウトが無制限になります。</stringProp>
         <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-          <collectionProp name="Arguments.arguments"/>
+          <collectionProp name="Arguments.arguments"></collectionProp>
         </elementProp>
         <stringProp name="HTTPSampler.domain"></stringProp>
         <stringProp name="HTTPSampler.port"></stringProp>
@@ -129,7 +129,7 @@ JMeter の起動時に -J名前=値（例: jmeter -t この JMX -JTHREADS=10）�
       <CookieManager guiclass="CookiePanel" testclass="CookieManager" testname="[必須] クッキー管理・セッション維持 (HTTP Cookie Manager)" enabled="true">
         <stringProp name="TestPlan.comments">[必須] セッションを保つためのクッキー管理（応答の Set-Cookie を保存し、以降のリクエストで送信）。反復ごとにクリア = true（反復ごとに新しいセッション）。
 無くすとセッション ID が送られず、ログイン後の画面がログイン画面に戻されます。</stringProp>
-        <collectionProp name="CookieManager.cookies"/>
+        <collectionProp name="CookieManager.cookies"></collectionProp>
         <boolProp name="CookieManager.clearEachIteration">true</boolProp>
         <boolProp name="CookieManager.controlledByThreadGroup">false</boolProp>
         <stringProp name="CookieManager.policy">standard</stringProp>
@@ -298,7 +298,15 @@ log.info(&apos;==== 画面テスト開始: RUN_ID=&apos; + at(1) + &apos; スレ
 //        CSRF_TOKEN = 設定順で最初に見つかった CSRF 系トークン（ViewState 系以外）の値。ヘッダ・送信データで参照できます
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
+import groovy.transform.Field
+import java.util.regex.Matcher
+import java.util.regex.Pattern
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult
+
+@Field static final Class JSOUP_CLASS = { try { Class.forName(&apos;org.jsoup.Jsoup&apos;) } catch (ClassNotFoundException missing) { null } }()
+@Field static final Pattern ENTITY_RE = Pattern.compile(&apos;&amp;(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);&apos;)
+@Field static final Pattern ATTR_RE = Pattern.compile(&apos;([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:&quot;([^&quot;]*)&quot;|\&apos;([^\&apos;]*)\&apos;|([^\\s&quot;\&apos;&gt;]+))&apos;)
+@Field static final Pattern TAG_RE = Pattern.compile(&apos;&lt;(input|meta)\\b[^&gt;]*&gt;&apos;, Pattern.CASE_INSENSITIVE)
 
 def res = prev
 if (!(res instanceof HTTPSampleResult)) {
@@ -327,14 +335,8 @@ def collectToken = { String name, String type, String value -&gt;
     }
 }
 // Jsoup は属性値の文字参照を復元する。静的 import すると未同梱の環境ではコンパイルできない。
-Class jsoup = null
-try {
-    jsoup = Class.forName(&apos;org.jsoup.Jsoup&apos;)
-} catch (ClassNotFoundException missing) {
-    // Jsoup がない場合だけ下の簡易解析を使う。
-}
-if (jsoup != null) {
-    for (def tag : jsoup.parse(body).select(&apos;input[name][value], meta[name][content]&apos;)) {
+if (JSOUP_CLASS != null) {
+    for (def tag : JSOUP_CLASS.parse(body).select(&apos;input[name][value], meta[name][content]&apos;)) {
         boolean input = tag.normalName() == &apos;input&apos;
         collectToken(tag.attr(&apos;name&apos;), input &amp;&amp; tag.hasAttr(&apos;type&apos;) ? tag.attr(&apos;type&apos;) : null,
                 tag.attr(input ? &apos;value&apos; : &apos;content&apos;))
@@ -345,7 +347,7 @@ if (jsoup != null) {
         if (s == null || s.indexOf(&apos;&amp;&apos;) &lt; 0) {
             return s
         }
-        def m = (s =~ /&amp;(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);/)
+        def m = ENTITY_RE.matcher(s)
         StringBuffer sb = new StringBuffer()
         while (m.find()) {
             String e = m.group(1)
@@ -364,19 +366,17 @@ if (jsoup != null) {
                     r = m.group(0)
                 }
             }
-            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(r))
+            m.appendReplacement(sb, Matcher.quoteReplacement(r))
         }
         m.appendTail(sb)
         return sb.toString()
     }
-    def attrRe = java.util.regex.Pattern.compile(&apos;([A-Za-z_:][-A-Za-z0-9_:.]*)\\s*=\\s*(?:&quot;([^&quot;]*)&quot;|\&apos;([^\&apos;]*)\&apos;|([^\\s&quot;\&apos;&gt;]+))&apos;)
-    def tagRe = java.util.regex.Pattern.compile(&apos;&lt;(input|meta)\\b[^&gt;]*&gt;&apos;, java.util.regex.Pattern.CASE_INSENSITIVE)
-    def tags = tagRe.matcher(body)
+    def tags = TAG_RE.matcher(body)
     while (tags.find()) {
         String tag = tags.group(0)
         String kind = tags.group(1).toLowerCase(Locale.ROOT)
         Map&lt;String, String&gt; a = [:]
-        def m = attrRe.matcher(tag)
+        def m = ATTR_RE.matcher(tag)
         while (m.find()) {
             String k = m.group(1).toLowerCase(Locale.ROOT)
             if (!a.containsKey(k)) {
@@ -391,7 +391,15 @@ if (found.isEmpty()) {
 }
 found.each { k, v -&gt; vars.put(&apos;SCRN_TOKEN_&apos; + k, v) }
 vars.put(&apos;SCRN_TOKEN_PAGE&apos;, res.getSampleLabel())
-String csrf = names.find { found.containsKey(it) &amp;&amp; !it.toLowerCase(Locale.ROOT).contains(&apos;viewstate&apos;) &amp;&amp; it != &apos;__EVENTVALIDATION&apos; }
+// CSRF・トークン系の名前を優先して CSRF_TOKEN に設定（業務の hidden 項目を token_names に足しても上書きしない）
+String csrf = names.find { n -&gt;
+    if (!found.containsKey(n)) { return false }
+    String ln = n.toLowerCase(Locale.ROOT)
+    return (ln.contains(&apos;csrf&apos;) || ln.contains(&apos;xsrf&apos;) || ln.contains(&apos;token&apos;) || ln.contains(&apos;nonce&apos;)) &amp;&amp; !ln.contains(&apos;viewstate&apos;)
+}
+if (csrf == null) {
+    csrf = names.find { found.containsKey(it) &amp;&amp; !it.toLowerCase(Locale.ROOT).contains(&apos;viewstate&apos;) &amp;&amp; it != &apos;__EVENTVALIDATION&apos; }
+}
 if (csrf != null) {
     vars.put(&apos;CSRF_TOKEN&apos;, found[csrf])
 }
@@ -429,6 +437,19 @@ if (!(method in [&apos;POST&apos;, &apos;PUT&apos;, &apos;PATCH&apos;, &apos;DEL
 if (sampler.getPostBodyRaw()) {
     return
 }
+if (sampler.getArguments().getArgumentCount() == 0 &amp;&amp; !sampler.getDoMultipart()) {
+    def hm = sampler.getHeaderManager()
+    if (hm != null) {
+        for (int hi = 0; hi &lt; hm.size(); hi++) {
+            def h = hm.get(hi)
+            String hn = (h?.getName() ?: &apos;&apos;).toLowerCase(Locale.ROOT)
+            String hv = (h?.getValue() ?: &apos;&apos;).toLowerCase(Locale.ROOT)
+            if ((hn == &apos;x-requested-with&apos; &amp;&amp; hv == &apos;xmlhttprequest&apos;) || (hn == &apos;content-type&apos; &amp;&amp; (hv.contains(&apos;json&apos;) || hv.contains(&apos;xml&apos;)))) {
+                return    // 空ボディの Ajax / JSON / XML リクエストにはフォーム引数を自動追加しない（CSRF はヘッダで送信）
+            }
+        }
+    }
+}
 List&lt;String&gt; names = (Parameters ?: &apos;&apos;).split(&apos;,&apos;).collect { it.trim() }.findAll { it }
 if (names.isEmpty()) {
     return
@@ -440,12 +461,13 @@ sampler.getArguments().getArguments().each { prop -&gt;
         existing.add(arg.getName())
     }
 }
+boolean encodeArg = !sampler.getDoMultipart()
 List&lt;String&gt; added = []
 names.each { n -&gt;
     String v = vars.get(&apos;SCRN_TOKEN_&apos; + n)
     if (v != null &amp;&amp; !existing.contains(n)) {
         HTTPArgument a = new HTTPArgument(n, v)
-        a.setAlwaysEncoded(true)
+        a.setAlwaysEncoded(encodeArg)
         a.setUseEquals(true)
         sampler.getArguments().addArgument(a)
         added &lt;&lt; n
@@ -477,10 +499,15 @@ if (added &amp;&amp; log.isDebugEnabled()) {
 //   先頭 5 項目の中の \ と | は、\\ と \| と書きます（正規表現の | で項目がずれないように）。
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
+import groovy.transform.Field
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Function
+import java.util.regex.Pattern
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult
 import org.apache.jmeter.threads.JMeterContext.TestLogicalAction
+
+@Field static final ConcurrentHashMap&lt;String, Pattern&gt; LOGIN_RE_CACHE = new ConcurrentHashMap&lt;&gt;()
 
 def res = SampleResult
 if (!(res instanceof HTTPSampleResult)) {
@@ -515,7 +542,7 @@ for (String s : at(3).split(&apos;,&apos;)) {
         return    // ログイン・ログアウトの画面は対象外
     }
 }
-String loginMode = at(4)
+// 5 項目目は互換性維持のログイン方式（未使用）
 List&lt;String&gt; texts = []
 StringBuilder cur = new StringBuilder()
 String src = at(5)
@@ -556,7 +583,8 @@ if (loginPath) {
 }
 if (reason == null &amp;&amp; loginRegex) {
     try {
-        if (java.util.regex.Pattern.compile(loginRegex).matcher(url).find()) {
+        Pattern compiled = LOGIN_RE_CACHE.computeIfAbsent(loginRegex, { k -&gt; Pattern.compile(k) } as Function)
+        if (compiled.matcher(url).find()) {
             reason = &apos;ログイン画面に戻されました（&apos; + url + &apos;）&apos;
         }
     } catch (Exception e) {
@@ -664,7 +692,7 @@ return Math.round((slot - now) / 1000000d)
             <stringProp name="TestPlan.comments">S01-1: GET http://localhost:8080/login（画面一覧 5 行目・No 1・処理区分 ログイン・種別 画面）
 ログイン画面の表示（CSRF トークンは差し込み要素 token_carry が自動で取り出します）</stringProp>
             <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-              <collectionProp name="Arguments.arguments"/>
+              <collectionProp name="Arguments.arguments"></collectionProp>
             </elementProp>
             <stringProp name="HTTPSampler.domain">${HOST}</stringProp>
             <stringProp name="HTTPSampler.port">${PORT}</stringProp>
@@ -938,7 +966,7 @@ if (action == &apos;next_iteration&apos;) {
             <stringProp name="TestPlan.comments">S02-2: GET http://localhost:8080/api/notice（画面一覧 7 行目・No 3・処理区分 ログイン・種別 Ajax）
 メニュー画面が表示時に呼ぶ Ajax（同じ画面操作にまとめ、画面が表示されるまでの時間に含めます）</stringProp>
             <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-              <collectionProp name="Arguments.arguments"/>
+              <collectionProp name="Arguments.arguments"></collectionProp>
             </elementProp>
             <stringProp name="HTTPSampler.domain">${HOST}</stringProp>
             <stringProp name="HTTPSampler.port">${PORT}</stringProp>
@@ -1076,7 +1104,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
           <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="S03-1_検索画面" enabled="true">
             <stringProp name="TestPlan.comments">S03-1: GET http://localhost:8080/search（画面一覧 8 行目・No 4・処理区分 業務・種別 画面）</stringProp>
             <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-              <collectionProp name="Arguments.arguments"/>
+              <collectionProp name="Arguments.arguments"></collectionProp>
             </elementProp>
             <stringProp name="HTTPSampler.domain">${HOST}</stringProp>
             <stringProp name="HTTPSampler.port">${PORT}</stringProp>
@@ -1212,7 +1240,13 @@ Flow Control Action はサンプルを記録しないため、レポートの件
 //   ・値が整数でない場合（未設定・NOT_FOUND など）は NOT_FOUND を設定し、jmeter.log に警告を書きます
 //  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。
 // ============================================================
-def rule = (Parameters ?: &apos;&apos;) =~ /\s*(\w+)\s*=\s*(\w+)\s*([+-])\s*([0-9]+)\s*/
+import groovy.transform.Field
+import java.util.regex.Pattern
+
+@Field static final Pattern RULE_RE = Pattern.compile(&apos;\\s*(\\w+)\\s*=\\s*(\\w+)\\s*([+-])\\s*([0-9]+)\\s*&apos;)
+@Field static final Pattern VAL_RE = Pattern.compile(&apos;([+-]?)([0-9]+)&apos;)
+
+def rule = RULE_RE.matcher(Parameters ?: &apos;&apos;)
 if (!rule.matches()) {
     log.warn(&apos;[変数加算] &apos; + prev.getSampleLabel() + &apos;: パラメータ欄は「加算後の変数=加算する変数+数値」の形で書いてください: &apos; + Parameters)
     return
@@ -1223,7 +1257,7 @@ boolean minus = rule.group(3) == &apos;-&apos;
 String number = rule.group(4)
 
 String text = vars.get(source)
-def value = (text ?: &apos;&apos;).trim() =~ /([+-]?)([0-9]+)/
+def value = VAL_RE.matcher((text ?: &apos;&apos;).trim())
 if (!value.matches()) {
     String shown = text == null ? &apos;未設定&apos; : &apos;「&apos; + text.take(50).replaceAll(/\s+/, &apos; &apos;) + &apos;」&apos;
     log.warn(&apos;[変数加算] &apos; + prev.getSampleLabel() + &apos;: &apos; + source + &apos; の値が整数ではないため加算できません（&apos; + shown + &apos;）。&apos; + target + &apos; は NOT_FOUND にします&apos;)
@@ -1384,7 +1418,7 @@ Flow Control Action はサンプルを記録しないため、レポートの件
           <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="S06-1_ログアウト" enabled="true">
             <stringProp name="TestPlan.comments">S06-1: GET http://localhost:8080/logout（画面一覧 11 行目・No 7・処理区分 ログアウト・種別 画面）</stringProp>
             <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-              <collectionProp name="Arguments.arguments"/>
+              <collectionProp name="Arguments.arguments"></collectionProp>
             </elementProp>
             <stringProp name="HTTPSampler.domain">${HOST}</stringProp>
             <stringProp name="HTTPSampler.port">${PORT}</stringProp>
@@ -1853,9 +1887,11 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Function
+import java.util.regex.Pattern
 import org.apache.jmeter.services.FileServer
 
 @Field static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern(&apos;yyyy-MM-dd HH:mm:ss.SSS&apos;).withZone(ZoneId.systemDefault())
+@Field static final Pattern FAILING_TX_RE = Pattern.compile(&apos;failing samples : [1-9]&apos;)
 
 def res = sampleResult
 if (res == null) {
@@ -1869,7 +1905,7 @@ int maxChars = at(3).isInteger() ? at(3).toInteger() : 1000
 String message = res.getResponseMessage() ?: &apos;&apos;
 boolean isTx = message.startsWith(&apos;Number of samples in transaction&apos;)
 // 途中で次の反復へ移った画面操作は、JMeter が最後のリクエストの成否だけを記録する。失敗したリクエストの件数が 1 以上なら失敗とする
-boolean ok = res.isSuccessful() &amp;&amp; !(isTx &amp;&amp; message =~ &apos;failing samples : [1-9]&apos;)
+boolean ok = res.isSuccessful() &amp;&amp; !(isTx &amp;&amp; FAILING_TX_RE.matcher(message).find())
 
 // 件数の集計（テスト終了処理で出力）
 def count = { String key -&gt; ((AtomicLong) (props.get(key) ?: props.computeIfAbsent(key, { k -&gt; new AtomicLong(0) } as Function))).incrementAndGet() }
@@ -1884,29 +1920,31 @@ if (isTx) {
 }
 
 // 出力ファイル（RUN_ID ごとに作成し、全スレッドで共有。GUI で続けて実行すると新しい RUN_ID のフォルダに切り替える）
-def writer = null
-synchronized (props) {
-    writer = props.get(&apos;SCRN_RESULT_LOG_WRITER&apos;)
-    if (writer == null || props.get(&apos;SCRN_RESULT_LOG_RUN&apos;) != runId) {
-        if (writer != null) {
-            try {
-                writer.close()
-            } catch (Exception ignored) {
+def writer = props.get(&apos;SCRN_RESULT_LOG_WRITER&apos;)
+if (writer == null || props.get(&apos;SCRN_RESULT_LOG_RUN&apos;) != runId) {
+    synchronized (props) {
+        writer = props.get(&apos;SCRN_RESULT_LOG_WRITER&apos;)
+        if (writer == null || props.get(&apos;SCRN_RESULT_LOG_RUN&apos;) != runId) {
+            if (writer != null) {
+                try {
+                    writer.close()
+                } catch (Exception ignored) {
+                }
             }
+            String b = (at(0) ?: &apos;~/results&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
+            File base = b.startsWith(&apos;~/&apos;) ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)
+            File dir = runId ? new File(base, runId) : base
+            dir.mkdirs()
+            File file = new File(dir, &apos;scrn_result.log&apos;)
+            boolean isNew = !file.exists() || file.length() == 0
+            writer = new PrintWriter(new OutputStreamWriter(new FileOutputStream(file, true), &apos;UTF-8&apos;), true)
+            if (isNew) {
+                writer.println([&apos;日時&apos;, &apos;種別&apos;, &apos;結果&apos;, &apos;ステータス&apos;, &apos;応答時間ms&apos;, &apos;受信バイト&apos;, &apos;ラベル&apos;, &apos;リクエスト&apos;, &apos;スレッド&apos;, &apos;メッセージ&apos;].join(&apos;\t&apos;))
+            }
+            props.put(&apos;SCRN_RESULT_LOG_WRITER&apos;, writer)
+            props.put(&apos;SCRN_RESULT_LOG_RUN&apos;, runId)
+            log.info(&apos;[結果ログ] 出力先: &apos; + file.getAbsolutePath())
         }
-        String b = (at(0) ?: &apos;~/results&apos;).replace(&apos;\\&apos;, &apos;/&apos;)
-        File base = b.startsWith(&apos;~/&apos;) ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)
-        File dir = runId ? new File(base, runId) : base
-        dir.mkdirs()
-        File file = new File(dir, &apos;scrn_result.log&apos;)
-        boolean isNew = !file.exists() || file.length() == 0
-        writer = new PrintWriter(new OutputStreamWriter(new FileOutputStream(file, true), &apos;UTF-8&apos;), true)
-        if (isNew) {
-            writer.println([&apos;日時&apos;, &apos;種別&apos;, &apos;結果&apos;, &apos;ステータス&apos;, &apos;応答時間ms&apos;, &apos;受信バイト&apos;, &apos;ラベル&apos;, &apos;リクエスト&apos;, &apos;スレッド&apos;, &apos;メッセージ&apos;].join(&apos;\t&apos;))
-        }
-        props.put(&apos;SCRN_RESULT_LOG_WRITER&apos;, writer)
-        props.put(&apos;SCRN_RESULT_LOG_RUN&apos;, runId)
-        log.info(&apos;[結果ログ] 出力先: &apos; + file.getAbsolutePath())
     }
 }
 

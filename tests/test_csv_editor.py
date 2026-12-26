@@ -110,3 +110,104 @@ class CsvEditorTest(unittest.TestCase):
                     self.assertIn('両方に当たります', out)
                 else:
                     self.assertEqual(path.read_text(encoding='utf-8-sig').splitlines()[1], expected_row)
+
+    def test_bomless_utf16_check_and_update_preserve_encoding(self):
+        ws = Workspace('csvu16')
+        self.addCleanup(ws.cleanup)
+        path = ws.path('u16le.csv')
+        path.write_bytes('ID,NAME\r\n1,Alice\r\n2,Bob\r\n'.encode('utf-16-le'))
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Check', path, '-FileEncoding', 'UTF-16LE')
+        self.assertEqual(code, 0, out)
+        self.assertIn('BOM なし', out)
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-UpdateColumn', path, '-Column', 'NAME',
+                           '-Pattern', 'fixed', '-Values', 'Carol', '-FileEncoding', 'UTF-16LE', '-NoBackup')
+        self.assertEqual(code, 0, out)
+        raw = path.read_bytes()
+        self.assertFalse(raw.startswith(b'\xff\xfe'))
+        self.assertEqual(raw.decode('utf-16-le'), 'ID,NAME\r\n1,Carol\r\n2,Carol\r\n')
+
+    def test_unknown_cli_args_and_invalid_bools_rejected(self):
+        ws = Workspace('csvbadarg')
+        self.addCleanup(ws.cleanup)
+        path = ws.path('sample.csv')
+        write_csv(path, [['ID'], ['1']])
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Check', path, '-BogusFlag')
+        self.assertEqual(code, 3, out)
+        self.assertIn('不明な引数', out)
+        for flag, val in [('-Quoted', 'yes'), ('-IgnoreFirstLine', '1')]:
+            with self.subTest(flag=flag, val=val):
+                code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Check', path, flag, val)
+                self.assertEqual(code, 3, out)
+                self.assertIn('true または false', out)
+
+    def test_bracketed_text_not_flagged_as_invalid_json(self):
+        ws = Workspace('csvjson')
+        self.addCleanup(ws.cleanup)
+        ok_csv = ws.path('notes.csv')
+        write_csv(ok_csv, [['MEMO', 'TAGGED'], ['[INFO] login ok', '[1] 項目A'], ['[WARN] retry', '[2] 項目B']])
+        rep_ok = ws.path('ok.json')
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', ok_csv,
+                           '-OutPath', ws.path('ok.xlsx'), '-ReportJson', rep_ok)
+        self.assertEqual(code, 0, out)
+        data_ok = json.loads(rep_ok.read_text(encoding='utf-8-sig'))
+        self.assertEqual(data_ok['warnAlerts'], 0)
+        self.assertEqual(data_ok['files'][0]['judgment'], 'OK')
+        self.assertEqual([c['inferredType'] for c in data_ok['files'][0]['columns']], ['文字列', '文字列'])
+
+        bad_csv = ws.path('broken_json.csv')
+        write_csv(bad_csv, [['PAYLOAD'], ['{"a": 1}'], ['{"a": 2,}']])
+        rep_bad = ws.path('bad.json')
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', bad_csv,
+                           '-OutPath', ws.path('bad.xlsx'), '-ReportJson', rep_bad)
+        self.assertEqual(code, 0, out)
+        data_bad = json.loads(rep_bad.read_text(encoding='utf-8-sig'))
+        self.assertGreater(data_bad['warnAlerts'], 0)
+        self.assertEqual(data_bad['files'][0]['judgment'], '要確認')
+
+    def test_random_repeat_each_and_range_negative_step(self):
+        ws = Workspace('csvgen')
+        self.addCleanup(ws.cleanup)
+        path = ws.path('gen.csv')
+        write_csv(path, [['TOKEN']])
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-AutoAdd', path, '-Column', 'TOKEN',
+                           '-Pattern', 'random', '-Length', '8', '-Unique', '-RepeatEach', '2',
+                           '-Count', '6', '-Seed', '42', '-NoBackup')
+        self.assertEqual(code, 0, out)
+        vals = [r[0] for r in path.read_text(encoding='utf-8-sig').splitlines()[1:] for r in [r.split(',')]]
+        self.assertEqual(len(vals), 6)
+        self.assertEqual(vals[0], vals[1])
+        self.assertEqual(vals[2], vals[3])
+        self.assertEqual(vals[4], vals[5])
+        self.assertEqual(len(set(vals)), 3)
+
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-AutoAdd', path, '-Column', 'TOKEN',
+                           '-Pattern', 'range', '-Start', '1', '-End', '10', '-Step', '-1', '-Count', '3', '-NoBackup')
+        self.assertEqual(code, 3, out)
+        self.assertIn('1 以上', out)
+
+    def test_mixed_zero_padded_numeric_and_credential_wording(self):
+        ws = Workspace('csvmix')
+        self.addCleanup(ws.cleanup)
+        path = ws.path('mix.csv')
+        rows = [['SEQ', 'userpwd', 'pass_count', 'secretary', 'cookie_consent']]
+        for i in range(1, 101):
+            seq = f'{i:02d}' if i < 10 else str(i)
+            rows.append([seq, 'SecretVal99', str(i), f'sec{i}', 'accepted'])
+        write_csv(path, rows)
+        book = ws.path('mix.xlsx')
+        rep = ws.path('mix.json')
+        code, out = run_ps(ROOT / 'jmeter_csv_editor.ps1', '-Analyze', path, '-OutPath', book, '-ReportJson', rep)
+        self.assertEqual(code, 0, out)
+        cols = {c['name']: c for c in json.loads(rep.read_text(encoding='utf-8-sig'))['files'][0]['columns']}
+        self.assertEqual(cols['SEQ']['inferredType'], '数値(整数)')
+        self.assertEqual(cols['SEQ']['numMin'], 1)
+        self.assertEqual(cols['SEQ']['numMax'], 100)
+        self.assertEqual(cols['userpwd']['inferredType'], '非表示')
+        self.assertNotEqual(cols['pass_count']['inferredType'], '非表示')
+        self.assertNotEqual(cols['secretary']['inferredType'], '非表示')
+        self.assertNotEqual(cols['cookie_consent']['inferredType'], '非表示')
+        with zipfile.ZipFile(book) as z:
+            xml = ''.join(z.read(n).decode('utf-8') for n in z.namelist() if n.endswith('.xml'))
+        self.assertNotIn('SecretVal99', xml)
+        self.assertNotIn('「（非表示）」', xml)
+        self.assertIn('警告・注意列数', xml)

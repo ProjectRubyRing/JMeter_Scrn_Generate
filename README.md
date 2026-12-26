@@ -48,9 +48,9 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 
 ## 画面定義（scrn_definition.xlsx）
 
-- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3` 等の簡易指定）・種別（画面 / Ajax / デバッグ）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`）・変数加算（`NEXT_ID=ITEM_ID+1`。0 埋めの桁数を保持）・思考時間・デバッグサンプラー（`Y` / `前` / `後` / `前後` / `DISABLE`、または URL 空欄の単独行）などを指定できます。
-- **ロジックコントローラ**: Loop / If / While / ForEach / Once Only / Simple / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Transaction / Include の各ロジックコントローラを定義します。「親コントローラID」による入れ子（ネスト）、`prop=変数名` による共通変数 / `-J` 連携、画面操作単位 / リクエスト単位の切替に対応しています。自動生成 JMX に手動で独自コントローラを追加する手順は [docs/JMeter_Manual_Controller_Guide.xlsx](docs/JMeter_Manual_Controller_Guide.xlsx)（Base64: `docs/JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
-- **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・開始遅延・同一ユーザー扱い・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
+- **画面一覧**: 1 行 = 1 リクエストで、操作する順に記入します。画面ID・画面名・操作が同じ連続した行は 1 つの「画面操作」（Transaction Controller。ラベル `S01_画面ID_画面名_操作`）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript・Ajax を含む）を計測します。処理区分（ログイン / 業務 / ログアウト）・コントローラ（ロジックコントローラ ID または `loop:3`・`poll:STATUS=DONE;interval_ms=1000;max=15` 等の簡易指定）・種別（画面 / Ajax / デバッグ）・送信データ（form / multipart（ファイル添付）/ json）・画面検証文字列・エラー検出文字列・正規表現 / CSS / JSON 抽出（全件抽出は `変数名[-1]=式`、必須抽出は `!変数名=式`）・変数加算（`NEXT_ID=ITEM_ID+1`。0 埋めの桁数を保持）・リクエスト前待機(ms)（ポーリング間隔や画面反映待ちなど、リクエスト送信前の固定/ランダム待機）・思考時間・デバッグサンプラー（`Y` / `前` / `後` / `前後` / `DISABLE`、または URL 空欄の単独行）などを指定できます。テンプレート末尾には非同期 DOM・後続 GET のひな形行（`#非同期1`～`#非同期3`。先頭の `#` を外すと有効化）も含まれます。
+- **ロジックコントローラ**: Loop / If / While / **Poll（非同期完了ポーリング）** / ForEach / Once Only / Simple / Throughput / Switch / Random / Random Order / Interleave / Runtime / Critical Section / Transaction / Include の各ロジックコントローラを定義します。「親コントローラID」による入れ子（ネスト）、`prop=変数名` による共通変数 / `-J` 連携、`interval_ms=` による反復ごとの待機、画面操作単位 / リクエスト単位の切替に対応しています。自動生成 JMX に手動で独自コントローラを追加する手順は [docs/JMeter_Manual_Controller_Guide.xlsx](docs/JMeter_Manual_Controller_Guide.xlsx)（Base64: `docs/JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
+- **設定**: 接続先（base_url）・スレッド数・ランプアップ・ループ回数（既定 -1 = 停止ボタンまで無限）・開始遅延・同一ユーザー扱い・ログイン方式（each = 毎回ログイン / once = 初回のみ）・セッション切れの判定・CSRF トークンの名前・**非同期・Ajax 設定**（`ajax_requested_with`・`ajax_accept`・`required_extract_failure_action`・`async_poll_interval_ms`・`async_poll_max_count`）・思考時間・埋め込みリソース・テストデータ・結果の出力先・JMeter のフォルダなど。
 - **差し込み要素**: 画面テストの要素を 1 行ずつ、区分（**必須** / **任意**）と差し込み（**ON** / **OFF** / **DISABLE**）で付け外しします。必須の要素を OFF / DISABLE にすると、generate が影響を警告します。
 
 | 主な差し込み要素 | 既定 | 内容 |
@@ -77,9 +77,21 @@ REST API 用のツール（jmeter_api_tool）を、画面テスト用に作り�
 - `token_names` に指定した名前について、hidden または type を省略した input と meta から同名の最後の値を採用します。フォームごとに値が異なる場合は、対象フォームから CSS 抽出した値を送信データに指定してください。
 - 共通エラー文字列 `error_texts` の既定は「システムエラー」と「Internal Server Error」です。既存の設定に `Exception` があれば引き続き検出します。ログイン失敗など特定の画面に固有の文言は、その行の「エラー検出文字列」に指定してください。
 
-## 非同期で DOM が書き換わる画面の GET
+## 非同期で DOM が書き換わる画面・完了ポーリングの Excel 設定
 
-JMeter の HTTP リクエストではページ内の JavaScript が動かないため、待ち時間を延ばしても後から作られたリンクや iframe は抽出できません。ブラウザの開発者ツールの「ネットワーク」で後続 GET のクエリを調べ、その値を返した通信を画面一覧に記入します。
+JMeter の HTTP リクエストではページ内の JavaScript が動かないため、待ち時間を延ばしても後から作られたリンクや iframe は抽出できません。ブラウザの開発者ツールの「ネットワーク」で後続 GET のクエリや完了確認 API を調べ、`scrn_definition.xlsx`（または CSV）の各シートだけで設定できます。
+
+- **「設定」シート（■ 非同期・Ajax）**:
+  - `ajax_requested_with`: 種別=`Ajax` の行に `X-Requested-With: XMLHttpRequest` を自動付与するか（既定 `true`、`fetch` 等で不要なら `false`）
+  - `ajax_accept`: 種別=`Ajax` の行に自動付与する `Accept` ヘッダ（既定 `application/json, text/javascript, */*; q=0.01`。空欄で付与しない）
+  - `required_extract_failure_action`: 必須抽出（`!変数名=式`）失敗時の動作（`next_iteration`（既定・今回の反復を飛ばす）/ `continue`（エラー記録して続行）/ `stop_thread`（スレッド停止））
+  - `async_poll_interval_ms` / `async_poll_max_count`: `poll` コントローラで `interval_ms` / `max` を省略したときの既定のポーリング間隔(ms)と最大回数（既定 `1000` / `20`）
+- **「画面一覧」シート**:
+  - **リクエスト前待機(ms)**: 対象リクエストを送信する前に待機する時間（`500` で固定 500ms、`300-800` で一様ランダム待機）
+  - **ひな形行（`#非同期1`～`#非同期3`）**: テンプレート末尾に非同期 DOM + 後続 GET の 3 行例をコメント行で用意しています（先頭の `#` を消すと有効化されます）
+- **「ロジックコントローラ」シート / 「コントローラ」列**:
+  - **`poll` コントローラ（非同期完了ポーリング）**: 完了条件（`JOB_STATUS=DONE` または `JOB_STATUS!=PENDING`）とオプション（`interval_ms=1000;max=20;fail_values=ERROR,FAILED;fail_on_timeout=true;fail_action=next_iteration;skip_first_wait=true`）を指定するだけで、変数初期化・回数上限付き WhileController・待機タイマー・タイムアウト/エラー値検証を自動生成します。簡易指定（例: `req:poll:JOB_STATUS=DONE;interval_ms=500;max=10`）にも対応しています。
+  - **`interval_ms=` オプション**: `while` / `loop` / `foreach` にも `interval_ms=1000` を指定して各反復の待機タイマーを差し込めます。
 
 [記入例の CSV](input/async_dom.csv) では、ボタン押下後の Ajax が返した商品番号と表示名を使い、iframe の GET を組み立てます。
 
@@ -91,7 +103,7 @@ JMeter の HTTP リクエストではページ内の JavaScript が動かない�
 
 POST が直接 JSON を返す場合は、その行に JSON抽出を書いて中間の Ajax 行を省きます。GET のパラメータには未エンコードの値を渡します。
 
-**必須抽出**を使うには、正規表現抽出・CSS抽出・JSON抽出の変数名の先頭に `!` を付けます。抽出前に前回の値を消し、未設定・空・空白だけ・`NOT_FOUND` のときは抽出元を失敗にします。必須抽出を指定したリクエストが失敗すると、`on_sample_error=continue` でもそのスレッドの今回の反復の残り（ログアウトを含む）を飛ばします。全件抽出とは併用できません。`!` を付けない既存の定義は従来どおりです。
+**必須抽出**を使うには、正規表現抽出・CSS抽出・JSON抽出の変数名の先頭に `!` を付けます。抽出前に前回の値を消し、未設定・空・空白だけ・`NOT_FOUND` のときは抽出元を失敗にします。必須抽出を指定したリクエストが失敗すると、既定（`required_extract_failure_action=next_iteration`）では `on_sample_error=continue` でもそのスレッドの今回の反復の残り（ログアウトを含む）を飛ばします（設定で `continue` / `stop_thread` にも変更可能）。全件抽出とは併用できません。`!` を付けない既存の定義は従来どおりです。
 
 付属の検証用アプリで試すには、別のターミナルで `python -X utf8 tests\mock_webapp.py 18080` を起動し、次のコマンドを実行します。
 
@@ -148,7 +160,7 @@ URL 全体からの取り出し、JavaScript の計算の再現、完了待ち�
 - `scrn_result.log` に読み込めない行がある場合や、`error_detail.xml` が途中で切れている場合は、照合した件数が一致しても警告を出します。サマリーに表示されたファイル名を確認してください。
 - 「埋め込みリソース」はサブリクエストのラベルごとに集計します。同じラベルに複数の URL がある場合は、最初に記録された空でない URL を表示し、種類の判定にも使います。
 - 「問題点・リスクと推奨対応」では、同じ種類の問題が多い場合、上位の 15 種類だけを示し、残りを「ほか N 種類」にまとめます。全件は画面別統計・リクエスト別統計の「判定」と「コメント」で確認できます。
-- 初回の実行時に、集計に使う部品をコンパイルして `%LOCALAPPDATA%\JMeterScrnReport\cache` に保存し、次回からの起動を速くします（CSV エディタは `%LOCALAPPDATA%\JMeterCsvEditor\cache`）。どちらのフォルダも削除してかまいません。次の実行で作り直します。
+- 初回の実行時に、集計や Excel 読み書きに使う部品をコンパイルしてキャッシュに保存し、次回からの起動を速くします（レポート: `%LOCALAPPDATA%\JMeterScrnReport\cache`、生成ツール: `%LOCALAPPDATA%\JMeterScrnTool\cache`、CSV エディタ: `%LOCALAPPDATA%\JMeterCsvEditor\cache`）。いずれのフォルダも削除してかまいません。次の実行で作り直します。
 - 受信サイズの「-」は記録がないことを示します。測定時間が 0 の場合、スループットは「算出不可」と表示します。
 
 実際に使った試験条件と数値、異常なデータでの挙動は[検証結果](docs/verification.md)にまとめています。

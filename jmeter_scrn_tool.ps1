@@ -40,8 +40,9 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $script:ToolVersion = '1.0.0'
 $script:Warnings = New-Object System.Collections.Generic.List[string]
-try { Add-Type -AssemblyName System.IO.Compression } catch { }
-try { Add-Type -AssemblyName System.IO.Compression.FileSystem } catch { }
+$script:SpecReady = $false
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.Text.RegularExpressions.Regex]::CacheSize = 256
 
 $script:SpecJson = @'
 {
@@ -210,6 +211,7 @@ $script:SpecJson = @'
    "label": "セッション切れの文言",
    "default": "セッションがタイムアウト,セッションの有効期限が切れ",
    "type": "text",
+   "allow_empty": true,
    "desc": "業務の画面の応答にこの文言のどれかが含まれていればセッション切れとします（カンマ区切り。文字としてのカンマは \\,）。空欄 = 文言では判定しない"
   },
   {
@@ -272,12 +274,63 @@ $script:SpecJson = @'
    "desc": "種別「Ajax」の POST / PUT / PATCH / DELETE に付けるヘッダの名前（例: X-CSRF-TOKEN）。値は取り出した CSRF トークン（${CSRF_TOKEN}）。空欄 = 付けない"
   },
   {
+   "category": "非同期・Ajax",
+   "key": "ajax_requested_with",
+   "label": "AjaxにX-Requested-Withを付与",
+   "default": "true",
+   "type": "bool",
+   "choices": [
+    "true",
+    "false"
+   ],
+   "desc": "true = 種別「Ajax」（非同期）の行に X-Requested-With: XMLHttpRequest ヘッダを自動付与（既定）/ false = 自動付与しない（fetch API 等で不要な場合）。行のヘッダや common_headers の指定がある場合はそちらを優先"
+  },
+  {
+   "category": "非同期・Ajax",
+   "key": "ajax_accept",
+   "label": "AjaxのAcceptヘッダ",
+   "default": "application/json, text/javascript, */*; q=0.01",
+   "type": "text",
+   "allow_empty": true,
+   "desc": "種別「Ajax」（非同期）の行に自動付与する Accept ヘッダ。空欄 = 自動付与しない（ブラウザ共通ヘッダのまま）。行のヘッダや common_headers の指定がある場合はそちらを優先"
+  },
+  {
+   "category": "非同期・Ajax",
+   "key": "required_extract_failure_action",
+   "label": "必須抽出(!)失敗時の動作",
+   "default": "next_iteration",
+   "type": "enum",
+   "choices": [
+    "next_iteration",
+    "continue",
+    "stop_thread"
+   ],
+   "desc": "抽出の変数名先頭に「!」を付けた必須抽出（非同期 DOM の後続 GET で使う ID 等の取得）が失敗したときの動作。next_iteration = 失敗として記録し、この反復の残りを飛ばす（既定）/ continue = 失敗として記録して続行 / stop_thread = 失敗にしてスレッドを停止"
+  },
+  {
+   "category": "非同期・Ajax",
+   "key": "async_poll_interval_ms",
+   "label": "非同期ポーリング間隔(ms)",
+   "default": "1000",
+   "type": "int",
+   "desc": "ロジックコントローラ「poll」（非同期完了待ちポーリング）で interval_ms を省略したときの既定の待機時間（ms）。0 = 待機なし"
+  },
+  {
+   "category": "非同期・Ajax",
+   "key": "async_poll_max_count",
+   "label": "非同期ポーリング最大回数",
+   "default": "10",
+   "type": "int",
+   "desc": "ロジックコントローラ「poll」（非同期完了待ちポーリング）で max_count を省略したときの既定の最大確認回数（無限ループ防止の上限）"
+  },
+  {
    "category": "画面検証",
    "key": "error_texts",
    "label": "共通エラー文字列",
    "default": "システムエラー,Internal Server Error",
    "type": "text",
-   "desc": "差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \\,）"
+   "allow_empty": true,
+   "desc": "差し込み要素 error_page_check（共通エラー画面検出）: すべての画面の応答にこの文字列のどれかが含まれていれば失敗にします（カンマ区切り。文字としてのカンマは \\,）。空欄 = 生成しない"
   },
   {
    "category": "ブラウザ",
@@ -498,6 +551,7 @@ $script:SpecJson = @'
    "label": "連番の書式",
    "default": "000000",
    "type": "text",
+   "allow_empty": true,
    "desc": "0 埋めの桁数など（Java の DecimalFormat 形式）。空欄 = 書式なし"
   },
   {
@@ -737,8 +791,8 @@ $script:SpecJson = @'
    ],
    "required": false,
    "width": 18,
-   "hint": "LC01 / loop:3 等（空欄可）",
-   "desc": "この画面操作（またはリクエスト）を囲むロジックコントローラ。「ロジックコントローラ」シートのコントローラID（例: LC01）、または簡易指定（例: loop:3 / loop:3|検索ループ / if:${__jexl3(...)} / once / foreach:ITEM_ID->CUR_ID / throughput:30% / runtime:60 / random / switch:${K}）。入れ子は親コントローラIDまたは「>」/改行で連結（例: LC01 > LC02）。同じ指定の連続する行を 1 つのコントローラにまとめます",
+   "hint": "LC01 / loop:3 / req:poll:STATUS=DONE 等（空欄可）",
+   "desc": "この画面操作（またはリクエスト）を囲むロジックコントローラ。「ロジックコントローラ」シートのコントローラID（例: LC01）、または簡易指定（例: loop:3 / loop:3|検索ループ / if:${__jexl3(...)} / once / foreach:ITEM_ID->CUR_ID / throughput:30% / req:poll:JOB_STATUS=DONE;max_count=10;interval_ms=1000 / req:while:${__groovy(...)};interval_ms=1000）。入れ子は親コントローラIDまたは「>」/改行で連結（例: LC01 > LC02）。同じ指定の連続する行を 1 つのコントローラにまとめます",
    "example": "LC01"
   },
   {
@@ -752,7 +806,7 @@ $script:SpecJson = @'
    "required": false,
    "width": 7,
    "hint": "画面 / Ajax / デバッグ",
-   "desc": "画面 = 画面（HTML）の取得・フォームの送信（埋め込みリソースを取得）/ Ajax = 画面内の非同期通信（XMLHttpRequest・fetch。X-Requested-With と JSON 用の Accept を付け、埋め込みリソースは取得しない）/ デバッグ = URL 空欄の単独行として Debug Sampler（変数確認）を挿入。空欄 = 画面",
+   "desc": "画面 = 画面（HTML）の取得・フォームの送信（埋め込みリソースを取得）/ Ajax（非同期も可）= 画面内の非同期通信（XMLHttpRequest・fetch。設定「非同期・Ajax」に従いヘッダを付与し、埋め込みリソースは取得しない）/ デバッグ = URL 空欄の単独行として Debug Sampler（変数確認）を挿入。空欄 = 画面",
    "example": "画面"
   },
   {
@@ -890,6 +944,24 @@ $script:SpecJson = @'
    "example": "3000"
   },
   {
+   "key": "pre_wait_ms",
+   "header": "リクエスト前待機(ms)",
+   "aliases": [
+    "pre_wait_ms",
+    "request_wait_ms",
+    "async_wait_ms",
+    "非同期待機(ms)",
+    "リクエスト待機(ms)",
+    "前待機(ms)",
+    "リクエスト前待機"
+   ],
+   "required": false,
+   "width": 11,
+   "hint": "1000 / 500-1500（空欄可）",
+   "desc": "このリクエストを送る直前に待つ時間（ms）。非同期 Ajax の実行間隔や While ポーリング内の待機に使います（HTTP リクエストの直下に Constant Timer / Uniform Random Timer を生成）。空欄・0 = 待機なし",
+   "example": "1000"
+  },
+  {
    "key": "expected_status",
    "header": "期待ステータス",
    "aliases": [
@@ -957,8 +1029,8 @@ $script:SpecJson = @'
    ],
    "required": false,
    "width": 24,
-   "hint": "変数名=正規表現（全件は 変数名[-1]=正規表現）",
-   "desc": "応答から ( ) 内を抽出して変数に設定（見つからない場合は NOT_FOUND）。全件抽出（ForEach Controller 用）は「変数名[-1]=正規表現」（または 変数名[*]=正規表現）、ランダム 1 件は 変数名[0]=正規表現、N 番目は 変数名[N]=正規表現",
+   "hint": "変数名=正規表現（必須は !変数名=式 / 全件は 変数名[-1]=式）",
+   "desc": "応答から ( ) 内を抽出して変数に設定（見つからない場合は NOT_FOUND）。必須抽出（非同期 DOM の後続 GET 等で値が取れないときに失敗にして残りを飛ばす）は先頭に「!」を付けて「!変数名=正規表現」。全件抽出（ForEach Controller 用）は「変数名[-1]=正規表現」（または 変数名[*]=正規表現）、ランダム 1 件は 変数名[0]=正規表現、N 番目は 変数名[N]=正規表現",
    "example": "ITEM_ID=/detail\\?id=([0-9]+)"
   },
   {
@@ -972,8 +1044,8 @@ $script:SpecJson = @'
    ],
    "required": false,
    "width": 24,
-   "hint": "変数名=CSSセレクタ@属性（全件は 変数名[-1]=...）",
-   "desc": "画面の HTML から CSS セレクタで値を取り出して変数に設定（CSS Selector Extractor）。@属性 を付けると属性値、付けないと要素の文字列（例: ITEM_ID=input[name=itemId]@value / TITLE=h1）。全件抽出は 変数名[-1]=式。見つからない場合は NOT_FOUND",
+   "hint": "変数名=CSSセレクタ@属性（必須は !変数名=式 / 全件は 変数名[-1]=...）",
+   "desc": "画面の HTML から CSS セレクタで値を取り出して変数に設定（CSS Selector Extractor）。@属性 を付けると属性値、付けないと要素の文字列（例: ITEM_ID=input[name=itemId]@value / TITLE=h1）。必須抽出は !変数名=式、全件抽出は 変数名[-1]=式。見つからない場合は NOT_FOUND",
    "example": "SEARCH_ID=input[name=searchId]@value"
   },
   {
@@ -986,8 +1058,8 @@ $script:SpecJson = @'
    ],
    "required": false,
    "width": 20,
-   "hint": "変数名=JSONPath（全件は 変数名[-1]=...）",
-   "desc": "Ajax の応答 JSON から値を抽出して変数に設定（見つからない場合は NOT_FOUND）。全件抽出（ForEach Controller 用）は 変数名[-1]=JSONPath",
+   "hint": "変数名=JSONPath（必須は !変数名=式 / 全件は 変数名[-1]=...）",
+   "desc": "Ajax の応答 JSON から値を抽出して変数に設定（見つからない場合は NOT_FOUND）。必須抽出は !変数名=JSONPath、全件抽出（ForEach Controller 用）は 変数名[-1]=JSONPath",
    "example": "NOTICE_COUNT=$.count"
   },
   {
@@ -1626,6 +1698,50 @@ $script:SpecJson = @'
    "expected_status": "200",
    "expected_text": "<title>ログイン</title>",
    "think_ms": "0"
+  },
+  {
+   "no": "#非同期1",
+   "enabled": "Y",
+   "screen_id": "SC05",
+   "screen_name": "商品プレビュー",
+   "action": "表示ボタン押下",
+   "request_type": "画面",
+   "name": "表示準備",
+   "method": "POST",
+   "url": "/prepare",
+   "expected_status": "200",
+   "css_extract": "!TICKET=#slot@data-ticket",
+   "comment": "非同期 DOM 書き換えの記入例（使う場合は No の「#」を消す）。画面から必須抽出（!）で一時チケットを取得"
+  },
+  {
+   "no": "#非同期2",
+   "enabled": "Y",
+   "screen_id": "SC05",
+   "screen_name": "商品プレビュー",
+   "action": "表示ボタン押下",
+   "request_type": "Ajax",
+   "name": "選択データ",
+   "method": "GET",
+   "url": "/api/selection",
+   "query": "ticket=${TICKET}",
+   "expected_status": "200",
+   "json_extract": "!ITEM_ID=$.item.id\n!LABEL=$.item.label",
+   "comment": "非同期通信（Ajax）の応答 JSON から後続 GET に使う値を必須抽出（!）。未取得なら後続 GET を送らず失敗にします"
+  },
+  {
+   "no": "#非同期3",
+   "enabled": "Y",
+   "screen_id": "SC05",
+   "screen_name": "商品プレビュー",
+   "action": "表示ボタン押下",
+   "request_type": "画面",
+   "name": "プレビュー",
+   "method": "GET",
+   "url": "/preview",
+   "query": "key=ITEM-${ITEM_ID}&label=${LABEL}",
+   "expected_status": "200",
+   "expected_text": "プレビュー完了",
+   "comment": "JavaScript が非同期 DOM 書き換えで生成する iframe / リンクの GET を同じ画面操作にまとめて再現"
   }
  ],
  "sample_users": {
@@ -1702,12 +1818,20 @@ $script:SpecJson = @'
   "think": "@@P@@ @@ID@@ 思考時間 @@TEXT@@ (Flow Control Action)",
   "think_timer": "@@P@@ @@ID@@ 思考時間 @@TEXT@@ (Uniform Random Timer)",
   "req_headers": "[任意] @@ID@@ ヘッダ (HTTP Header Manager)",
+  "req_pre_wait": "[任意] @@ID@@ リクエスト前待機 @@TEXT@@ (Constant Timer)",
+  "req_pre_wait_rand": "[任意] @@ID@@ リクエスト前待機 @@TEXT@@ (Uniform Random Timer)",
   "req_pre": "[任意] @@ID@@ 前処理 (JSR223 PreProcessor)",
   "req_regex": "[任意] @@ID@@ 正規表現抽出 @@VAR@@ (Regular Expression Extractor)",
   "req_css": "[任意] @@ID@@ CSS抽出 @@VAR@@ (CSS Selector Extractor)",
   "req_json": "[任意] @@ID@@ JSON抽出 @@VAR@@ (JSON Extractor)",
   "req_reset": "[任意] @@ID@@ 必須抽出の初期化 (JSR223 PostProcessor)",
   "req_required": "[任意] @@ID@@ 必須抽出の確認 (JSR223 Assertion)",
+  "poll_init": "[任意] @@NAME@@ ポーリング初期化 (JSR223 Sampler)",
+  "poll_while": "[任意] @@NAME@@ ポーリング反復 (While Controller)",
+  "poll_timer": "[任意] @@NAME@@ ポーリング間隔 @@MS@@ms (JSR223 Timer)",
+  "poll_ctimer": "[任意] @@NAME@@ ポーリング待機 @@MS@@ms (Constant Timer)",
+  "poll_check": "[任意] @@NAME@@ ポーリング回数・状態確認 (JSR223 Assertion)",
+  "ctrl_timer": "[任意] @@NAME@@ 待機間隔 @@MS@@ms (Constant Timer)",
   "req_add": "[任意] @@ID@@ 変数加算 @@VAR@@ (JSR223 PostProcessor)",
   "req_post": "[任意] @@ID@@ 後処理 (JSR223 PostProcessor)",
   "req_status": "@@P@@ @@ID@@ ステータス検証 @@CODES@@ (Response Assertion)",
@@ -1776,7 +1900,13 @@ $script:SpecJson = @'
   "think": "@@P@@ 画面操作 @@ID@@ の後の思考時間（ユーザーが画面を見て次の操作をするまでの時間）: @@TEXT@@ × 共通変数 THINK_TIME_RATE（%）。\nFlow Control Action はサンプルを記録しないため、レポートの件数・応答時間に影響しません。",
   "sampler": "@@ID@@: @@METHOD@@ @@URL@@（画面一覧 @@ROW@@ 行目@@NO@@・処理区分 @@STEP@@・種別 @@TYPE@@）",
   "req_headers": "[任意] このリクエストだけに付けるヘッダ。",
+  "req_pre_wait": "[任意] 画面一覧の「リクエスト前待機(ms)」で指定した待機時間（@@TEXT@@）。このリクエストの送信直前に待機します。",
   "req_pre": "[任意] このリクエストの直前に実行（Groovy）。",
+  "poll_init": "[任意] 非同期ポーリング開始前に回数変数と状態変数を初期化します（SampleResult.setIgnore() により JTL・レポートには記録されません）。",
+  "poll_timer": "[任意] ポーリングの 2 回目以降に @@MS@@ ミリ秒待機します（1 回目は待機せず即座に確認します）。",
+  "poll_ctimer": "[任意] ポーリングの各回の送信前に @@MS@@ ミリ秒待機します。",
+  "poll_check": "[任意] ポーリング回数を加算し、エラー状態の検出または最大回数超過（タイムアウト）時にリクエストを失敗にします。",
+  "ctrl_timer": "[任意] コントローラのオプション interval_ms で指定した待機時間（@@MS@@ ミリ秒）。各反復のリクエスト送信前に待機します。",
   "req_add": "[任意] ${@@SRC@@} の値に @@NUM@@ を加算して ${@@VAR@@} に設定します（0 埋めの桁数を保ちます。値が整数でない場合は NOT_FOUND）。\n抽出の後に実行されます。パラメータ欄: 加算後の変数=加算する変数+数値（引く場合は -数値）",
   "req_post": "[任意] このリクエストの直後に実行（Groovy）。抽出と変数加算の後に実行されます。",
   "req_regex": "[任意] 応答から正規表現で抽出し ${@@VAR@@} に設定します（見つからない場合は NOT_FOUND）。",
@@ -1809,16 +1939,19 @@ $script:SpecJson = @'
  },
  "scripts": {
   "reset_required": "args.each { vars.remove(it) }",
-  "check_required": "import org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\ndef missing = args.findAll { name ->\n    String value = vars.get(name)\n    value == null || value.isBlank() || value == 'NOT_FOUND'\n}\nif (missing) {\n    AssertionResult.setFailure(true)\n    AssertionResult.setFailureMessage('必須抽出に失敗しました: ' + missing.join(', '))\n}\nif (missing || !SampleResult.isSuccessful()) {\n    SampleResult.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n}",
+  "check_required": "import org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\nString raw = (Parameters ?: '').trim()\nString action = 'next_iteration'\nint bar = raw.indexOf('|')\nif (bar >= 0) {\n    action = raw.substring(0, bar).trim() ?: 'next_iteration'\n    raw = raw.substring(bar + 1).trim()\n}\ndef names = raw ? raw.split(/\\s+/).findAll { it } : []\ndef missing = names.findAll { name ->\n    String value = vars.get(name)\n    value == null || value.isBlank() || value == 'NOT_FOUND'\n}\nif (missing) {\n    AssertionResult.setFailure(true)\n    AssertionResult.setFailureMessage('必須抽出に失敗しました: ' + missing.join(', '))\n}\nif (missing || !SampleResult.isSuccessful()) {\n    if (action == 'next_iteration') {\n        SampleResult.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n    } else if (action == 'stop_thread') {\n        SampleResult.setStopThread(true)\n    }\n}",
+  "poll_init": "// [任意] 非同期ポーリング開始前の初期化（JTL には記録しない）\nSampleResult.setIgnore()\nString[] p = (Parameters ?: '').split('\\\\|', -1)\nif (p.length > 0 && p[0].trim()) { vars.put(p[0].trim(), '0') }\nif (p.length > 1 && p[1].trim()) { vars.remove(p[1].trim()) }\n",
+  "poll_timer": "// [任意] 非同期ポーリングの待機間隔（1 回目は待機なし、2 回目以降は指定 ms 待機）\nString[] p = (Parameters ?: '').split('\\\\|', -1)\nString cv = p.length > 0 ? p[0].trim() : ''\nString rawMs = p.length > 1 ? p[1].trim() : '0'\nlong ms = rawMs.isLong() ? Math.max(0L, rawMs.toLong()) : 0L\nint cnt = (cv && (vars.get(cv) ?: '').isInteger()) ? vars.get(cv).toInteger() : 0\nreturn cnt > 0 ? ms : 0L\n",
+  "poll_check": "// [任意] 非同期ポーリング回数加算・エラー状態検出・最大回数超過チェック\n// パラメータ欄: 回数変数|最大回数|状態変数|完了値(カンマ区切り)|エラー値(カンマ区切り)|タイムアウト失敗(true/false)|失敗時動作(空/next_iteration/continue/stop_thread)|反転判定(true/false)\nimport org.apache.jmeter.protocol.http.sampler.HTTPSampleResult\nimport org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\nif (!(SampleResult instanceof HTTPSampleResult)) {\n    return\n}\nString[] p = (Parameters ?: '').split('\\\\|', -1)\ndef at = { int i -> p.length > i ? p[i].trim() : '' }\nString cv = at(0)\nint maxCnt = at(1).isInteger() ? at(1).toInteger() : 10\nString sv = at(2)\nList<String> doneVals = at(3) ? at(3).split(',').collect { it.trim() }.findAll { it } : []\nList<String> failVals = at(4) ? at(4).split(',').collect { it.trim() }.findAll { it } : []\nboolean failOnTimeout = at(5).equalsIgnoreCase('true')\nString failAction = at(6)\nboolean invert = at(7).equalsIgnoreCase('true')\nint cnt = ((vars.get(cv) ?: '0').isInteger() ? (vars.get(cv) ?: '0').toInteger() : 0) + 1\nvars.put(cv, String.valueOf(cnt))\nString cur = sv ? vars.get(sv) : null\nboolean isDone = !sv ? false : (invert ? (cur != null && !cur.isBlank() && cur != 'NOT_FOUND' && !doneVals.contains(cur)) : (cur != null && doneVals.contains(cur)))\nboolean isFailVal = sv && cur != null && failVals.contains(cur)\nboolean failed = false\nif (isFailVal) {\n    AssertionResult.setFailure(true)\n    AssertionResult.setFailureMessage('非同期ポーリングでエラー状態を検出しました: ' + sv + '=' + cur)\n    failed = true\n} else if (failOnTimeout && cnt >= maxCnt && !isDone && sv) {\n    AssertionResult.setFailure(true)\n    AssertionResult.setFailureMessage('非同期ポーリングが最大回数（' + maxCnt + ' 回）に達しても完了しませんでした（' + sv + '=' + (cur ?: '未設定') + '）')\n    failed = true\n}\nif (failed) {\n    if (failAction == 'next_iteration') {\n        SampleResult.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n    } else if (failAction == 'stop_thread') {\n        SampleResult.setStopThread(true)\n    }\n}\n",
   "setup_start": "// ============================================================\n// [任意] テスト開始処理（setUp Thread Group / JSR223 Sampler）\n//  GUI の開始ボタンを押すたびに、画面操作より前に 1 回だけ実行されます。\n//  ・実行条件を jmeter.log と結果フォルダの run_info.txt に書きます\n//    （jmeter_report の「試験情報」シートに表示されます）。\n//  ・前回の実行（GUI で続けて実行した場合）の件数・状態をリセットします。\n//  パラメータ欄: 結果フォルダ|RUN_ID|JMX名|スレッド数|ランプアップ秒|ループ回数|実行時間秒|思考時間の倍率(%)|ログイン方式|接続先\n//  削除しても他の要素の動作には影響しません（run_info.txt が作られなくなります）。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.text.SimpleDateFormat\nimport org.apache.jmeter.services.FileServer\nimport org.apache.jmeter.util.JMeterUtils\n\nSampleResult.setIgnore()   // この処理は結果（JTL・集計）に含めない\n\nString[] p = (Parameters ?: '').split('\\\\|', -1)\ndef at = { int i -> p.length > i ? p[i].trim() : '' }\ndef resolveDir = { String base, String runId ->\n    String b = (base ?: '~/results').replace('\\\\', '/')\n    File d = b.startsWith('~/') ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)\n    return runId ? new File(d, runId) : d\n}\n\n// 前回の実行の集計・状態を消す（GUI では JMeter を終了するまで props が残るため）\nsynchronized (props) {\n    def keys = props.keySet().findAll { String.valueOf(it).startsWith('SCRN_') }\n    keys.each { k ->\n        def v = props.remove(k)\n        if (v instanceof Closeable) {\n            try {\n                v.close()\n            } catch (Exception ignored) {\n            }\n        }\n    }\n}\nlong now = System.currentTimeMillis()\nprops.put('SCRN_TEST_START_MS', String.valueOf(now))\nprops.put('SCRN_RUN_ID', at(1))\n\nString stamp = new SimpleDateFormat('yyyy-MM-dd HH:mm:ss').format(new Date(now))\nboolean gui = !org.apache.jmeter.JMeter.isNonGUI()\nString hostName = ''\ntry {\n    hostName = InetAddress.getLocalHost().getHostName()\n} catch (Exception ignored) {\n}\ndef lines = [\n        '# jmeter_scrn_tool 実行情報（テスト開始処理・テスト終了処理が出力。jmeter_report が読み込みます）',\n        'run_id=' + at(1),\n        'jmx=' + at(2),\n        'jmx_dir=' + FileServer.getFileServer().getBaseDir(),\n        'start=' + stamp,\n        'start_ms=' + now,\n        'mode=' + (gui ? 'GUI' : 'CLI'),\n        'threads=' + at(3),\n        'ramp_up=' + at(4),\n        'loops=' + at(5),\n        'duration=' + at(6),\n        'think_time_rate=' + at(7),\n        'login_mode=' + at(8),\n        'hosts=' + at(9),\n        'jmeter_version=' + JMeterUtils.getJMeterVersion(),\n        'java_version=' + System.getProperty('java.version'),\n        'os=' + System.getProperty('os.name') + ' ' + System.getProperty('os.version'),\n        'client_host=' + hostName\n]\ntry {\n    File dir = resolveDir(at(0), at(1))\n    dir.mkdirs()\n    File info = new File(dir, 'run_info.txt')\n    info.withWriter('UTF-8') { w -> lines.each { w.println(it) } }\n    log.info('[画面テスト] 結果フォルダ: ' + dir.getAbsolutePath())\n} catch (Exception e) {\n    log.warn('[画面テスト] run_info.txt を書けません: ' + e.getMessage())\n}\nlog.info('==== 画面テスト開始: RUN_ID=' + at(1) + ' スレッド数=' + at(3) + ' ランプアップ秒=' + at(4) +\n        ' ループ回数=' + at(5) + (at(6) ? ' 実行時間秒=' + at(6) : '') + ' 思考時間の倍率=' + at(7) + '% ログイン方式=' + at(8) +\n        ' 接続先=' + at(9) + ' 実行方法=' + (gui ? 'GUI' : 'CLI'))\n",
   "teardown_end": "// ============================================================\n// [任意] テスト終了処理（tearDown Thread Group / JSR223 Sampler）\n//  全スレッドの終了後に 1 回だけ実行されます。GUI の「停止」「シャットダウン」ボタンで止めた場合も実行されます\n//  （テストプランの「メインスレッドの終了後に tearDown スレッドグループを実行」が有効なため）。\n//  ・画面操作・リクエストの件数（成功 / 失敗）と経過時間を jmeter.log と run_info.txt に書きます。\n//  ・結果ログ（scrn_result.log）を閉じます。\n//  ・jmeter.log のうち、このテストの開始以降の行を結果フォルダに写します（jmeter_report のログ分析に使用）。\n//  パラメータ欄: 結果フォルダ|RUN_ID\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.nio.charset.CharacterCodingException\nimport java.nio.charset.Charset\nimport java.nio.charset.CharsetDecoder\nimport java.nio.charset.CodingErrorAction\nimport java.nio.charset.StandardCharsets\nimport java.text.SimpleDateFormat\nimport org.apache.jmeter.services.FileServer\nimport org.apache.jmeter.util.JMeterUtils\n\nSampleResult.setIgnore()   // この処理は結果（JTL・集計）に含めない\n\nString[] p = (Parameters ?: '').split('\\\\|', -1)\ndef at = { int i -> p.length > i ? p[i].trim() : '' }\ndef resolveDir = { String base, String runId ->\n    String b = (base ?: '~/results').replace('\\\\', '/')\n    File d = b.startsWith('~/') ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)\n    return runId ? new File(d, runId) : d\n}\ndef num = { String key -> props.get(key)?.get() ?: 0L }\n\nlong now = System.currentTimeMillis()\nlong start = now\ntry {\n    start = Long.parseLong(String.valueOf(props.get('SCRN_TEST_START_MS') ?: now))\n} catch (Exception ignored) {\n}\nlong elapsed = Math.max(0L, (long) ((now - start) / 1000))\nboolean counted = props.get('SCRN_RESULT_TOTAL') != null || props.get('SCRN_TX_TOTAL') != null\nString counts = counted ?\n        ('画面操作=' + num('SCRN_TX_TOTAL') + '（失敗 ' + num('SCRN_TX_NG') + '） リクエスト=' + num('SCRN_RESULT_TOTAL') + '（失敗 ' + num('SCRN_RESULT_NG') + '）') :\n        '件数=集計なし（結果ログ出力が無効）'\nString session = 'セッション切れ検出=' + num('SCRN_SESSION_EXPIRED') + ' ログイン成功=' + num('SCRN_LOGIN_OK') + ' ログイン失敗=' + num('SCRN_LOGIN_NG')\nString summary = '==== 画面テスト終了: ' + counts + ' ' + session + ' 経過秒=' + elapsed\nlog.info(summary)\n\n// 結果ログを閉じる\ndef writer = props.remove('SCRN_RESULT_LOG_WRITER')\nprops.remove('SCRN_RESULT_LOG_RUN')\nif (writer != null) {\n    synchronized (writer) {\n        writer.println('# ' + summary)\n        writer.close()\n    }\n}\n\nFile dir = resolveDir(at(0), at(1))\ntry {\n    dir.mkdirs()\n    File info = new File(dir, 'run_info.txt')\n    String stamp = new SimpleDateFormat('yyyy-MM-dd HH:mm:ss').format(new Date(now))\n    def lines = ['end=' + stamp, 'end_ms=' + now, 'elapsed_sec=' + elapsed,\n                 'tx_total=' + num('SCRN_TX_TOTAL'), 'tx_ng=' + num('SCRN_TX_NG'),\n                 'req_total=' + num('SCRN_RESULT_TOTAL'), 'req_ng=' + num('SCRN_RESULT_NG'),\n                 'session_expired=' + num('SCRN_SESSION_EXPIRED'), 'login_ok=' + num('SCRN_LOGIN_OK'), 'login_ng=' + num('SCRN_LOGIN_NG')]\n    info.withWriterAppend('UTF-8') { w -> lines.each { w.println(it) } }\n} catch (Exception e) {\n    log.warn('[画面テスト] run_info.txt に書けません: ' + e.getMessage())\n}\n\n// jmeter.log のうち、このテストの開始以降の行を結果フォルダに写す（GUI では 1 つの jmeter.log に複数回の実行が書かれるため）\ntry {\n    List<File> cands = []\n    String lf = System.getProperty('jmeter.logfile')\n    if (lf) {\n        File f = new File(lf)\n        cands << (f.isAbsolute() ? f : new File(System.getProperty('user.dir'), lf))\n    }\n    cands << new File(System.getProperty('user.dir'), 'jmeter.log')\n    try {\n        cands << new File(JMeterUtils.getJMeterBinDir(), 'jmeter.log')\n    } catch (Exception ignored) {\n    }\n    File src = cands.find { it.isFile() && it.lastModified() >= start - 60000L }\n    if (src == null) {\n        log.info('[画面テスト] jmeter.log が見つからないため、結果フォルダへの写しは作りません')\n        return\n    }\n    File out = new File(dir, 'jmeter.log')\n    if (src.getCanonicalPath() == out.getCanonicalPath()) {\n        return\n    }\n    // 長時間の試験で jmeter.log が大きくなってもメモリを使い切らないよう、1 行ずつ読んで書く\n    String from = new SimpleDateFormat('yyyy-MM-dd HH:mm:ss,SSS').format(new Date(start - 2000L))\n    def copyLog = { CharsetDecoder decoder ->\n        src.withInputStream { is ->\n            BufferedReader reader = new BufferedReader(new InputStreamReader(is, decoder))\n            out.withWriter('UTF-8') { w ->\n                // JMeter の起動時の行（バージョン・Java・OS・ホスト・-J のプロパティ）は、最後の起動の分を先頭に付ける。\n                // JMX の読み込みに時間がかかると、起動時の行はテストの開始の 2 秒より前になるため\n                List<String> boot = []\n                int since = -1\n                boolean started = false\n                String line\n                while ((line = reader.readLine()) != null) {\n                    if (!started) {\n                        // 行の先頭の時刻（yyyy-MM-dd HH:mm:ss,SSS）は、文字列のまま比べられる\n                        started = line.length() >= 23 && Character.isDigit(line.charAt(0)) && line.charAt(4) == ('-' as char) &&\n                                line.charAt(10) == (' ' as char) && line.substring(0, 23).compareTo(from) >= 0\n                        if (!started) {\n                            if (line.contains(' o.a.j.JMeter: Version ')) {\n                                boot.clear()\n                                since = 0\n                            }\n                            if (since >= 0 && since < 120) {\n                                since++\n                                if (line.contains(' o.a.j.JMeter: ')) {\n                                    boot << line\n                                }\n                            }\n                            continue\n                        }\n                        boot.each { w.write(it + '\\n') }\n                    }\n                    w.write(line)\n                    w.write('\\n')\n                }\n            }\n        }\n    }\n    try {\n        copyLog(StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT))\n    } catch (CharacterCodingException ignored) {\n        copyLog(Charset.defaultCharset().newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE))\n    }\n    log.info('[画面テスト] jmeter.log の写しを作成しました: ' + out.getAbsolutePath())\n} catch (Exception e) {\n    log.warn('[画面テスト] jmeter.log の写しを作成できません: ' + e.getMessage())\n}\n",
-  "result_listener": "// ============================================================\n// [任意] 結果ログ出力（JSR223 Listener）\n//  画面操作（Transaction Controller）とリクエストの結果を 1 件 1 行（タブ区切り）で scrn_result.log に書きます。\n//  実行中もメモ帳などで開いて確認できます（1 行ごとに書き出します）。\n//  パラメータ欄: 結果フォルダ|RUN_ID|本文出力|最大文字数\n//   ・結果フォルダ: -JRESULT_DIR で変更（~/ は JMX のフォルダ）。RUN_ID ごとのフォルダに出力します\n//   ・本文出力  : none = 出力しない / error = 失敗時のみ / all = 全件（-JLOG_RESPONSE）\n//   ・最大文字数: リクエスト・レスポンス本文の最大文字数（-JLOG_MAX_CHARS）\n//  件数の集計（画面操作・リクエストの成功 / 失敗）は、テスト終了処理が jmeter.log と run_info.txt に書きます。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport groovy.transform.Field\nimport java.time.Instant\nimport java.time.ZoneId\nimport java.time.format.DateTimeFormatter\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport org.apache.jmeter.services.FileServer\n\n@Field static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern('yyyy-MM-dd HH:mm:ss.SSS').withZone(ZoneId.systemDefault())\n\ndef res = sampleResult\nif (res == null) {\n    return\n}\nString[] p = (Parameters ?: '').split('\\\\|', -1)\ndef at = { int i -> p.length > i ? p[i].trim() : '' }\nString runId = at(1)\nString mode = (at(2) ?: 'error').toLowerCase()\nint maxChars = at(3).isInteger() ? at(3).toInteger() : 1000\nString message = res.getResponseMessage() ?: ''\nboolean isTx = message.startsWith('Number of samples in transaction')\n// 途中で次の反復へ移った画面操作は、JMeter が最後のリクエストの成否だけを記録する。失敗したリクエストの件数が 1 以上なら失敗とする\nboolean ok = res.isSuccessful() && !(isTx && message =~ 'failing samples : [1-9]')\n\n// 件数の集計（テスト終了処理で出力）\ndef count = { String key -> ((AtomicLong) (props.get(key) ?: props.computeIfAbsent(key, { k -> new AtomicLong(0) } as Function))).incrementAndGet() }\nif (isTx) {\n    count('SCRN_TX_TOTAL')\n    if (!ok) {\n        count('SCRN_TX_NG')\n    }\n} else {\n    count('SCRN_RESULT_TOTAL')\n    count(ok ? 'SCRN_RESULT_OK' : 'SCRN_RESULT_NG')\n}\n\n// 出力ファイル（RUN_ID ごとに作成し、全スレッドで共有。GUI で続けて実行すると新しい RUN_ID のフォルダに切り替える）\ndef writer = null\nsynchronized (props) {\n    writer = props.get('SCRN_RESULT_LOG_WRITER')\n    if (writer == null || props.get('SCRN_RESULT_LOG_RUN') != runId) {\n        if (writer != null) {\n            try {\n                writer.close()\n            } catch (Exception ignored) {\n            }\n        }\n        String b = (at(0) ?: '~/results').replace('\\\\', '/')\n        File base = b.startsWith('~/') ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)\n        File dir = runId ? new File(base, runId) : base\n        dir.mkdirs()\n        File file = new File(dir, 'scrn_result.log')\n        boolean isNew = !file.exists() || file.length() == 0\n        writer = new PrintWriter(new OutputStreamWriter(new FileOutputStream(file, true), 'UTF-8'), true)\n        if (isNew) {\n            writer.println(['日時', '種別', '結果', 'ステータス', '応答時間ms', '受信バイト', 'ラベル', 'リクエスト', 'スレッド', 'メッセージ'].join('\\t'))\n        }\n        props.put('SCRN_RESULT_LOG_WRITER', writer)\n        props.put('SCRN_RESULT_LOG_RUN', runId)\n        log.info('[結果ログ] 出力先: ' + file.getAbsolutePath())\n    }\n}\n\n// 最大文字数で切り詰め、改行・タブを除く（長い本文を丸ごと置き換えないよう、先に切り詰める）\ndef oneLine = { String s, int limit ->\n    if (s == null) {\n        return ''\n    }\n    boolean cut = limit > 0 && s.length() > limit\n    String t = (cut ? s.substring(0, limit) : s).replace('\\r', '').replace('\\n', '\\\\n').replace('\\t', ' ')\n    return cut ? t + '...(全' + s.length() + '文字)' : t\n}\nString request = ''\nif (res instanceof org.apache.jmeter.protocol.http.sampler.HTTPSampleResult) {\n    request = (res.getHTTPMethod() ?: '') + ' ' + (res.getUrlAsString() ?: '')\n}\ndef failures = res.getAssertionResults().findAll { it.isFailure() || it.isError() }\nif (failures) {\n    message += ' / ' + failures.collect { it.getName() + ': ' + it.getFailureMessage() }.join(' / ')\n}\nString time = TIME_FORMAT.format(Instant.ofEpochMilli(res.getTimeStamp()))\ndef cols = [time, isTx ? '画面操作' : 'リクエスト', ok ? 'OK' : 'NG', res.getResponseCode(), String.valueOf(res.getTime()),\n            String.valueOf(res.getBytesAsLong()), res.getSampleLabel(), request, res.getThreadName(), oneLine(message, 500)]\nboolean withBody = !isTx && (mode == 'all' || (mode == 'error' && !ok))\nsynchronized (writer) {\n    writer.println(cols.collect { oneLine(String.valueOf(it), 0) }.join('\\t'))\n    if (withBody) {\n        writer.println('    >> リクエスト: ' + oneLine(res.getSamplerData(), maxChars))\n        writer.println('    << レスポンス: ' + oneLine(res.getResponseDataAsString(), maxChars))\n    }\n}\n",
-  "token_extract": "// ============================================================\n// トークン取得（JSR223 PostProcessor。スレッドグループ直下 = すべてのリクエストの直後に実行）\n//  画面（HTML）の応答から、CSRF トークン・ViewState などの hidden 項目（type が hidden または省略の input。同名は最後の値）と\n//  <meta name=\"...\" content=\"...\"> の値を取り出して変数に保存します。\n//  保存した値は「トークン送信」が次のフォーム送信（POST など）に自動で付けます\n//  （ブラウザがフォームの hidden 項目を一緒に送るのと同じ動きです）。\n//  パラメータ欄: 取り出す項目の名前（カンマ区切り。設定 token_names で変更できます）\n//  変数: SCRN_TOKEN_<名前> = 値（見つかった項目だけ更新し、見つからない画面では前の値のまま）\n//        CSRF_TOKEN = 設定順で最初に見つかった CSRF 系トークン（ViewState 系以外）の値。ヘッダ・送信データで参照できます\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport org.apache.jmeter.protocol.http.sampler.HTTPSampleResult\n\ndef res = prev\nif (!(res instanceof HTTPSampleResult)) {\n    return\n}\nString ct = (res.getContentType() ?: '').toLowerCase(Locale.ROOT)\nif (ct && !(ct.contains('html') || ct.contains('xml'))) {\n    return    // JSON・画像などは対象外\n}\nif (res.getResponseData().length > 20000000) {\n    return\n}\nList<String> names = (Parameters ?: '').split(',').collect { it.trim() }.findAll { it }\nif (names.isEmpty()) {\n    return\n}\nString body = res.getResponseDataAsString()\nif (!body || body.length() > 20000000 || !names.any { body.contains(it) }) {\n    return    // 項目の名前がどこにも出てこない画面は、HTML を解析しない（負荷をかける側の CPU を使わないため）\n}\nMap<String, String> found = [:]\ndef collectToken = { String name, String type, String value ->\n    String n = name?.trim()\n    if (n && names.contains(n) && value != null && (type == null || type.equalsIgnoreCase('hidden'))) {\n        found[n] = value\n    }\n}\n// Jsoup は属性値の文字参照を復元する。静的 import すると未同梱の環境ではコンパイルできない。\nClass jsoup = null\ntry {\n    jsoup = Class.forName('org.jsoup.Jsoup')\n} catch (ClassNotFoundException missing) {\n    // Jsoup がない場合だけ下の簡易解析を使う。\n}\nif (jsoup != null) {\n    for (def tag : jsoup.parse(body).select('input[name][value], meta[name][content]')) {\n        boolean input = tag.normalName() == 'input'\n        collectToken(tag.attr('name'), input && tag.hasAttr('type') ? tag.attr('type') : null,\n                tag.attr(input ? 'value' : 'content'))\n    }\n} else {\n    // HTML の文字参照（&amp; &quot; &#43; &#x2F; など）を文字に戻す\n    def unescape = { String s ->\n        if (s == null || s.indexOf('&') < 0) {\n            return s\n        }\n        def m = (s =~ /&(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);/)\n        StringBuffer sb = new StringBuffer()\n        while (m.find()) {\n            String e = m.group(1)\n            String r\n            if (e == 'amp') { r = '&' }\n            else if (e == 'lt') { r = '<' }\n            else if (e == 'gt') { r = '>' }\n            else if (e == 'quot') { r = '\"' }\n            else if (e == 'apos') { r = \"'\" }\n            else {\n                int code\n                try {\n                    code = (e.charAt(1) == ('x' as char) || e.charAt(1) == ('X' as char)) ? Integer.parseInt(e.substring(2), 16) : Integer.parseInt(e.substring(1))\n                    r = new String(Character.toChars(code))\n                } catch (IllegalArgumentException invalidReference) {\n                    r = m.group(0)\n                }\n            }\n            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(r))\n        }\n        m.appendTail(sb)\n        return sb.toString()\n    }\n    def attrRe = java.util.regex.Pattern.compile('([A-Za-z_:][-A-Za-z0-9_:.]*)\\\\s*=\\\\s*(?:\"([^\"]*)\"|\\'([^\\']*)\\'|([^\\\\s\"\\'>]+))')\n    def tagRe = java.util.regex.Pattern.compile('<(input|meta)\\\\b[^>]*>', java.util.regex.Pattern.CASE_INSENSITIVE)\n    def tags = tagRe.matcher(body)\n    while (tags.find()) {\n        String tag = tags.group(0)\n        String kind = tags.group(1).toLowerCase(Locale.ROOT)\n        Map<String, String> a = [:]\n        def m = attrRe.matcher(tag)\n        while (m.find()) {\n            String k = m.group(1).toLowerCase(Locale.ROOT)\n            if (!a.containsKey(k)) {\n                a[k] = unescape(m.group(2) != null ? m.group(2) : (m.group(3) != null ? m.group(3) : m.group(4)))\n            }\n        }\n        collectToken(a['name'], kind == 'input' ? a['type'] : null, kind == 'meta' ? a['content'] : a['value'])\n    }\n}\nif (found.isEmpty()) {\n    return\n}\nfound.each { k, v -> vars.put('SCRN_TOKEN_' + k, v) }\nvars.put('SCRN_TOKEN_PAGE', res.getSampleLabel())\nString csrf = names.find { found.containsKey(it) && !it.toLowerCase(Locale.ROOT).contains('viewstate') && it != '__EVENTVALIDATION' }\nif (csrf != null) {\n    vars.put('CSRF_TOKEN', found[csrf])\n}\n",
-  "token_inject": "// ============================================================\n// トークン送信（JSR223 PreProcessor。スレッドグループ直下 = すべてのリクエストの直前に実行）\n//  POST / PUT / PATCH / DELETE でフォームを送信する直前に、「トークン取得」が保存した\n//  CSRF トークン・ViewState などの値（変数 SCRN_TOKEN_<名前>）を送信データに追加します。\n//  ・送信データ（画面一覧の「送信データ」列）に同じ名前の項目がある場合は追加しません\n//    （例: _csrf=値 と書いた場合はその値を送ります）。\n//  ・JSON などの本文（送信形式 json / xml / raw）には追加しません（ヘッダの CSRF_TOKEN 変数を使います）。\n//  ・まだ画面からトークンを取り出していない場合は何もしません。\n//  パラメータ欄: 追加する項目の名前（カンマ区切り。設定 token_names で変更できます）\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase\nimport org.apache.jmeter.protocol.http.util.HTTPArgument\n\nif (!(sampler instanceof HTTPSamplerBase)) {\n    return    // 思考時間（Flow Control Action）などは対象外\n}\nString method = (sampler.getMethod() ?: '').toUpperCase(Locale.ROOT)\nif (!(method in ['POST', 'PUT', 'PATCH', 'DELETE'])) {\n    return\n}\nif (sampler.getPostBodyRaw()) {\n    return\n}\nList<String> names = (Parameters ?: '').split(',').collect { it.trim() }.findAll { it }\nif (names.isEmpty()) {\n    return\n}\nSet<String> existing = new HashSet<String>()\nsampler.getArguments().getArguments().each { prop ->\n    def arg = prop.getObjectValue()\n    if (arg instanceof org.apache.jmeter.config.Argument) {\n        existing.add(arg.getName())\n    }\n}\nList<String> added = []\nnames.each { n ->\n    String v = vars.get('SCRN_TOKEN_' + n)\n    if (v != null && !existing.contains(n)) {\n        HTTPArgument a = new HTTPArgument(n, v)\n        a.setAlwaysEncoded(true)\n        a.setUseEquals(true)\n        sampler.getArguments().addArgument(a)\n        added << n\n    }\n}\nif (added && log.isDebugEnabled()) {\n    log.debug('[トークン送信] ' + sampler.getName() + ': ' + added.join(', '))\n}\n",
-  "session_check": "// ============================================================\n// セッション切れ検出（JSR223 Assertion。スレッドグループ直下 = すべての画面のリクエストに適用）\n//  処理区分が「業務」の画面で、次のどちらかのときに「セッション切れ」とします。\n//   1. 応答の最終 URL（リダイレクト後）がログイン画面（パラメータの「ログイン画面のパス」または「正規表現」）\n//   2. 応答の本文に「セッション切れの文言」（設定 session_expired_texts）のどれかが含まれる\n//  セッション切れのときの動作（設定 session_expired_action）:\n//   next_iteration = 失敗として記録し、この反復の残りの画面を飛ばして次の反復へ\n//                    （初回のみログインの場合は、次の反復でログインし直す）\n//   fail           = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止\n//  パラメータ欄: 動作|ログイン画面のパス|ログイン画面の正規表現|対象外のラベルの先頭（カンマ区切り）|ログイン方式|セッション切れの文言（カンマ区切り。\\, は文字のカンマ）\n//   先頭 5 項目の中の \\ と | は、\\\\ と \\| と書きます（正規表現の | で項目がずれないように）。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport org.apache.jmeter.protocol.http.sampler.HTTPSampleResult\nimport org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\ndef res = SampleResult\nif (!(res instanceof HTTPSampleResult)) {\n    return\n}\n// 区切りの | で 6 項目に分ける。先頭 5 項目の \\\\ と \\| は文字の \\ と | に戻す（6 項目目の文言はそのまま）\nList<String> p = []\nString raw = Parameters ?: ''\nStringBuilder pc = new StringBuilder()\nint seps = 0\nfor (int i = 0; i < raw.length(); i++) {\n    char ch = raw.charAt(i)\n    if (seps < 5 && ch == ('\\\\' as char) && i + 1 < raw.length() && (raw.charAt(i + 1) == ('\\\\' as char) || raw.charAt(i + 1) == ('|' as char))) {\n        pc.append(raw.charAt(i + 1))\n        i++\n    } else if (seps < 5 && ch == ('|' as char)) {\n        p << pc.toString()\n        pc.setLength(0)\n        seps++\n    } else {\n        pc.append(ch)\n    }\n}\np << pc.toString()\ndef at = { int i -> p.size() > i ? p[i].trim() : '' }\nString action = at(0) ?: 'next_iteration'\nString loginPath = at(1)\nString loginRegex = at(2)\nString label = res.getSampleLabel() ?: ''\nfor (String s : at(3).split(',')) {\n    if (s && label.startsWith(s)) {\n        return    // ログイン・ログアウトの画面は対象外\n    }\n}\nString loginMode = at(4)\nList<String> texts = []\nStringBuilder cur = new StringBuilder()\nString src = at(5)\nfor (int i = 0; i < src.length(); i++) {\n    char ch = src.charAt(i)\n    if (ch == ('\\\\' as char) && i + 1 < src.length() && src.charAt(i + 1) == (',' as char)) {\n        cur.append(',')\n        i++\n    } else if (ch == (',' as char)) {\n        if (cur.toString().trim()) {\n            texts << cur.toString().trim()\n        }\n        cur.setLength(0)\n    } else {\n        cur.append(ch)\n    }\n}\nif (cur.toString().trim()) {\n    texts << cur.toString().trim()\n}\n\nString url = res.getUrlAsString() ?: ''\nString reason = null\nif (loginPath) {\n    try {\n        URL u = res.getURL()\n        // %XX は大文字・小文字の違いをなくすために戻し、;jsessionid=... などのパラメータは除いて比べる\n        def norm = { String s -> URLDecoder.decode(s.replace('+', '%2B'), 'ISO-8859-1') }\n        if (u != null) {\n            String path = u.getPath() ?: '/'\n            int semi = path.indexOf(';')\n            if (norm(path) == norm(loginPath) || (semi >= 0 && norm(path.substring(0, semi)) == norm(loginPath))) {\n                reason = 'ログイン画面に戻されました（' + url + '）'\n            }\n        }\n    } catch (Exception ignored) {\n    }\n}\nif (reason == null && loginRegex) {\n    try {\n        if (java.util.regex.Pattern.compile(loginRegex).matcher(url).find()) {\n            reason = 'ログイン画面に戻されました（' + url + '）'\n        }\n    } catch (Exception e) {\n        log.warn('[セッション切れ検出] ログイン画面の正規表現（設定 session_login_url）が正しくありません: ' + loginRegex)\n    }\n}\nif (reason == null && !texts.isEmpty()) {\n    String body = res.getResponseDataAsString() ?: ''\n    String hit = texts.find { body.contains(it) }\n    if (hit != null) {\n        reason = '「' + hit + '」を検出しました'\n    }\n}\nif (reason == null) {\n    return\n}\nvars.put('SCRN_LOGGED_IN', 'false')\nprops.computeIfAbsent('SCRN_SESSION_EXPIRED', { k -> new AtomicLong(0) } as Function).incrementAndGet()\nString where = label + '（スレッド ' + ctx.getThread().getThreadName() + '）'\nif (action == 'log') {\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason)\n    return\n}\nAssertionResult.setFailure(true)\nAssertionResult.setFailureMessage('セッション切れ: ' + reason)\nif (action == 'next_iteration') {\n    // 初回のみログイン（loginMode = once）は、SCRN_LOGGED_IN = false により次の反復でログインし直す\n    res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason + ' → 次の反復へ進みます')\n} else if (action == 'stop_thread') {\n    res.setStopThread(true)\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason + ' → スレッドを停止します')\n} else {\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason)\n}\n",
+  "result_listener": "// ============================================================\n// [任意] 結果ログ出力（JSR223 Listener）\n//  画面操作（Transaction Controller）とリクエストの結果を 1 件 1 行（タブ区切り）で scrn_result.log に書きます。\n//  実行中もメモ帳などで開いて確認できます（1 行ごとに書き出します）。\n//  パラメータ欄: 結果フォルダ|RUN_ID|本文出力|最大文字数\n//   ・結果フォルダ: -JRESULT_DIR で変更（~/ は JMX のフォルダ）。RUN_ID ごとのフォルダに出力します\n//   ・本文出力  : none = 出力しない / error = 失敗時のみ / all = 全件（-JLOG_RESPONSE）\n//   ・最大文字数: リクエスト・レスポンス本文の最大文字数（-JLOG_MAX_CHARS）\n//  件数の集計（画面操作・リクエストの成功 / 失敗）は、テスト終了処理が jmeter.log と run_info.txt に書きます。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport groovy.transform.Field\nimport java.time.Instant\nimport java.time.ZoneId\nimport java.time.format.DateTimeFormatter\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport java.util.regex.Pattern\nimport org.apache.jmeter.services.FileServer\n\n@Field static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern('yyyy-MM-dd HH:mm:ss.SSS').withZone(ZoneId.systemDefault())\n@Field static final Pattern FAILING_TX_RE = Pattern.compile('failing samples : [1-9]')\n\ndef res = sampleResult\nif (res == null) {\n    return\n}\nString[] p = (Parameters ?: '').split('\\\\|', -1)\ndef at = { int i -> p.length > i ? p[i].trim() : '' }\nString runId = at(1)\nString mode = (at(2) ?: 'error').toLowerCase()\nint maxChars = at(3).isInteger() ? at(3).toInteger() : 1000\nString message = res.getResponseMessage() ?: ''\nboolean isTx = message.startsWith('Number of samples in transaction')\n// 途中で次の反復へ移った画面操作は、JMeter が最後のリクエストの成否だけを記録する。失敗したリクエストの件数が 1 以上なら失敗とする\nboolean ok = res.isSuccessful() && !(isTx && FAILING_TX_RE.matcher(message).find())\n\n// 件数の集計（テスト終了処理で出力）\ndef count = { String key -> ((AtomicLong) (props.get(key) ?: props.computeIfAbsent(key, { k -> new AtomicLong(0) } as Function))).incrementAndGet() }\nif (isTx) {\n    count('SCRN_TX_TOTAL')\n    if (!ok) {\n        count('SCRN_TX_NG')\n    }\n} else {\n    count('SCRN_RESULT_TOTAL')\n    count(ok ? 'SCRN_RESULT_OK' : 'SCRN_RESULT_NG')\n}\n\n// 出力ファイル（RUN_ID ごとに作成し、全スレッドで共有。GUI で続けて実行すると新しい RUN_ID のフォルダに切り替える）\ndef writer = props.get('SCRN_RESULT_LOG_WRITER')\nif (writer == null || props.get('SCRN_RESULT_LOG_RUN') != runId) {\n    synchronized (props) {\n        writer = props.get('SCRN_RESULT_LOG_WRITER')\n        if (writer == null || props.get('SCRN_RESULT_LOG_RUN') != runId) {\n            if (writer != null) {\n                try {\n                    writer.close()\n                } catch (Exception ignored) {\n                }\n            }\n            String b = (at(0) ?: '~/results').replace('\\\\', '/')\n            File base = b.startsWith('~/') ? new File(FileServer.getFileServer().getBaseDir(), b.substring(2)) : new File(b)\n            File dir = runId ? new File(base, runId) : base\n            dir.mkdirs()\n            File file = new File(dir, 'scrn_result.log')\n            boolean isNew = !file.exists() || file.length() == 0\n            writer = new PrintWriter(new OutputStreamWriter(new FileOutputStream(file, true), 'UTF-8'), true)\n            if (isNew) {\n                writer.println(['日時', '種別', '結果', 'ステータス', '応答時間ms', '受信バイト', 'ラベル', 'リクエスト', 'スレッド', 'メッセージ'].join('\\t'))\n            }\n            props.put('SCRN_RESULT_LOG_WRITER', writer)\n            props.put('SCRN_RESULT_LOG_RUN', runId)\n            log.info('[結果ログ] 出力先: ' + file.getAbsolutePath())\n        }\n    }\n}\n\n// 最大文字数で切り詰め、改行・タブを除く（長い本文を丸ごと置き換えないよう、先に切り詰める）\ndef oneLine = { String s, int limit ->\n    if (s == null) {\n        return ''\n    }\n    boolean cut = limit > 0 && s.length() > limit\n    String t = (cut ? s.substring(0, limit) : s).replace('\\r', '').replace('\\n', '\\\\n').replace('\\t', ' ')\n    return cut ? t + '...(全' + s.length() + '文字)' : t\n}\nString request = ''\nif (res instanceof org.apache.jmeter.protocol.http.sampler.HTTPSampleResult) {\n    request = (res.getHTTPMethod() ?: '') + ' ' + (res.getUrlAsString() ?: '')\n}\ndef failures = res.getAssertionResults().findAll { it.isFailure() || it.isError() }\nif (failures) {\n    message += ' / ' + failures.collect { it.getName() + ': ' + it.getFailureMessage() }.join(' / ')\n}\nString time = TIME_FORMAT.format(Instant.ofEpochMilli(res.getTimeStamp()))\ndef cols = [time, isTx ? '画面操作' : 'リクエスト', ok ? 'OK' : 'NG', res.getResponseCode(), String.valueOf(res.getTime()),\n            String.valueOf(res.getBytesAsLong()), res.getSampleLabel(), request, res.getThreadName(), oneLine(message, 500)]\nboolean withBody = !isTx && (mode == 'all' || (mode == 'error' && !ok))\nsynchronized (writer) {\n    writer.println(cols.collect { oneLine(String.valueOf(it), 0) }.join('\\t'))\n    if (withBody) {\n        writer.println('    >> リクエスト: ' + oneLine(res.getSamplerData(), maxChars))\n        writer.println('    << レスポンス: ' + oneLine(res.getResponseDataAsString(), maxChars))\n    }\n}\n",
+  "token_extract": "// ============================================================\n// トークン取得（JSR223 PostProcessor。スレッドグループ直下 = すべてのリクエストの直後に実行）\n//  画面（HTML）の応答から、CSRF トークン・ViewState などの hidden 項目（type が hidden または省略の input。同名は最後の値）と\n//  <meta name=\"...\" content=\"...\"> の値を取り出して変数に保存します。\n//  保存した値は「トークン送信」が次のフォーム送信（POST など）に自動で付けます\n//  （ブラウザがフォームの hidden 項目を一緒に送るのと同じ動きです）。\n//  パラメータ欄: 取り出す項目の名前（カンマ区切り。設定 token_names で変更できます）\n//  変数: SCRN_TOKEN_<名前> = 値（見つかった項目だけ更新し、見つからない画面では前の値のまま）\n//        CSRF_TOKEN = 設定順で最初に見つかった CSRF 系トークン（ViewState 系以外）の値。ヘッダ・送信データで参照できます\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport groovy.transform.Field\nimport java.util.regex.Matcher\nimport java.util.regex.Pattern\nimport org.apache.jmeter.protocol.http.sampler.HTTPSampleResult\n\n@Field static final Class JSOUP_CLASS = { try { Class.forName('org.jsoup.Jsoup') } catch (ClassNotFoundException missing) { null } }()\n@Field static final Pattern ENTITY_RE = Pattern.compile('&(amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);')\n@Field static final Pattern ATTR_RE = Pattern.compile('([A-Za-z_:][-A-Za-z0-9_:.]*)\\\\s*=\\\\s*(?:\"([^\"]*)\"|\\'([^\\']*)\\'|([^\\\\s\"\\'>]+))')\n@Field static final Pattern TAG_RE = Pattern.compile('<(input|meta)\\\\b[^>]*>', Pattern.CASE_INSENSITIVE)\n\ndef res = prev\nif (!(res instanceof HTTPSampleResult)) {\n    return\n}\nString ct = (res.getContentType() ?: '').toLowerCase(Locale.ROOT)\nif (ct && !(ct.contains('html') || ct.contains('xml'))) {\n    return    // JSON・画像などは対象外\n}\nif (res.getResponseData().length > 20000000) {\n    return\n}\nList<String> names = (Parameters ?: '').split(',').collect { it.trim() }.findAll { it }\nif (names.isEmpty()) {\n    return\n}\nString body = res.getResponseDataAsString()\nif (!body || body.length() > 20000000 || !names.any { body.contains(it) }) {\n    return    // 項目の名前がどこにも出てこない画面は、HTML を解析しない（負荷をかける側の CPU を使わないため）\n}\nMap<String, String> found = [:]\ndef collectToken = { String name, String type, String value ->\n    String n = name?.trim()\n    if (n && names.contains(n) && value != null && (type == null || type.equalsIgnoreCase('hidden'))) {\n        found[n] = value\n    }\n}\n// Jsoup は属性値の文字参照を復元する。静的 import すると未同梱の環境ではコンパイルできない。\nif (JSOUP_CLASS != null) {\n    for (def tag : JSOUP_CLASS.parse(body).select('input[name][value], meta[name][content]')) {\n        boolean input = tag.normalName() == 'input'\n        collectToken(tag.attr('name'), input && tag.hasAttr('type') ? tag.attr('type') : null,\n                tag.attr(input ? 'value' : 'content'))\n    }\n} else {\n    // HTML の文字参照（&amp; &quot; &#43; &#x2F; など）を文字に戻す\n    def unescape = { String s ->\n        if (s == null || s.indexOf('&') < 0) {\n            return s\n        }\n        def m = ENTITY_RE.matcher(s)\n        StringBuffer sb = new StringBuffer()\n        while (m.find()) {\n            String e = m.group(1)\n            String r\n            if (e == 'amp') { r = '&' }\n            else if (e == 'lt') { r = '<' }\n            else if (e == 'gt') { r = '>' }\n            else if (e == 'quot') { r = '\"' }\n            else if (e == 'apos') { r = \"'\" }\n            else {\n                int code\n                try {\n                    code = (e.charAt(1) == ('x' as char) || e.charAt(1) == ('X' as char)) ? Integer.parseInt(e.substring(2), 16) : Integer.parseInt(e.substring(1))\n                    r = new String(Character.toChars(code))\n                } catch (IllegalArgumentException invalidReference) {\n                    r = m.group(0)\n                }\n            }\n            m.appendReplacement(sb, Matcher.quoteReplacement(r))\n        }\n        m.appendTail(sb)\n        return sb.toString()\n    }\n    def tags = TAG_RE.matcher(body)\n    while (tags.find()) {\n        String tag = tags.group(0)\n        String kind = tags.group(1).toLowerCase(Locale.ROOT)\n        Map<String, String> a = [:]\n        def m = ATTR_RE.matcher(tag)\n        while (m.find()) {\n            String k = m.group(1).toLowerCase(Locale.ROOT)\n            if (!a.containsKey(k)) {\n                a[k] = unescape(m.group(2) != null ? m.group(2) : (m.group(3) != null ? m.group(3) : m.group(4)))\n            }\n        }\n        collectToken(a['name'], kind == 'input' ? a['type'] : null, kind == 'meta' ? a['content'] : a['value'])\n    }\n}\nif (found.isEmpty()) {\n    return\n}\nfound.each { k, v -> vars.put('SCRN_TOKEN_' + k, v) }\nvars.put('SCRN_TOKEN_PAGE', res.getSampleLabel())\n// CSRF・トークン系の名前を優先して CSRF_TOKEN に設定（業務の hidden 項目を token_names に足しても上書きしない）\nString csrf = names.find { n ->\n    if (!found.containsKey(n)) { return false }\n    String ln = n.toLowerCase(Locale.ROOT)\n    return (ln.contains('csrf') || ln.contains('xsrf') || ln.contains('token') || ln.contains('nonce')) && !ln.contains('viewstate')\n}\nif (csrf == null) {\n    csrf = names.find { found.containsKey(it) && !it.toLowerCase(Locale.ROOT).contains('viewstate') && it != '__EVENTVALIDATION' }\n}\nif (csrf != null) {\n    vars.put('CSRF_TOKEN', found[csrf])\n}\n",
+  "token_inject": "// ============================================================\n// トークン送信（JSR223 PreProcessor。スレッドグループ直下 = すべてのリクエストの直前に実行）\n//  POST / PUT / PATCH / DELETE でフォームを送信する直前に、「トークン取得」が保存した\n//  CSRF トークン・ViewState などの値（変数 SCRN_TOKEN_<名前>）を送信データに追加します。\n//  ・送信データ（画面一覧の「送信データ」列）に同じ名前の項目がある場合は追加しません\n//    （例: _csrf=値 と書いた場合はその値を送ります）。\n//  ・JSON などの本文（送信形式 json / xml / raw）には追加しません（ヘッダの CSRF_TOKEN 変数を使います）。\n//  ・まだ画面からトークンを取り出していない場合は何もしません。\n//  パラメータ欄: 追加する項目の名前（カンマ区切り。設定 token_names で変更できます）\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase\nimport org.apache.jmeter.protocol.http.util.HTTPArgument\n\nif (!(sampler instanceof HTTPSamplerBase)) {\n    return    // 思考時間（Flow Control Action）などは対象外\n}\nString method = (sampler.getMethod() ?: '').toUpperCase(Locale.ROOT)\nif (!(method in ['POST', 'PUT', 'PATCH', 'DELETE'])) {\n    return\n}\nif (sampler.getPostBodyRaw()) {\n    return\n}\nif (sampler.getArguments().getArgumentCount() == 0 && !sampler.getDoMultipart()) {\n    def hm = sampler.getHeaderManager()\n    if (hm != null) {\n        for (int hi = 0; hi < hm.size(); hi++) {\n            def h = hm.get(hi)\n            String hn = (h?.getName() ?: '').toLowerCase(Locale.ROOT)\n            String hv = (h?.getValue() ?: '').toLowerCase(Locale.ROOT)\n            if ((hn == 'x-requested-with' && hv == 'xmlhttprequest') || (hn == 'content-type' && (hv.contains('json') || hv.contains('xml')))) {\n                return    // 空ボディの Ajax / JSON / XML リクエストにはフォーム引数を自動追加しない（CSRF はヘッダで送信）\n            }\n        }\n    }\n}\nList<String> names = (Parameters ?: '').split(',').collect { it.trim() }.findAll { it }\nif (names.isEmpty()) {\n    return\n}\nSet<String> existing = new HashSet<String>()\nsampler.getArguments().getArguments().each { prop ->\n    def arg = prop.getObjectValue()\n    if (arg instanceof org.apache.jmeter.config.Argument) {\n        existing.add(arg.getName())\n    }\n}\nboolean encodeArg = !sampler.getDoMultipart()\nList<String> added = []\nnames.each { n ->\n    String v = vars.get('SCRN_TOKEN_' + n)\n    if (v != null && !existing.contains(n)) {\n        HTTPArgument a = new HTTPArgument(n, v)\n        a.setAlwaysEncoded(encodeArg)\n        a.setUseEquals(true)\n        sampler.getArguments().addArgument(a)\n        added << n\n    }\n}\nif (added && log.isDebugEnabled()) {\n    log.debug('[トークン送信] ' + sampler.getName() + ': ' + added.join(', '))\n}\n",
+  "session_check": "// ============================================================\n// セッション切れ検出（JSR223 Assertion。スレッドグループ直下 = すべての画面のリクエストに適用）\n//  処理区分が「業務」の画面で、次のどちらかのときに「セッション切れ」とします。\n//   1. 応答の最終 URL（リダイレクト後）がログイン画面（パラメータの「ログイン画面のパス」または「正規表現」）\n//   2. 応答の本文に「セッション切れの文言」（設定 session_expired_texts）のどれかが含まれる\n//  セッション切れのときの動作（設定 session_expired_action）:\n//   next_iteration = 失敗として記録し、この反復の残りの画面を飛ばして次の反復へ\n//                    （初回のみログインの場合は、次の反復でログインし直す）\n//   fail           = 失敗として記録して続行 / log = jmeter.log に警告を書くだけ（成功のまま）/ stop_thread = 失敗にしてスレッドを停止\n//  パラメータ欄: 動作|ログイン画面のパス|ログイン画面の正規表現|対象外のラベルの先頭（カンマ区切り）|ログイン方式|セッション切れの文言（カンマ区切り。\\, は文字のカンマ）\n//   先頭 5 項目の中の \\ と | は、\\\\ と \\| と書きます（正規表現の | で項目がずれないように）。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport groovy.transform.Field\nimport java.util.concurrent.ConcurrentHashMap\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport java.util.regex.Pattern\nimport org.apache.jmeter.protocol.http.sampler.HTTPSampleResult\nimport org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\n@Field static final ConcurrentHashMap<String, Pattern> LOGIN_RE_CACHE = new ConcurrentHashMap<>()\n\ndef res = SampleResult\nif (!(res instanceof HTTPSampleResult)) {\n    return\n}\n// 区切りの | で 6 項目に分ける。先頭 5 項目の \\\\ と \\| は文字の \\ と | に戻す（6 項目目の文言はそのまま）\nList<String> p = []\nString raw = Parameters ?: ''\nStringBuilder pc = new StringBuilder()\nint seps = 0\nfor (int i = 0; i < raw.length(); i++) {\n    char ch = raw.charAt(i)\n    if (seps < 5 && ch == ('\\\\' as char) && i + 1 < raw.length() && (raw.charAt(i + 1) == ('\\\\' as char) || raw.charAt(i + 1) == ('|' as char))) {\n        pc.append(raw.charAt(i + 1))\n        i++\n    } else if (seps < 5 && ch == ('|' as char)) {\n        p << pc.toString()\n        pc.setLength(0)\n        seps++\n    } else {\n        pc.append(ch)\n    }\n}\np << pc.toString()\ndef at = { int i -> p.size() > i ? p[i].trim() : '' }\nString action = at(0) ?: 'next_iteration'\nString loginPath = at(1)\nString loginRegex = at(2)\nString label = res.getSampleLabel() ?: ''\nfor (String s : at(3).split(',')) {\n    if (s && label.startsWith(s)) {\n        return    // ログイン・ログアウトの画面は対象外\n    }\n}\n// 5 項目目は互換性維持のログイン方式（未使用）\nList<String> texts = []\nStringBuilder cur = new StringBuilder()\nString src = at(5)\nfor (int i = 0; i < src.length(); i++) {\n    char ch = src.charAt(i)\n    if (ch == ('\\\\' as char) && i + 1 < src.length() && src.charAt(i + 1) == (',' as char)) {\n        cur.append(',')\n        i++\n    } else if (ch == (',' as char)) {\n        if (cur.toString().trim()) {\n            texts << cur.toString().trim()\n        }\n        cur.setLength(0)\n    } else {\n        cur.append(ch)\n    }\n}\nif (cur.toString().trim()) {\n    texts << cur.toString().trim()\n}\n\nString url = res.getUrlAsString() ?: ''\nString reason = null\nif (loginPath) {\n    try {\n        URL u = res.getURL()\n        // %XX は大文字・小文字の違いをなくすために戻し、;jsessionid=... などのパラメータは除いて比べる\n        def norm = { String s -> URLDecoder.decode(s.replace('+', '%2B'), 'ISO-8859-1') }\n        if (u != null) {\n            String path = u.getPath() ?: '/'\n            int semi = path.indexOf(';')\n            if (norm(path) == norm(loginPath) || (semi >= 0 && norm(path.substring(0, semi)) == norm(loginPath))) {\n                reason = 'ログイン画面に戻されました（' + url + '）'\n            }\n        }\n    } catch (Exception ignored) {\n    }\n}\nif (reason == null && loginRegex) {\n    try {\n        Pattern compiled = LOGIN_RE_CACHE.computeIfAbsent(loginRegex, { k -> Pattern.compile(k) } as Function)\n        if (compiled.matcher(url).find()) {\n            reason = 'ログイン画面に戻されました（' + url + '）'\n        }\n    } catch (Exception e) {\n        log.warn('[セッション切れ検出] ログイン画面の正規表現（設定 session_login_url）が正しくありません: ' + loginRegex)\n    }\n}\nif (reason == null && !texts.isEmpty()) {\n    String body = res.getResponseDataAsString() ?: ''\n    String hit = texts.find { body.contains(it) }\n    if (hit != null) {\n        reason = '「' + hit + '」を検出しました'\n    }\n}\nif (reason == null) {\n    return\n}\nvars.put('SCRN_LOGGED_IN', 'false')\nprops.computeIfAbsent('SCRN_SESSION_EXPIRED', { k -> new AtomicLong(0) } as Function).incrementAndGet()\nString where = label + '（スレッド ' + ctx.getThread().getThreadName() + '）'\nif (action == 'log') {\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason)\n    return\n}\nAssertionResult.setFailure(true)\nAssertionResult.setFailureMessage('セッション切れ: ' + reason)\nif (action == 'next_iteration') {\n    // 初回のみログイン（loginMode = once）は、SCRN_LOGGED_IN = false により次の反復でログインし直す\n    res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason + ' → 次の反復へ進みます')\n} else if (action == 'stop_thread') {\n    res.setStopThread(true)\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason + ' → スレッドを停止します')\n} else {\n    log.warn('[セッション切れ検出] ' + where + ': ' + reason)\n}\n",
   "throughput_timer": "// ============================================================\n// [任意] スループット制御（JSR223 Timer。スレッドグループ直下 = すべてのリクエストの直前に実行）\n//  全スレッドの HTTP リクエストの合計が、1 分あたりの目標件数を超えないように、送信の間隔をそろえます。\n//  ・思考時間（Flow Control Action）とデバッグサンプラーは、件数に数えず待ち時間も入れません\n//    （Constant Throughput Timer はこれらも 1 件と数えるため、リクエストの件数が目標より少なくなります）。\n//  ・待った時間は応答時間に含みません。応答が遅い・スレッドが足りない場合は、目標の件数に届きません。\n//  パラメータ欄: 1 分あたりの目標件数（-JTHROUGHPUT で変更できます）\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase\n\nif (!(sampler instanceof HTTPSamplerBase)) {\n    return 0L\n}\nString target = (Parameters ?: '').trim()\ndouble perMinute = target.isNumber() ? target.toDouble() : 0d\nif (perMinute <= 0d) {\n    return 0L    // 目標の指定がない場合は待たない\n}\nlong interval = Math.round(60000000000d / perMinute)    // 1 件あたりの間隔（ナノ秒）\nlong now = System.nanoTime()\nAtomicLong next = (AtomicLong) props.get('SCRN_THROUGHPUT_NEXT')\nif (next == null) {\n    next = (AtomicLong) props.computeIfAbsent('SCRN_THROUGHPUT_NEXT', { k -> new AtomicLong(now) } as Function)\n}\n// 次に送ってよい時刻を 1 件分ずつ予約する（遅れた分はまとめて送らず、今の時刻から数え直す）\nlong slot\nwhile (true) {\n    long reserved = next.get()\n    slot = (reserved - now) > 0L ? reserved : now\n    if (next.compareAndSet(reserved, slot + interval)) {\n        break\n    }\n}\nreturn Math.round((slot - now) / 1000000d)\n",
   "login_judge": "// ============================================================\n// ログイン結果の判定（JSR223 Assertion。ログイン区間の各 HTTP リクエストの検証後に実行）\n//  ここまでの検証（期待ステータス・画面検証文字列・エラー検出文字列など）がすべて成功していれば\n//  ログイン成功とし、変数 SCRN_LOGGED_IN を true にします（初回のみログインの場合、次の反復からログインを飛ばします）。\n//  失敗している場合の動作（設定 login_failure_action）:\n//   next_iteration = この反復の業務の画面を飛ばして次の反復へ（次の反復でログインし直す）\n//   continue       = そのまま業務の画面へ進む / stop_thread = スレッドを停止\n//  ログイン後の画面にだけある文字列（例: <title>メニュー</title>・ログアウト）を、ログインの行の「画面検証文字列」に書いてください。\n//  パラメータ欄: ログイン失敗時の動作|区間内の位置|エラー時の動作\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.util.concurrent.atomic.AtomicLong\nimport java.util.function.Function\nimport org.apache.jmeter.threads.JMeterContext.TestLogicalAction\n\ndef res = SampleResult\nString[] p = (Parameters ?: '').split('\\\\|', -1)\nString action = (p.length > 0 && p[0].trim()) ? p[0].trim() : 'next_iteration'\n// スレッドごとに最初の失敗だけを保持。途中で反復が打ち切られた場合も次回に持ち越さない。\nString key = 'SCRN_LOGIN_FAILURE'\nif (p[1] == 'first' || p[1] == 'only') {\n    vars.remove(key)\n}\nif (!res.isSuccessful() && vars.get(key) == null) {\n    String why = res.getAssertionResults().findAll { it.isFailure() || it.isError() }.collect { it.getFailureMessage() }.join(' / ')\n    if (!why) {\n        why = 'HTTP ' + res.getResponseCode() + ' ' + (res.getResponseMessage() ?: '')\n    }\n    vars.put(key, res.getSampleLabel() + '（スレッド ' + ctx.getThread().getThreadName() + '）: ' + why)\n}\n// on_sample_error で区間の途中で止まる場合は、その失敗をここで数える。\nif (p[1] != 'last' && p[1] != 'only' && (res.isSuccessful() || p[2] == 'continue')) {\n    return\n}\nString failure = vars.get(key)\nvars.remove(key)\ndef count = { String name -> props.computeIfAbsent(name, { k -> new AtomicLong(0) } as Function).incrementAndGet() }\nif (failure == null) {\n    vars.put('SCRN_LOGGED_IN', 'true')\n    count('SCRN_LOGIN_OK')\n    return\n}\nvars.put('SCRN_LOGGED_IN', 'false')\ncount('SCRN_LOGIN_NG')\nif (action == 'next_iteration') {\n    res.setTestLogicalAction(TestLogicalAction.START_NEXT_ITERATION_OF_THREAD)\n    log.warn('[ログイン失敗] ' + failure + ' → 次の反復へ進みます')\n} else if (action == 'stop_thread') {\n    res.setStopThread(true)\n    log.warn('[ログイン失敗] ' + failure + ' → スレッドを停止します')\n} else {\n    log.warn('[ログイン失敗] ' + failure)\n}\n",
-  "var_add": "// ============================================================\n// [任意] 変数加算（JSR223 PostProcessor。画面一覧の「変数加算」列）\n//  変数の値に数値を加算し、別の変数（同じ変数でも可）に設定します。抽出の後、後処理スクリプトの前に実行されます。\n//  パラメータ欄: 加算後の変数=加算する変数+数値（引く場合は -数値）\n//   ・0 埋めの値は桁数を保ちます（00099 に +1 → 00100）。桁が足りない場合は桁を増やします（999 に +1 → 1000）\n//   ・数値を 0 埋めで書くと、その桁数にそろえます（7 に +001 → 008）\n//   ・値が整数でない場合（未設定・NOT_FOUND など）は NOT_FOUND を設定し、jmeter.log に警告を書きます\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\ndef rule = (Parameters ?: '') =~ /\\s*(\\w+)\\s*=\\s*(\\w+)\\s*([+-])\\s*([0-9]+)\\s*/\nif (!rule.matches()) {\n    log.warn('[変数加算] ' + prev.getSampleLabel() + ': パラメータ欄は「加算後の変数=加算する変数+数値」の形で書いてください: ' + Parameters)\n    return\n}\nString target = rule.group(1)\nString source = rule.group(2)\nboolean minus = rule.group(3) == '-'\nString number = rule.group(4)\n\nString text = vars.get(source)\ndef value = (text ?: '').trim() =~ /([+-]?)([0-9]+)/\nif (!value.matches()) {\n    String shown = text == null ? '未設定' : '「' + text.take(50).replaceAll(/\\s+/, ' ') + '」'\n    log.warn('[変数加算] ' + prev.getSampleLabel() + ': ' + source + ' の値が整数ではないため加算できません（' + shown + '）。' + target + ' は NOT_FOUND にします')\n    vars.put(target, 'NOT_FOUND')\n    return\n}\nBigInteger base = new BigInteger(value.group(2))\nBigInteger step = new BigInteger(number)\nBigInteger result = (value.group(1) == '-' ? base.negate() : base).add(minus ? step.negate() : step)\n\n// 0 埋めの桁数: 値と数値のうち、0 埋めで書かれているものの長いほう\nint width = 0\n[value.group(2), number].each { String s ->\n    if (s.length() > 1 && s.startsWith('0')) {\n        width = Math.max(width, s.length())\n    }\n}\nvars.put(target, (result.signum() < 0 ? '-' : '') + result.abs().toString().padLeft(width, '0'))\n",
+  "var_add": "// ============================================================\n// [任意] 変数加算（JSR223 PostProcessor。画面一覧の「変数加算」列）\n//  変数の値に数値を加算し、別の変数（同じ変数でも可）に設定します。抽出の後、後処理スクリプトの前に実行されます。\n//  パラメータ欄: 加算後の変数=加算する変数+数値（引く場合は -数値）\n//   ・0 埋めの値は桁数を保ちます（00099 に +1 → 00100）。桁が足りない場合は桁を増やします（999 に +1 → 1000）\n//   ・数値を 0 埋めで書くと、その桁数にそろえます（7 に +001 → 008）\n//   ・値が整数でない場合（未設定・NOT_FOUND など）は NOT_FOUND を設定し、jmeter.log に警告を書きます\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport groovy.transform.Field\nimport java.util.regex.Pattern\n\n@Field static final Pattern RULE_RE = Pattern.compile('\\\\s*(\\\\w+)\\\\s*=\\\\s*(\\\\w+)\\\\s*([+-])\\\\s*([0-9]+)\\\\s*')\n@Field static final Pattern VAL_RE = Pattern.compile('([+-]?)([0-9]+)')\n\ndef rule = RULE_RE.matcher(Parameters ?: '')\nif (!rule.matches()) {\n    log.warn('[変数加算] ' + prev.getSampleLabel() + ': パラメータ欄は「加算後の変数=加算する変数+数値」の形で書いてください: ' + Parameters)\n    return\n}\nString target = rule.group(1)\nString source = rule.group(2)\nboolean minus = rule.group(3) == '-'\nString number = rule.group(4)\n\nString text = vars.get(source)\ndef value = VAL_RE.matcher((text ?: '').trim())\nif (!value.matches()) {\n    String shown = text == null ? '未設定' : '「' + text.take(50).replaceAll(/\\s+/, ' ') + '」'\n    log.warn('[変数加算] ' + prev.getSampleLabel() + ': ' + source + ' の値が整数ではないため加算できません（' + shown + '）。' + target + ' は NOT_FOUND にします')\n    vars.put(target, 'NOT_FOUND')\n    return\n}\nBigInteger base = new BigInteger(value.group(2))\nBigInteger step = new BigInteger(number)\nBigInteger result = (value.group(1) == '-' ? base.negate() : base).add(minus ? step.negate() : step)\n\n// 0 埋めの桁数: 値と数値のうち、0 埋めで書かれているものの長いほう\nint width = 0\n[value.group(2), number].each { String s ->\n    if (s.length() > 1 && s.startsWith('0')) {\n        width = Math.max(width, s.length())\n    }\n}\nvars.put(target, (result.signum() < 0 ? '-' : '') + result.abs().toString().padLeft(width, '0'))\n",
   "common_pre": "// ============================================================\n// [任意] 共通前処理（JSR223 PreProcessor）\n//  画面操作のすべてのリクエストの直前に毎回実行されます。\n//  リクエストに使う値を準備する処理をここに書きます。\n//  sampler = これから送るリクエスト（思考時間の Flow Control Action でも実行されるため、型を確認してください）\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nimport java.time.ZonedDateTime\nimport java.time.format.DateTimeFormatter\n\nif (!(sampler instanceof org.apache.jmeter.protocol.http.sampler.HTTPSamplerBase)) {\n    return\n}\n// リクエストごとの一意な ID とタイムスタンプ → 変数 REQUEST_ID / TIMESTAMP / EPOCH_MS\nvars.put('REQUEST_ID', UUID.randomUUID().toString())\nvars.put('TIMESTAMP', ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME))\nvars.put('EPOCH_MS', String.valueOf(System.currentTimeMillis()))\n\n// 加工の例（必要に応じてコメントを外して使用）\n// vars.put('TODAY', new Date().format('yyyyMMdd'))\n",
   "common_post": "// ============================================================\n// [任意] 共通後処理（JSR223 PostProcessor）\n//  画面操作のすべてのリクエストの直後に毎回実行されます。\n//  応答から値を取り出し、次の画面で使う変数に設定する処理をここに書きます。\n//  prev = 直前のリクエストの結果（SampleResult）\n//  ※ 検証（Assertion）より前に実行されるため、prev.isSuccessful() は HTTP レベルの成否です。\n//  ※ JMeter の変数置換と衝突しないよう、このスクリプトでは「ドル記号+波括弧」を使いません。\n// ============================================================\nvars.put('LAST_STATUS', prev.getResponseCode())\nvars.put('LAST_ELAPSED_MS', String.valueOf(prev.getTime()))\nvars.put('LAST_URL', prev.getUrlAsString() ?: '')\n\n// 画面のタイトルを取り出す例（必要に応じてコメントを外して使用）\n// def m = (prev.getResponseDataAsString() ?: '') =~ /(?is)<title>(.*?)<\\/title>/\n// if (m.find()) {\n//     vars.put('LAST_TITLE', m.group(1).trim())\n// }\n"
  },
@@ -2456,14 +2589,8 @@ $script:SpecJson = @'
    "created": "ウォームアップのファイルを作成しました: @@FILES@@",
    "kept": "ウォームアップの対象は既にあるため作成しません（JMX の接続先から作り直す場合は、削除してから実行するか、generate に -Force を付けます）: @@FILES@@",
    "kept_old": "ウォームアップのスクリプトが、この版（@@VERSION@@）で生成する内容と違います（前の版で生成したもの、または編集したもの）: @@FILES@@。この版のスクリプトにする場合は、削除してから実行し直すか、generate に -Force を付けてください"
-  },
-  "bat": "@echo off\nrem ===========================================================================\nrem  warmup.bat - launcher for warmup.ps1 (Windows 11)\nrem  Warm-up before running JMeter: resolves each target host (and connects to\nrem  its TCP port, if one is given) with retries, then checks all targets once\nrem  more. Then, if requests.txt (or -RequestFile) is given, sends each HTTP\nrem  request in it once with curl.exe and checks that it returns status 200.\nrem  Exit code: 0 = all checks OK, 1 = a check failed, 2 = usage error.\nrem  Runs the PowerShell script with \"-ExecutionPolicy Bypass\" for this process\nrem  only, so it works even when running .ps1 files is restricted.\nrem  Usage: warmup.bat app.test.local api.test.local:8443\nrem         warmup.bat -TargetFile targets.txt -MaxAttempts 20\nrem         warmup.bat -RequestFile requests.txt -SkipCertificateCheck\nrem         warmup.bat -Help\nrem ===========================================================================\nsetlocal DisableDelayedExpansion\nset \"ERRORLEVEL=\"\nset \"WU_PS1=%~dp0warmup.ps1\"\nif not exist \"%WU_PS1%\" (\n  echo [ERROR] warmup.ps1 not found: \"%WU_PS1%\"\n  exit /b 2\n)\n:scan_args\nif \"%~1\"==\"\" goto scan_empty\nif /i \"%~1\"==\"-Help\" goto help\nif /i \"%~1\"==\"-h\" goto help\nif /i \"%~1\"==\"--help\" goto help\nif \"%~1\"==\"-?\" goto help\nif \"%~1\"==\"/?\" goto help\nshift\ngoto scan_args\n:scan_empty\nif [%1]==[] goto scan_done\nshift\ngoto scan_args\n:scan_done\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"%WU_PS1%\" %*\nexit /b %ERRORLEVEL%\n\n:help\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"Get-Help -Detailed -Name $env:WU_PS1\"\nexit /b 0\n",
-  "ps1": "<#\n.SYNOPSIS\n    Warm-up before running JMeter (Windows 11 / PowerShell 5.1 or later).\n\n.DESCRIPTION\n    Right after the PC is connected to the test LAN (static IP + DNS server set\n    by hand), the first name resolution is slow and JMeter fails with an\n    \"unknown host\" error. This script resolves every target host (and connects\n    to its TCP port, if one is given), retrying until it succeeds, then checks\n    all targets once more.\n\n    After that, it sends each HTTP request in the request file (requests.txt)\n    once with curl.exe and checks that the response status is 200. All requests\n    are sent, even if some of them (or the warm-up above) failed. The hosts of\n    the requests are warmed up as targets, too.\n\n    Exit code: 0 = every check is OK, 1 = a check failed, 2 = usage error\n    (bad option value, unreadable target or request file, curl.exe not found).\n\n    Name resolution uses System.Net.Dns, which goes through the Windows resolver\n    (hosts file + DNS client), the same path JMeter (Java) uses.\n\n    If running .ps1 files is restricted by the execution policy, run this\n    script with warmup.bat in the same folder (it starts this script with\n    \"-ExecutionPolicy Bypass\" for that process only).\n\n    NOTE: This file is intentionally ASCII only. Windows PowerShell 5.1 reads a\n    script without BOM as ANSI (CP932), so Japanese text could break it.\n\n.PARAMETER Target\n    Targets to warm up. Formats:\n      host                 name resolution only\n      host:port            name resolution + TCP connect\n      http[s]://host/...   name resolution + TCP connect (port 80/443 if omitted)\n\n.PARAMETER TargetFile\n    Text file with targets (one per line, '#' starts a comment).\n    Default: targets.txt next to this script, if no -Target is given.\n\n.PARAMETER RequestFile\n    Text file (UTF-8) with the HTTP requests to send after the warm-up.\n    Default: requests.txt next to this script, if it exists.\n    Format (see requests.sample.txt):\n      [GET|POST] URL       start of a request (GET if the method is omitted)\n      Name: value          request header\n      (blank line)\n      body                 request body (POST only, may span several lines)\n    A request ends at the next request line or at a line starting with \"###\".\n    Lines starting with '#' are comments.\n\n.PARAMETER MaxAttempts\n    Max attempts per target (default: 10).\n\n.PARAMETER IntervalSec\n    Wait between attempts in seconds (default: 3).\n\n.PARAMETER TimeoutSec\n    Timeout of a single check in seconds (default: 5).\n\n.PARAMETER HttpTimeoutSec\n    Timeout of a single HTTP request in seconds (default: 30).\n\n.PARAMETER SkipCertificateCheck\n    Do not verify the server certificate of HTTPS requests\n    (e.g. for a test server with a self-signed certificate).\n\n.PARAMETER NoFlushDns\n    Do not run \"ipconfig /flushdns\" before a retry.\n\n.EXAMPLE\n    .\\warmup.bat app.test.local db.test.local:5432\n\n.EXAMPLE\n    .\\warmup.bat -TargetFile .\\targets.txt -MaxAttempts 20\n\n.EXAMPLE\n    .\\warmup.bat -RequestFile .\\requests.txt -SkipCertificateCheck\n\n.EXAMPLE\n    powershell -NoProfile -ExecutionPolicy Bypass -File .\\warmup.ps1 -TargetFile .\\targets.txt\n#>\n[CmdletBinding()]\nparam(\n    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]\n    [string[]]$Target,\n    [string]$TargetFile,\n    [string]$RequestFile,\n    # The numeric options are bound as strings and checked below, so that a value\n    # that is not an integer (abc, 1.5) is a usage error (exit code 2), not a\n    # parameter binding error (exit code 1, which means \"a check failed\").\n    [string]$MaxAttempts = '10',\n    [string]$IntervalSec = '3',\n    [string]$TimeoutSec = '5',\n    [string]$HttpTimeoutSec = '30',\n    [switch]$SkipCertificateCheck,\n    [switch]$NoFlushDns\n)\n\n$ErrorActionPreference = 'Stop'\nif ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }\n\nfunction Exit-Usage([string]$Message) {\n    Write-Host \"ERROR: $Message\" -ForegroundColor Red\n    Write-Host \"Try 'warmup.bat -Help' (or 'Get-Help .\\warmup.ps1 -Detailed') for help.\"\n    exit 2\n}\n\n# Parses an integer option (decimal digits with an optional sign only) or exits with code 2.\nfunction ConvertTo-IntOption([string]$Name, [string]$Value, [int]$Min, [int]$Max) {\n    $n = 0\n    $ok = [int]::TryParse($Value, [System.Globalization.NumberStyles]::Integer,\n        [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)\n    if (-not $ok -or $n -lt $Min -or $n -gt $Max) { Exit-Usage ('-{0} must be an integer between {1} and {2}' -f $Name, $Min, $Max) }\n    return $n\n}\n\n# Replace the string parameters with untyped integer variables (a [string]\n# parameter keeps its type, so \"$TimeoutSec * 1000\" would repeat the text).\nforeach ($opt in @(@('MaxAttempts', 1, 1000), @('IntervalSec', 0, 3600), @('TimeoutSec', 1, 300), @('HttpTimeoutSec', 1, 3600))) {\n    $n = ConvertTo-IntOption $opt[0] ([string](Get-Variable -Name $opt[0] -ValueOnly)) $opt[1] $opt[2]\n    Remove-Variable -Name $opt[0] -Force\n    Set-Variable -Name $opt[0] -Value $n\n}\n\n# ---- Build the target list ---------------------------------------------------\n\n# Split \"host\", \"host:port\", \"[v6]:port\" or \"http(s)://host[:port]/path\".\nfunction ConvertTo-TargetInfo([string]$Raw) {\n    $rest = $Raw\n    $port = $null\n    if ($rest -match '^https://') { $port = 443; $rest = $rest.Substring(8) }\n    elseif ($rest -match '^http://') { $port = 80; $rest = $rest.Substring(7) }\n    $rest = ($rest -split '[/?#]', 2)[0]                    # drop path / query / fragment\n    $rest = $rest.Substring($rest.LastIndexOf('@') + 1)     # drop user:pass@\n\n    $hostName = $null\n    $portText = $null\n    if ($rest -match '^\\[([^\\]]+)\\](?::(\\d+))?$') {          # [IPv6]:port\n        $hostName = $Matches[1]; $portText = $Matches[2]\n    }\n    elseif ($rest -match '^([^:]+)(?::(\\d+))?$') {           # host:port\n        $hostName = $Matches[1]; $portText = $Matches[2]\n    }\n    elseif ($rest -match '^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$') { # bare IPv6\n        $hostName = $rest\n    }\n    else {\n        Exit-Usage \"invalid target: $Raw\"\n    }\n    if ($hostName.StartsWith('-')) {\n        Exit-Usage \"invalid target: $Raw\"\n    }\n    if ($portText) {\n        $parsedPort = 0\n        if (-not [int]::TryParse($portText, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {\n            Exit-Usage \"invalid port in target: $Raw\"\n        }\n        $port = $parsedPort\n    }\n    if ($null -ne $port -and ($port -lt 1 -or $port -gt 65535)) {\n        Exit-Usage \"invalid port in target: $Raw\"\n    }\n\n    $label = $hostName\n    if ($null -ne $port) {\n        if ($hostName.Contains(':')) { $label = \"[$hostName]:$port\" } else { $label = \"${hostName}:$port\" }\n    }\n    # LastDetail keeps the error of the last failed check (for the result).\n    return New-Object PSObject -Property @{ Host = $hostName; Port = $port; Label = $label; LastDetail = '' }\n}\n\n$rawTargets = New-Object System.Collections.Generic.List[string]\n\n# \"-File warmup.ps1 -Target a,b\" passes \"a,b\" as ONE string, so split non-URL tokens on commas.\nif ($Target) {\n    foreach ($item in $Target) {\n        foreach ($chunk in ($item -split '\\s+')) {\n            if (-not $chunk) { continue }\n            if ($chunk -match '^https?://') {\n                foreach ($word in ($chunk -split ',(?=https?://)')) {\n                    if ($word) { $rawTargets.Add($word) }\n                }\n            }\n            else {\n                foreach ($word in ($chunk -split ',')) {\n                    if ($word) { $rawTargets.Add($word) }\n                }\n            }\n        }\n    }\n}\n\nif ($rawTargets.Count -eq 0 -and -not $TargetFile) {\n    $defaultFile = Join-Path $PSScriptRoot 'targets.txt'\n    if (Test-Path -LiteralPath $defaultFile -PathType Leaf) { $TargetFile = $defaultFile }\n}\n\nif ($TargetFile) {\n    if (-not (Test-Path -LiteralPath $TargetFile -PathType Leaf)) {\n        Exit-Usage \"cannot read target file: $TargetFile\"\n    }\n    # Resolve the path first: .NET methods do not follow Set-Location.\n    $targetPath = (Resolve-Path -LiteralPath $TargetFile).ProviderPath\n    $targetText = [System.IO.File]::ReadAllText($targetPath, (New-Object System.Text.UTF8Encoding($false, $false)))\n    if ($targetText.Length -gt 0 -and $targetText[0] -eq [char]0xFEFF) { $targetText = $targetText.Substring(1) }\n    foreach ($line in ($targetText -split \"`r?`n\")) {\n        $line = $line -replace '#.*$', ''\n        foreach ($word in ($line -split '\\s+')) {\n            if ($word) { $rawTargets.Add($word) }\n        }\n    }\n}\n\n# ---- Read the HTTP requests --------------------------------------------------\n#\n# Format (see requests.sample.txt):\n#   [GET|POST] URL    start of a request (GET if the method is omitted)\n#   Name: value       request header\n#   (blank line)\n#   body              request body (POST only, may span several lines)\n# A request ends at the next request line or at a \"###\" line. '#' = comment.\n\n$requests = New-Object System.Collections.Generic.List[object]\n\nif (-not $RequestFile) {\n    $defaultFile = Join-Path $PSScriptRoot 'requests.txt'\n    if (Test-Path -LiteralPath $defaultFile -PathType Leaf) { $RequestFile = $defaultFile }\n}\n\nfunction Exit-RequestFileError([int]$LineNo, [string]$Message) {\n    $where = $RequestFile\n    if ($LineNo -gt 0) { $where = '{0} line {1}' -f $RequestFile, $LineNo }\n    Write-Host ('ERROR: {0}: {1}' -f $where, $Message) -ForegroundColor Red\n    Write-Host 'See requests.sample.txt for the format.'\n    exit 2\n}\n\n# \"[METHOD] http(s)://...\" starts a new request. Unsupported methods (PUT, ...)\n# are matched here too, so that they can be reported as errors.\n$RequestLinePattern = '^\\s*(?:(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\\s+)?(https?://\\S+)(?:\\s+HTTP/[\\d.]+)?\\s*$'\n$HeaderPattern = '^[A-Za-z0-9!#$%&*+.^_|~-]+:'\n\n# Finish the request being read and add it to $requests.\nfunction Add-Request($Current) {\n    if ($null -eq $Current) { return }\n    $lines = $Current.Body.ToArray()\n    $first = 0\n    $last = $lines.Count - 1\n    # Blank lines before and after the body are ignored.\n    while ($first -le $last -and $lines[$first].Trim() -eq '') { $first++ }\n    while ($last -ge $first -and $lines[$last].Trim() -eq '') { $last-- }\n    $body = ''\n    if ($first -le $last) { $body = $lines[$first..$last] -join \"`n\" }\n    $requests.Add((New-Object PSObject -Property @{\n        Method  = $Current.Method\n        Url     = $Current.Url\n        Headers = $Current.Headers.ToArray()\n        Body    = $body\n        Label   = '{0,-4} {1}' -f $Current.Method, $Current.Url\n    }))\n}\n\nfunction Read-RequestFile([string]$Path) {\n    # The body is sent as UTF-8, so the file must be UTF-8. (Get-Content of\n    # Windows PowerShell 5.1 would read a file without BOM as CP932.)\n    $bytes = [System.IO.File]::ReadAllBytes($Path)\n    try {\n        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes)\n    }\n    catch {\n        Exit-RequestFileError 0 'the file is not UTF-8 text. Save it in UTF-8.'\n    }\n    $text = $text.TrimStart([char]0xFEFF)       # BOM\n\n    $current = $null\n    $state = 'none'\n    $lines = $text -split '\\r?\\n'\n    for ($i = 0; $i -lt $lines.Count; $i++) {\n        $line = $lines[$i]\n        $lineNo = $i + 1\n        if ($line -match '^\\s*###') {           # separator\n            Add-Request $current\n            $current = $null\n            $state = 'none'\n            continue\n        }\n        if ($line -match '^\\s*#') { continue }  # comment\n        if ($line -match $RequestLinePattern) { # start of a new request\n            $method = 'GET'\n            if ($Matches[1]) { $method = $Matches[1].ToUpperInvariant() }\n            $url = $Matches[2]\n            $schemeEnd = $url.IndexOf('://')                # \"HTTPS://...\" is accepted, too\n            $url = $url.Substring(0, $schemeEnd).ToLowerInvariant() + $url.Substring($schemeEnd)\n            if ($method -ne 'GET' -and $method -ne 'POST') {\n                Exit-RequestFileError $lineNo (\"unsupported method '{0}' (use GET or POST)\" -f $method)\n            }\n            Add-Request $current\n            $current = @{\n                Method  = $method\n                Url     = $url\n                Headers = (New-Object System.Collections.Generic.List[string])\n                Body    = (New-Object System.Collections.Generic.List[string])\n            }\n            $state = 'headers'\n            continue\n        }\n        $trimmed = $line.Trim()\n        if ($state -eq 'none') {\n            if ($trimmed -eq '') { continue }\n            Exit-RequestFileError $lineNo (\"expected a request line like 'GET https://host/path': {0}\" -f $trimmed)\n        }\n        elseif ($state -eq 'headers') {         # headers, up to a blank line\n            if ($trimmed -eq '') {\n                $state = 'body'\n                continue\n            }\n            if ($trimmed -notmatch $HeaderPattern) {\n                Exit-RequestFileError $lineNo (\"invalid header (write 'Name: value'; put a blank line before the body): {0}\" -f $trimmed)\n            }\n            $current.Headers.Add($trimmed)\n        }\n        else {                                  # body, after the blank line\n            if ($current.Method -eq 'GET') {\n                if ($trimmed -eq '') { continue }\n                Exit-RequestFileError $lineNo (\"a GET request cannot have a body (use POST): {0}\" -f $trimmed)\n            }\n            $current.Body.Add($line)\n        }\n    }\n    Add-Request $current\n}\n\nif ($RequestFile) {\n    if (-not (Test-Path -LiteralPath $RequestFile -PathType Leaf)) {\n        Exit-Usage \"cannot read request file: $RequestFile\"\n    }\n    # Resolve the path first: .NET methods do not follow Set-Location.\n    Read-RequestFile (Resolve-Path -LiteralPath $RequestFile).ProviderPath\n}\n\n# ---- Split the targets ---------------------------------------------------------\n\n$targets = New-Object System.Collections.Generic.List[object]\n$seen = @{}\nfunction Add-Target([string]$Raw) {\n    $info = ConvertTo-TargetInfo $Raw\n    if (-not $seen.ContainsKey($info.Label)) {      # ignore duplicates\n        $seen[$info.Label] = $true\n        $targets.Add($info)\n    }\n}\nforeach ($raw in $rawTargets) { Add-Target $raw }\n# The hosts of the HTTP requests are warmed up, too.\nforeach ($request in $requests) { Add-Target $request.Url }\n\nif ($targets.Count -eq 0) { Exit-Usage 'no targets given' }\n\n# Call curl.exe explicitly: in Windows PowerShell, \"curl\" is an alias of\n# Invoke-WebRequest. (curl.exe comes with Windows 10 1803 or later.)\n$CurlPath = $null\nif ($requests.Count -gt 0) {\n    $curlCommand = Get-Command -Name 'curl.exe', 'curl' -CommandType Application -ErrorAction SilentlyContinue |\n        Select-Object -First 1\n    if (-not $curlCommand) { Exit-Usage \"curl.exe is required for the HTTP requests in $RequestFile\" }\n    $CurlPath = $curlCommand.Path\n}\n\n# ---- Checks ------------------------------------------------------------------\n\nfunction New-CheckResult([bool]$Ok, [string]$Detail, [string]$Excerpt = '') {\n    return New-Object PSObject -Property @{ Ok = $Ok; Detail = $Detail; Excerpt = $Excerpt }\n}\n\n# Check one target: resolve the name, then connect to the port (if any).\nfunction Test-Target($Info) {\n    $timeoutMs = $TimeoutSec * 1000\n    $sw = [System.Diagnostics.Stopwatch]::StartNew()\n\n    $addresses = @()\n    try {\n        $task = [System.Net.Dns]::GetHostAddressesAsync($Info.Host)\n        if (-not $task.Wait($timeoutMs)) {\n            return New-CheckResult $false \"DNS timeout (${TimeoutSec}s)\"\n        }\n        $addresses = @($task.Result)\n    }\n    catch {\n        $message = $_.Exception.GetBaseException().Message\n        return New-CheckResult $false (\"DNS: {0} ({1} ms)\" -f $message, $sw.ElapsedMilliseconds)\n    }\n    if ($addresses.Count -eq 0) {\n        return New-CheckResult $false (\"DNS: no address returned ({0} ms)\" -f $sw.ElapsedMilliseconds)\n    }\n    $detail = \"DNS {0} ({1} ms)\" -f (($addresses | ForEach-Object { $_.ToString() }) -join ','), $sw.ElapsedMilliseconds\n\n    if ($null -eq $Info.Port) { return New-CheckResult $true $detail }\n\n    # Try IPv4 addresses first, like Java does by default.\n    $ordered = @($addresses | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }) +\n               @($addresses | Where-Object { $_.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork })\n    $sw.Restart()\n    $lastError = 'connect failed'\n    foreach ($address in $ordered) {\n        $client = New-Object System.Net.Sockets.TcpClient($address.AddressFamily)\n        try {\n            $task = $client.ConnectAsync($address, [int]$Info.Port)\n            if ($task.Wait($timeoutMs)) {\n                return New-CheckResult $true (\"{0}, TCP {1} connected ({2} ms)\" -f $detail, $Info.Port, $sw.ElapsedMilliseconds)\n            }\n            $lastError = \"timeout (${TimeoutSec}s)\"\n        }\n        catch {\n            $lastError = $_.Exception.GetBaseException().Message\n        }\n        finally {\n            $client.Close()\n        }\n    }\n    return New-CheckResult $false (\"{0}, TCP {1} {2}\" -f $detail, $Info.Port, $lastError)\n}\n\n# Windows caches failed lookups for a while; clear the cache so that a retry\n# really asks the DNS server again. (Does not require administrator rights.)\nfunction Clear-DnsCache {\n    if ($NoFlushDns -or $env:OS -ne 'Windows_NT') { return }\n    try { & ipconfig.exe /flushdns | Out-Null } catch { }\n}\n\n$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)\n\n# Reason phrases of HTTP status codes (for the messages).\n$HttpReasons = @{\n    201 = 'Created'; 202 = 'Accepted'; 204 = 'No Content'\n    301 = 'Moved Permanently'; 302 = 'Found'; 303 = 'See Other'; 304 = 'Not Modified'\n    307 = 'Temporary Redirect'; 308 = 'Permanent Redirect'\n    400 = 'Bad Request'; 401 = 'Unauthorized'; 403 = 'Forbidden'; 404 = 'Not Found'\n    405 = 'Method Not Allowed'; 408 = 'Request Timeout'; 409 = 'Conflict'\n    413 = 'Content Too Large'; 415 = 'Unsupported Media Type'; 422 = 'Unprocessable Content'\n    429 = 'Too Many Requests'; 500 = 'Internal Server Error'; 501 = 'Not Implemented'\n    502 = 'Bad Gateway'; 503 = 'Service Unavailable'; 504 = 'Gateway Timeout'\n}\n\n# Quote a value for a curl config file (\"curl.exe -K FILE\").\nfunction ConvertTo-CurlConfigString([string]$Value) {\n    return '\"' + ($Value -replace '\\\\', '\\\\' -replace '\"', '\\\"') + '\"'\n}\n\n# The ANSI code page of Windows (CP932 on Japanese Windows).\nfunction Get-AnsiEncoding {\n    try { return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }\n    catch { return [System.Text.Encoding]::Default }\n}\n\n# Read an error message file of curl.exe. It is UTF-8 or ANSI text, depending\n# on how curl.exe was built (Windows error messages can be in Japanese).\nfunction Read-CurlMessage([string]$Path) {\n    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }\n    $bytes = [System.IO.File]::ReadAllBytes($Path)\n    try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes) }\n    catch { return (Get-AnsiEncoding).GetString($bytes) }\n}\n\n# The beginning of the response body as one line (for a failed request).\nfunction Get-ResponseExcerpt([string]$Path) {\n    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }\n    $buffer = New-Object byte[] 2000\n    $stream = [System.IO.File]::OpenRead($Path)\n    try { $count = $stream.Read($buffer, 0, $buffer.Length) }\n    finally { $stream.Dispose() }\n    $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $count)\n    $text = ($text -replace '[\\x00-\\x1F\\x7F\\uFEFF]', ' ' -replace '\\s+', ' ').TrimEnd([char]0xFFFD).Trim()\n    if ($text.Length -gt 120) { $text = $text.Substring(0, 120) + '...' }\n    return $text\n}\n\n# Send one HTTP request with curl.exe. Ok is $true when the status is 200.\n# The URL and the headers are passed in a curl config file, not as arguments,\n# so that double quotes in them reach the server exactly as written (Windows\n# PowerShell 5.1 drops them from the arguments of a native command). The body\n# is passed in a file for the same reason.\nfunction Invoke-HttpCheck($Request) {\n    $configFile = Join-Path $WorkDir 'curl.cfg'\n    $bodyFile = Join-Path $WorkDir 'body.bin'\n    $responseFile = Join-Path $WorkDir 'response.bin'\n    $stderrFile = Join-Path $WorkDir 'stderr.txt'\n    foreach ($file in $responseFile, $stderrFile) {\n        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }\n    }\n\n    $config = New-Object System.Collections.Generic.List[string]\n    $config.Add('silent')\n    $config.Add('show-error')\n    $config.Add('max-time = ' + $HttpTimeoutSec)\n    $config.Add('write-out = \"%{http_code}|%{time_total}|%{redirect_url}\"')\n    if ($SkipCertificateCheck) { $config.Add('insecure') }\n    # Skip the certificate revocation check (Schannel): a test LAN usually\n    # cannot reach the CRL servers. Java (JMeter) does not check it either.\n    if ($env:OS -eq 'Windows_NT') { $config.Add('ssl-no-revoke') }\n    $config.Add('url = ' + (ConvertTo-CurlConfigString $Request.Url))\n    foreach ($header in $Request.Headers) {\n        $config.Add('header = ' + (ConvertTo-CurlConfigString $header))\n    }\n    [System.IO.File]::WriteAllText($configFile, ($config.ToArray() -join \"`n\") + \"`n\", $Utf8NoBom)\n\n    # File paths are passed as arguments, not in the config file, so that a\n    # TEMP path with a Japanese user name works with any build of curl.exe.\n    # -q must come first to ignore user curl settings (redirects, retries, etc.).\n    $curlArgs = @('-q', '--globoff', '--stderr', $stderrFile, '-K', $configFile, '-o', $responseFile)\n    if ($Request.Method -eq 'POST') {\n        [System.IO.File]::WriteAllText($bodyFile, $Request.Body, $Utf8NoBom)\n        $curlArgs += @('--data-binary', ('@' + $bodyFile))\n    }\n    $writeOut = & $CurlPath @curlArgs\n    $exitCode = $LASTEXITCODE\n\n    $code = '000'\n    $seconds = ''\n    $location = ''\n    if ((@($writeOut) -join '') -match '^(\\d{3})\\|([^|]*)\\|(.*)$') {\n        $code = $Matches[1]\n        $seconds = $Matches[2]\n        $location = $Matches[3]\n    }\n    $elapsed = ''\n    if ($seconds -match '^(\\d+)[.,](\\d{3})') {\n        $elapsed = ' ({0} ms)' -f ([int]$Matches[1] * 1000 + [int]$Matches[2])\n    }\n\n    if ($exitCode -ne 0) {\n        # No HTTP response: name resolution, connection, timeout, TLS error, ...\n        $lines = @((Read-CurlMessage $stderrFile) -split '\\r?\\n' | Where-Object { $_.Trim() -ne '' })\n        $errorLines = @($lines | Where-Object { $_ -match '^curl: \\(' })\n        if ($errorLines.Count -gt 0) { $message = $errorLines[-1].Trim() }\n        elseif ($lines.Count -gt 0) { $message = ($lines -join ' ').Trim() }\n        else { $message = 'curl.exe exit code {0}' -f $exitCode }\n        if (($exitCode -eq 51 -or $exitCode -eq 60) -and -not $SkipCertificateCheck) {\n            $message += ' (to skip the certificate check, run with -SkipCertificateCheck)'\n        }\n        return New-CheckResult $false $message\n    }\n    if ($code -eq '200') { return New-CheckResult $true ('HTTP 200' + $elapsed) }\n    if ($code -eq '000') { return New-CheckResult $false 'no HTTP response' }\n\n    $detail = 'HTTP ' + $code\n    $reason = $HttpReasons[[int]$code]\n    if ($reason) { $detail += ' ' + $reason }\n    $detail += ', expected 200' + $elapsed\n    if ($location) { $detail += ', Location: ' + $location }\n    return New-CheckResult $false $detail (Get-ResponseExcerpt $responseFile)\n}\n\nWrite-Host (\"=== JMeter warm-up: {0} target(s), max {1} attempts, interval {2}s, timeout {3}s ===\" -f `\n    $targets.Count, $MaxAttempts, $IntervalSec, $TimeoutSec)\nif (Get-Command Get-DnsClientServerAddress -ErrorAction SilentlyContinue) {\n    try {\n        Get-DnsClientServerAddress -AddressFamily IPv4 |\n            Where-Object { $_.ServerAddresses } |\n            ForEach-Object { Write-Host (\"DNS servers: {0} [{1}]\" -f ($_.ServerAddresses -join ', '), $_.InterfaceAlias) }\n    }\n    catch { }\n}\n\n# Retry only the targets that have not succeeded yet, until all of them are OK\n# or MaxAttempts is reached.\n# NOTE: do not write \"@($targets)\" here. Windows PowerShell 5.1 fails with\n# \"Argument types do not match\" when @() is applied to a generic List.\n$pending = $targets.ToArray()\n$attempt = 1\nwhile ($true) {\n    $failed = @()\n    foreach ($info in $pending) {\n        $result = Test-Target $info\n        if ($result.Ok) {\n            Write-Host (\"[ OK ] {0,-30} {1} (attempt {2})\" -f $info.Label, $result.Detail, $attempt) -ForegroundColor Green\n        }\n        else {\n            Write-Host (\"[FAIL] {0,-30} {1} (attempt {2}/{3})\" -f $info.Label, $result.Detail, $attempt, $MaxAttempts) -ForegroundColor Yellow\n            $info.LastDetail = $result.Detail\n            $failed += $info\n        }\n    }\n    $pending = $failed\n    if ($pending.Count -eq 0 -or $attempt -ge $MaxAttempts) { break }\n    $attempt++\n    Write-Host (\"  ... {0} target(s) not ready, retrying in {1}s\" -f $pending.Count, $IntervalSec)\n    Start-Sleep -Seconds $IntervalSec\n    Clear-DnsCache\n}\n\n# Final verification: check every target once more in the warmed-up state.\n$ng = @()\nif ($pending.Count -eq 0) {\n    Write-Host '--- verify ---'\n    foreach ($info in $targets) {\n        $result = Test-Target $info\n        if ($result.Ok) {\n            Write-Host (\"[ OK ] {0,-30} {1}\" -f $info.Label, $result.Detail) -ForegroundColor Green\n        }\n        else {\n            Write-Host (\"[FAIL] {0,-30} {1}\" -f $info.Label, $result.Detail) -ForegroundColor Red\n            $info.LastDetail = $result.Detail\n            $ng += $info\n        }\n    }\n}\nelse {\n    $ng = $pending\n}\n\n# HTTP check: send every request once, even if some of them (or the warm-up\n# above) failed.\n$httpNg = New-Object System.Collections.Generic.List[object]\nif ($requests.Count -gt 0) {\n    $width = 30                                 # column width (max 60)\n    foreach ($request in $requests) {\n        if ($request.Label.Length -gt $width) { $width = $request.Label.Length }\n    }\n    if ($width -gt 60) { $width = 60 }\n\n    Write-Host (\"--- HTTP check: {0} request(s), timeout {1}s ---\" -f $requests.Count, $HttpTimeoutSec)\n    $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('warmup-' + [System.IO.Path]::GetRandomFileName())\n    [System.IO.Directory]::CreateDirectory($WorkDir) | Out-Null\n    try {\n        foreach ($request in $requests) {\n            $result = Invoke-HttpCheck $request\n            $line = '{0} {1}' -f $request.Label.PadRight($width), $result.Detail\n            if ($result.Ok) {\n                Write-Host ('[ OK ] ' + $line) -ForegroundColor Green\n            }\n            else {\n                Write-Host ('[FAIL] ' + $line) -ForegroundColor Red\n                if ($result.Excerpt) { Write-Host ('       response: ' + $result.Excerpt) }\n                $httpNg.Add((New-Object PSObject -Property @{\n                    Label  = '{0} {1}' -f $request.Method, $request.Url\n                    Detail = $result.Detail\n                }))\n            }\n        }\n    }\n    finally {\n        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue\n    }\n}\n\nif ($ng.Count -eq 0 -and $httpNg.Count -eq 0) {\n    $summary = 'all {0} target(s) are ready' -f $targets.Count\n    if ($requests.Count -gt 0) { $summary += ', all {0} HTTP request(s) returned 200' -f $requests.Count }\n    Write-Host (\"=== RESULT: OK - {0}. You can start JMeter. ===\" -f $summary) -ForegroundColor Green\n    exit 0\n}\n\n$parts = @()\nif ($ng.Count -gt 0) { $parts += '{0} of {1} target(s)' -f $ng.Count, $targets.Count }\nif ($httpNg.Count -gt 0) { $parts += '{0} of {1} HTTP request(s)' -f $httpNg.Count, $requests.Count }\nWrite-Host (\"=== RESULT: NG - {0} failed: ===\" -f ($parts -join ' and ')) -ForegroundColor Red\nforeach ($info in $ng) { Write-Host (\"  - {0}: {1}\" -f $info.Label, $info.LastDetail) -ForegroundColor Red }\nforeach ($item in $httpNg) { Write-Host (\"  - {0}: {1}\" -f $item.Label, $item.Detail) -ForegroundColor Red }\nif ($ng.Count -gt 0) {\n    Write-Host 'Check the LAN cable / IP address / DNS server settings, then run again.'\n}\nif ($httpNg.Count -gt 0) {\n    Write-Host (\"Check the server status and the HTTP requests in {0}, then run again.\" -f $RequestFile)\n}\nexit 1\n"
+  }
  },
- "manual_md": "# JMeter 画面テスト 利用方法\n\n> 対象: Apache JMeter 5.6.3 ／ Windows 11（Windows PowerShell 5.1）／ ツール: jmeter_scrn_tool v@@VERSION@@（@@DATE@@ 出力）\n\n本書は、Web アプリケーションの画面での操作（画面の表示・ボタンの押下・入力項目の送信）を Excel（scrn_definition.xlsx）または CSV に記入して、JMeter の画面テスト用のテスト計画ファイル（JMX）を自動生成し、JMeter の GUI で実行・監視・停止して、結果を Excel レポートにするまでの手順をまとめたものです。\n\n## 1.概要\n<!-- summary: ツールでできること・ファイル構成・作業の流れ・画面操作とリクエストの考え方 -->\n\n### このツールでできること\n- 画面での操作を 1 行 = 1 リクエストで記入した Excel（scrn_definition.xlsx）または CSV から、JMeter 5.6.3 の GUI で実行する画面テストの JMX を生成します。\n- 画面ID・画面名・操作が同じ行を 1 つの「画面操作」（JMeter の Transaction Controller）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript の取得・Ajax を含む）を計測します。\n- 画面テストに必要な要素（セッションを保つクッキー管理・CSRF トークンや ViewState の自動引継ぎ・セッション切れの検出・ログインの制御・思考時間・埋め込みリソースの取得・キャッシュ・画面の検証・結果の出力など）を、scrn_definition.xlsx の「差し込み要素」シートで、区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を指定して付け外しできます。\n- 生成した JMX は JMeter の GUI で開き、ツールバーの「開始」ボタンで実行します。実行中は GUI の集計レポート・統計レポート・応答時間グラフ・結果ツリーで監視し、ループ回数が無限（-1）の場合は GUI の「停止」「シャットダウン」ボタンで止めます。\n- JMX と一緒に、GUI で開くためのバッチ（JMX名_gui.bat）と、その JMX の GUI での実行手順（JMX名_gui_guide.txt）を出力します。\n- 実行の結果（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し）は、開始ボタンを押すたびに「results\\JMX名_日時」のフォルダにまとめて出力されます。\n- 結果から、画面テストの Excel レポート（総合判定・問題点と推奨対応・画面別統計・リクエスト別統計・埋め込みリソース・時系列・エラー分析など）を作成できます（jmeter_report.bat。「12.結果確認」参照）。\n- 本書と Excel の入力テンプレートは、まったく同じ内容の Base64 文字列（xlsx名_base64.txt）でも出力します。Base64 から xlsx に戻すスクリプト（jmeter_base64_decode.bat）を同梱しています（「16.Base64からの復元」参照）。\n- スクリプトはすべて Windows 11 の Windows PowerShell 5.1 で動作します（PowerShell 7 でも動作します）。Excel・追加モジュールは不要です。\n\n### ファイル構成\n<!-- cols: 40,78 -->\n| パス | 内容 |\n|---|---|\n| jmeter_scrn_tool.ps1 | 画面テスト用 JMX の生成ツール（Windows PowerShell 5.1 / PowerShell 7） |\n| jmeter_scrn_tool.bat | jmeter_scrn_tool.ps1 の起動ファイル（実行ポリシーを一時的に回避して .ps1 を起動） |\n| jmeter_report.ps1 / jmeter_report.bat | 実行結果から画面テストの Excel レポートを作成するスクリプト / 起動ファイル |\n| jmeter_csv_editor.ps1 / jmeter_csv_editor.bat | テストデータの CSV（data\\users.csv など）を、JMeter が読める形かを確かめながら編集するツール / 起動ファイル |\n| jmeter_base64_decode.ps1 / jmeter_base64_decode.bat | xlsx名_base64.txt（Base64 文字列）から xlsx を復元するスクリプト / 起動ファイル |\n| input/scrn_definition.xlsx | 入力テンプレート（Excel）：「画面一覧」「ロジックコントローラ」「設定」「差し込み要素」「記入方法」シート |\n| input/scrn_definition_controllers.csv | 入力テンプレート（CSV）：ロジックコントローラ定義 |\n| input/scrn_definition.csv | 入力テンプレート（CSV）：画面一覧 |\n| input/scrn_definition_settings.csv | 入力テンプレート（CSV）：設定 |\n| input/scrn_definition_elements.csv | 入力テンプレート（CSV）：差し込み要素 |\n| output/scrn_test.jmx | 生成された JMX（サンプル） |\n| output/scrn_test_gui.bat | JMeter の GUI で scrn_test.jmx を開くバッチ（サンプル） |\n| output/scrn_test_gui_guide.txt | scrn_test.jmx の GUI での実行手順（サンプル） |\n| output/data/users.csv | テストデータ（ログインユーザー）のサンプル |\n| output/warmup/ | JMeter の前に接続先の名前解決・接続を確かめるウォームアップのスクリプトと対象の一覧 |\n| output/results/JMX名_日時/ | 実行の結果（開始ボタンを押すたびに作られます） |\n| warmup/ | ウォームアップのスクリプトの元のファイルと説明（README.md） |\n| docs/JMeter_Scrn_Usage_Guide.xlsx | 本書（jmeter_scrn_tool.bat manual で出力） |\n| docs/JMeter_Manual_Controller_Guide.xlsx | 自動生成 JMX に手動で独自コントローラを追加する詳細手順書（manual / controller-guide で出力） |\n| docs/JMeter_Report_Metrics_Guide.xlsx | Excel レポートの各数値項目の説明書（jmeter_report.bat -Guide で出力） |\n| xlsx名_base64.txt | 同じフォルダにある xlsx とまったく同じ内容の Base64 文字列（改行なしの 1 行） |\n\n### 作業の流れ\n1. Java 17 と JMeter 5.6.3 をインストールします（「2.環境構築」）。\n2. 入力テンプレートを作成します（`jmeter_scrn_tool.bat init`）。\n3. 「画面一覧」シートに画面での操作を記入し、「設定」シートで接続先・スレッド数などを、「差し込み要素」シートで使う要素を指定します（「3.画面定義の作成」～「6.差し込み要素」）。\n4. JMX を生成します（`jmeter_scrn_tool.bat generate -i input\\scrn_definition.xlsx`。「7.JMX生成」）。\n5. テストデータ（data\\users.csv）を実際のユーザーに書き換えます（「11.テストデータ」）。\n6. JMeter の GUI で JMX を開き、1 スレッド・1 ループで動作を確かめてから、本番の条件で「開始」ボタンを押します（「8.GUIでの実行」）。\n7. 実行中は GUI のリスナーで監視し、「停止」または「シャットダウン」ボタンで止めます。\n8. 結果フォルダから Excel レポートを作成します（`jmeter_report.bat -i <結果フォルダ>`。「12.結果確認」）。\n\n### 画面操作とリクエストの考え方\n画面での 1 回の操作は、複数の HTTP リクエストになることがあります。例えば「ログインボタン押下」は、ログインの送信（POST）→ メニュー画面へのリダイレクト（GET）→ 画面の画像・CSS・JavaScript の取得 → メニュー画面が表示時に呼ぶ Ajax、と続きます。このツールでは次の 3 つの単位で結果を記録します。\n\n<!-- cols: 18,34,66 -->\n| 単位 | JMeter での名前（ラベル） | 内容 |\n|---|---|---|\n| 画面操作 | S01_SC01_ログイン_ログインボタン押下 | 画面一覧の 画面ID・画面名・操作 が同じ連続した行のまとまり（Transaction Controller）。応答時間は中のリクエストの合計で、利用者が操作してから画面が表示されるまでの待ち時間の目安です。番号 S01・S02 … は画面操作の順番です |\n| リクエスト | S02-1_ログイン認証 | 画面一覧の 1 行（1 つの HTTP リクエスト）。リダイレクトの各段と埋め込みリソースの取得の時間を含みます |\n| サブリクエスト | S02-1_ログイン認証-0、-1 … | リクエストの中で取得したリダイレクト先・埋め込みリソース。結果ファイル（result.jtl）にだけ記録され、Excel レポートの「埋め込みリソース」シートで集計します |\n\n思考時間（利用者が画面を見て次の操作をするまでの時間）は、画面操作の後に待ちます。応答時間には含みません。\n\n## 2.環境構築\n<!-- summary: Java 17・JMeter 5.6.3 のインストールと、ツールの配置・動作確認（Windows 11） -->\n\n### 必要なソフトウェア\n<!-- cols: 30,22,66 -->\n| ソフトウェア | バージョン | 用途・入手先 |\n|---|---|---|\n| Windows 11 | - | Windows PowerShell 5.1（標準で入っています）でツールを実行します |\n| Java（JDK / JRE） | 17 以上 | JMeter の実行に使います。Eclipse Temurin（https://adoptium.net/）・Oracle JDK など |\n| Apache JMeter | 5.6.3 | https://jmeter.apache.org/download_jmeter.cgi の Binaries（apache-jmeter-5.6.3.zip） |\n| Microsoft Excel | 任意 | scrn_definition.xlsx・Excel レポートの閲覧と編集（無い場合は CSV で記入できます） |\n\n### Java と JMeter のインストール\n1. Java 17 をインストールします（インストーラで「JAVA_HOME を設定」「PATH に追加」を選ぶと簡単です）。\n2. apache-jmeter-5.6.3.zip を展開し、例えば `C:\\apache-jmeter-5.6.3` に置きます（フォルダ名に日本語・空白を含まない場所を推奨します）。\n3. 環境変数 JMETER_HOME に JMeter のフォルダを設定します（設定しない場合は、「設定」シートの jmeter_home、PATH、よく使うフォルダの順に探します）。\n4. PowerShell を開き直し、次のコマンドで確かめます。\n\n```\n# 環境変数 JMETER_HOME を設定する（ユーザー環境変数。PowerShell を開き直すと有効）\n[Environment]::SetEnvironmentVariable('JMETER_HOME', 'C:\\apache-jmeter-5.6.3', 'User')\n\n# 開き直した PowerShell で確認する\njava -version\n& \"$env:JMETER_HOME\\bin\\jmeter.bat\" -v\n```\n\n### ツールの配置と動作確認\n1. このフォルダ（jmeter_scrn_tool.bat などがあるフォルダ）を、日本語・空白を含まない場所（例: `C:\\work\\JMeter_Scrn_Generate`）に置きます。\n2. PowerShell またはコマンドプロンプトでこのフォルダに移動し、次のコマンドでバージョンと使い方が表示されることを確かめます。\n\n```\ncd C:\\work\\JMeter_Scrn_Generate\n.\\jmeter_scrn_tool.bat version\n.\\jmeter_scrn_tool.bat help\n```\n\n- .bat は、実行ポリシーをそのプロセスの間だけ回避（-ExecutionPolicy Bypass）して .ps1 を起動します。.ps1 の実行が禁止されている環境でも、.bat から実行できます。\n- インターネットからダウンロードした zip を展開した場合は、展開する前に zip のプロパティで「許可する」（ブロックの解除）にしておくと、警告が表示されません。\n\n## 3.画面定義の作成\n<!-- summary: テンプレートの作成、画面一覧・設定・差し込み要素の記入の手順と記入例 -->\n\n### 手順1：テンプレートを作成する\n```\n.\\jmeter_scrn_tool.bat init\n```\ninput フォルダに次のファイルができます（既にある場合は上書きしません。作り直す場合は -Force）。\n- scrn_definition.xlsx（「画面一覧」「ロジックコントローラ」「設定」「差し込み要素」「記入方法」シート）と、まったく同じ内容の scrn_definition_base64.txt\n- scrn_definition.csv（画面一覧）・scrn_definition_controllers.csv（ロジックコントローラ）・scrn_definition_settings.csv（設定）・scrn_definition_elements.csv（差し込み要素）\n\nテンプレートには、ログイン → 検索 → 詳細 → ログアウトの記入例（7 行）が入っています。記入例を書き換えて使います。\n\n### 手順2：画面での操作を調べる\n画面一覧に書く URL・メソッド・送信データは、ブラウザの開発者ツールで調べます。\n1. ブラウザ（Chrome / Edge）で F12 を押して開発者ツールを開き、「ネットワーク」タブを選びます。「ログを保持」にチェックを入れます（画面の移動・リダイレクトでも記録が消えないように）。\n2. テストする画面の操作を、実際の利用者と同じ順に行います。\n3. 一覧の「ドキュメント」（Doc）の行が画面の表示・フォームの送信、「Fetch/XHR」の行が Ajax です。行を選び、「ヘッダー」タブで URL とメソッド、「ペイロード」タブでフォームの入力項目（送信データ）を確かめます。\n4. リダイレクト（302 など）の行は書く必要がありません（JMeter が自動で追います）。画像・CSS・JavaScript の行も書く必要がありません（差し込み要素 embedded_resources が HTML から取得します）。\n5. フォームの hidden 項目のうち、CSRF トークン・ViewState などの毎回変わる値は書かなくてかまいません（差し込み要素 token_carry が画面から取り出して自動で送ります）。\n\n### 手順3：画面一覧を記入する\n1 行 = 1 リクエストで、操作する順に上から記入します。主な列は次のとおりです（全部の列は「4.入力項目_画面一覧」）。\n- 画面ID・画面名・操作: 同じ値が続く行が 1 つの画面操作になります。\n- 処理区分: ログイン画面の表示とログインの送信は「ログイン」、ログアウトは「ログアウト」、それ以外は空欄（業務）にします。\n- 種別: 画面の表示・フォームの送信は「画面」（空欄）、画面の中から呼ばれる非同期通信は「Ajax」にします。\n- メソッド・URL・送信データ: 開発者ツールで調べた値を書きます。URL は「/」で始まるパスにすると、接続先を共通変数で切り替えられます。\n- 画面検証文字列: 正しい画面が表示されたことが分かる文字列（例: `<title>メニュー</title>`）を書きます。\n- 思考時間(ms): その画面操作の後に待つ時間です。空欄は設定 think_time_ms の値です。\n\n### 手順4：設定を記入する\n「設定」シートで、少なくとも次の項目を確かめます（空欄は既定値。全項目は「5.入力項目_設定」）。\n- base_url: 接続先（例: `https://app.example.com/myapp`）\n- threads・ramp_up・loops・duration: スレッド数・ランプアップ秒・ループ回数（-1 = 無限）・実行時間\n- login_mode: each（毎回ログイン）/ once（初回のみログイン）\n- think_time_ms・think_time_random_ms: 思考時間とばらつき\n- jmeter_home・heap: JMeter のフォルダ・ヒープ（GUI の起動に使います）\n\n### 手順5：差し込み要素を選ぶ\n「差し込み要素」シートで、要素ごとに区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を指定します。既定のままで、一般的な画面テストに必要な要素が入ります（「6.差し込み要素」）。\n\n### CSV で記入する場合\n- 画面一覧（scrn_definition.csv）・ロジックコントローラ（scrn_definition_controllers.csv）・設定（scrn_definition_settings.csv）・差し込み要素（scrn_definition_elements.csv）を、Excel またはテキストエディタで編集します（UTF-8。1 行目は列名）。\n- generate の -i に画面一覧の CSV を指定すると、同じフォルダの「入力ファイル名_controllers.csv」「入力ファイル名_settings.csv」「入力ファイル名_elements.csv」を読み込みます（-c・-s・-e で別のファイルも指定できます）。\n- 1 つのセルに複数の値を書く場合は、セルを \" で囲んで改行します。\n\n### 記入例\n<!-- cols: 8,10,16,10,8,8,18,40 -->\n| No | 画面ID | 操作 | 処理区分 | 種別 | メソッド | URL | 送信データ・検証など |\n|---|---|---|---|---|---|---|---|\n| 1 | SC01 | 初期表示 | ログイン | 画面 | GET | /login | 画面検証文字列 `<title>ログイン</title>` |\n| 2 | SC01 | ログインボタン押下 | ログイン | 画面 | POST | /login | userId=${USER_ID}<br>password=${PASSWORD}<br>画面検証文字列 `<title>メニュー</title>` |\n| 3 | SC01 | ログインボタン押下 | ログイン | Ajax | GET | /api/notice | JSON抽出 NOTICE_COUNT=$.count（No.2 と同じ画面操作） |\n| 4 | SC02 | 初期表示 |  | 画面 | GET | /search | 画面検証文字列 `<title>検索</title>` |\n| 5 | SC02 | 検索ボタン押下 |  | 画面 | POST | /search | keyword=りんご<br>正規表現抽出 ITEM_ID=/detail\\?id=([0-9]+) |\n| 6 | SC03 | 初期表示 |  | 画面 | GET | /detail?id=${ITEM_ID} | 前の画面で取り出した ITEM_ID を使う |\n| 7 | SC04 | ログアウト | ログアウト | 画面 | GET | /logout | 思考時間 0 |\n\nこの例から、6 つの画面操作（S01～S06）と 7 つのリクエストを持つ JMX ができます。\n\n## 4.入力項目_画面一覧\n<!-- summary: 「画面一覧」シート（画面一覧 CSV）の列と記入のルール -->\n\n### 画面一覧の列\n<!-- @COLUMNS_TABLE@ -->\n\n### 記入のルール\n- 上の行から順に実行します。No が `#` で始まる行は読み飛ばします（テンプレートの 4 行目の記入のヒントも読み込みません）。\n- 有効を N にした行は、無効の状態で JMX に入ります（GUI で右クリック → 有効にすると使えます）。\n- 画面ID・画面名・操作がすべて空欄の行は、それぞれ 1 行で 1 つの画面操作になります（名前はリクエスト名）。\n- 1 つのセルに複数の値を書く場合は、セル内改行（Alt + Enter）で区切ります。\n- URL・クエリパラメータ・送信データ・ヘッダには `${変数名}` を書けます（「13.変数と関数」）。\n- エラー検出文字列はカンマ区切りです。文字としてのカンマは `\\,` と書きます。\n- 送信データ（form）・クエリパラメータは「&」でも区切ります。値に「&」を含む場合は `%26` と書きます（%XX の形の値はそのまま送ります）。\n\n### 送信形式と送信データ\n<!-- cols: 14,40,64 -->\n| 送信形式 | 送信データの書き方 | 送信の内容 |\n|---|---|---|\n| auto（空欄） | 「名前=値」の行なら form、`{` や `[` で始まれば json として扱います | 内容から判定 |\n| form | 名前=値 を改行区切り（例: userId=${USER_ID}） | application/x-www-form-urlencoded（画面のフォームの送信） |\n| multipart | 名前=値 を改行区切り。ファイルは 名前=@ファイルのパス（JMX のフォルダからの相対パスまたは絶対パス。末尾に ;type=MIME タイプ を付けると種類を指定。省略時は拡張子から判定） | multipart/form-data（ファイルを添付するフォーム） |\n| json | JSON の本文 | application/json（Ajax） |\n| xml | XML の本文 | application/xml |\n| raw | 本文をそのまま | Content-Type はヘッダ列で指定 |\n\n### 画面から値を取り出して次の画面で使う\n検索結果の ID など、前の画面の応答にある値を次の画面で使う場合は、取り出す列に「変数名=式」を書き、次の行で `${変数名}` を使います。見つからない場合、変数の値は NOT_FOUND になります。必須の値には !ITEM_ID=$.item.id のように先頭に ! を付けます。非同期で DOM を書き換える画面の例と失敗時の動作は「18.非同期DOMと後続GET」を参照してください。\n<!-- cols: 16,44,58 -->\n| 列 | 書き方の例 | 意味 |\n|---|---|---|\n| 正規表現抽出 | ITEM_ID=/detail\\?id=([0-9]+) | 応答の中で正規表現に一致した部分の ( ) の中 |\n| CSS抽出 | SEARCH_ID=input[name=searchId]@value | CSS セレクタに一致した要素の属性（@属性）。@ が無ければ要素の文字列 |\n| CSS抽出 | ITEM_NAME=#itemName | id が itemName の要素の文字列 |\n| JSON抽出 | NOTICE_COUNT=$.count | Ajax の応答 JSON の値（JSONPath） |\n\n### 取り出した値に加算して次の画面で使う\n「取り出した番号の次の番号で画面を開く」ような場合は、変数加算の列に「加算後の変数=加算する変数+数値」を書き、次の行で `${加算後の変数}` を使います。同じ行の抽出の後に計算するため、抽出と同じ行に書けます。\n<!-- cols: 34,30,54 -->\n| 書き方の例 | 値の例 | 説明 |\n|---|---|---|\n| NEXT_ID=ITEM_ID+1 | 101 → 102 | ${ITEM_ID} に 1 を加算して ${NEXT_ID} に設定します（${ITEM_ID} は変わりません） |\n| NEXT_NO=ORDER_NO+1 | 00099 → 00100 | 0 埋めの値は、加算後も同じ桁数で 0 埋めします。桁が足りない場合は桁を増やします（999 → 1000） |\n| NEXT_NO=ORDER_NO+001 | 7 → 008 | 数値を 0 埋めで書くと、その桁数にそろえます（値と数値の両方が 0 埋めの場合は、長いほうの桁数） |\n| PREV_ID=ITEM_ID-1 | 101 → 100 | 引く場合は「-数値」と書きます |\n| PAGE=PAGE+1 | 1 → 2 → 3 | 同じ変数を指定すると、この行を実行するたびに加算します（最初の値は、前の行の抽出やテストデータなどで設定しておきます） |\n\n- 複数の加算はセル内改行（Alt + Enter）で区切ります。上から順に計算するため、前の行の結果を次の行で使えます。\n- 使えるのは整数です。抽出、テストデータ、連番など、どの変数にも加算できます。全件抽出（`ITEM_ID[-1]=…`）の値は `ITEM_ID_1` のように番号を付けて指定します。\n- 値が整数でない場合（抽出できず NOT_FOUND の場合など）、加算後の変数も NOT_FOUND になり、jmeter.log に `[変数加算]` の警告を書きます。この警告は Excel レポートのログ分析シートで確認できます。\n- 後処理スクリプトは変数加算の後に実行するため、加算後の値を使えます。\n\n### 画面の検証\n<!-- cols: 18,100 -->\n| 列 | 検証の内容 |\n|---|---|\n| 期待ステータス | リダイレクトの後の最終の応答の HTTP ステータス（例: 200）。空欄は検証しません（JMeter は 400 以上を失敗にします） |\n| 画面検証文字列 | 応答にすべて含まれていれば成功（正しい画面が表示された）。ログイン画面に戻された応答・エラー画面を失敗として記録するために、できるだけ全部の画面の行に書きます |\n| エラー検出文字列 | どれかが含まれていれば失敗（HTTP 200 で返るエラー画面・入力エラー）。全画面に共通の文字列は、設定 error_texts（差し込み要素 error_page_check）に書きます |\n| 応答時間上限(ms) | 埋め込みリソースを含む応答時間がこの時間を超えたら失敗 |\n\n共通エラー文字列には、正常な画面の HTML に通常は含まれない文言だけを指定してください。\nログイン失敗などの業務上のエラー文言を共通にすると、再表示後に同じ文言を含む応答も失敗になるため、画面一覧の該当行の「エラー検出文字列」に書いてください。\n\n## 5.入力項目_設定\n<!-- summary: 「設定」シート（設定 CSV）の全項目と既定値 -->\n\n「設定」シートの値は、空欄にすると既定値になります。共通変数（THREADS など）になる項目は、生成した後でも JMeter の GUI の「[必須] 共通変数」で変更でき、gui コマンドの -Prop・JMeter の -J でも変更できます。\n\n<!-- @SETTINGS_TABLE@ -->\n\n## 6.差し込み要素\n<!-- summary: セッション・トークン・検証・思考時間などの要素の区分（必須 / 任意）と差し込み（ON / OFF / DISABLE） -->\n\n### 区分と差し込み\n画面テストに必要な要素は、「差し込み要素」シートで 1 行ずつ付け外しします。\n<!-- cols: 22,96 -->\n| 指定 | 意味 |\n|---|---|\n| 区分 = 必須 | 画面テストの動作に必要な要素です。JMX の要素名が [必須] で始まります。差し込みを OFF / DISABLE にすると、generate が影響を警告します（生成は行います） |\n| 区分 = 任意 | 必要に応じて使う要素です。JMX の要素名が [任意] で始まり、JMeter の GUI で削除しても他の要素に影響しません |\n| 差し込み = ON | 生成して有効にします |\n| 差し込み = OFF | 生成しません（JMX に入れません） |\n| 差し込み = DISABLE | 無効の状態で生成します（JMeter の GUI で右クリック →「有効」（Enable）にすると使えます。Ctrl+T で有効 / 無効を切り替え） |\n\n- 区分は、その要素を自分たちの試験で必須とするかの指定です。既定の区分を変えると、JMX の要素名の [必須] / [任意] と、OFF にしたときの警告が変わります。\n- 「差し込み要素」シートが無い入力（古い CSV など）や、シートに無い要素は、既定の区分・差し込みになります。\n- 「画面操作の計測」「ログイン制御」「埋め込みリソースの取得」は、ON / OFF だけを指定できます。\n\n### 差し込み要素の一覧\n<!-- @ELEMENTS_TABLE@ -->\n\n### 目的別の設定例\n<!-- cols: 30,88 -->\n| 目的 | 差し込み要素・設定 |\n|---|---|\n| 画面の動作確認（1 人で 1 回） | GUI の共通変数で THREADS=1・LOOPS=1・THINK_TIME_RATE=0（既定の view_tree_errors_only=false のまま、結果ツリーで正常・エラーをすべて確認） |\n| 実際の利用者に近い負荷 | 既定のまま（思考時間・埋め込みリソース・キャッシュ・クッキー管理を ON）。threads と think_time_ms で業務量を合わせる |\n| サーバの処理だけを測る | embedded_resources を OFF（HTML・Ajax だけを取得）、cache_manager は ON のまま |\n| ログインの無い画面 | 処理区分「ログイン」の行を書かない（login_control・session_check はログインの行が無ければ何もしません） |\n| 1 時間あたりの操作件数を一定にする | throughput_timer を ON（設定 throughput_per_min） |\n| Basic 認証がかかった環境 | auth_manager を ON（設定 auth_url・auth_user・auth_password） |\n| 外部のサイトのリソースを取得しない | 設定 embedded_include を空欄（接続先と同じホストのみ）、または embedded_exclude に除外する URL の正規表現 |\n| 画面の値を確かめながら作る | 画面一覧の「デバッグサンプラー」列に Y（または前 / 後 / 前後）を指定、または差し込み要素 debug_sampler を ON（既定の結果ツリーは全件表示） |\n\n### 必須の要素を外すとき\n区分が必須の要素の差し込みを OFF / DISABLE にすると、generate が次のように警告します（例: クッキー管理）。生成は行うため、意図して外す場合は警告を確かめたうえで使ってください。\n```\n[WARN] [必須] クッキー管理（セッション維持） を OFF にしました: セッション ID を送らないため、ログイン後の画面がすべてログイン画面に戻されます\n```\n\n## 7.JMX生成\n<!-- summary: generate コマンド、生成されるファイル、JMX の要素の構成と名前のルール -->\n\n### 生成のコマンド\n```\n# Excel から生成（出力先は output）\n.\\jmeter_scrn_tool.bat generate -i input\\scrn_definition.xlsx\n\n# CSV から生成し、JMX のファイル名を指定する\n.\\jmeter_scrn_tool.bat generate -i input\\scrn_definition.csv -n order_scrn.jmx\n\n# 出力先を指定し、テストデータのサンプル・ウォームアップも作り直す\n.\\jmeter_scrn_tool.bat generate -i input\\scrn_definition.xlsx -o C:\\work\\scrn -f\n```\n- 同じ名前の JMX がある場合は、元の JMX を「JMX名.jmx.日時.bak」に残してから書き換えます。\n- 生成の最後に、画面操作の数・リクエストの数・差し込んだ要素の数と、GUI での実行の手順を表示します。\n- 記入の誤り（URL が無い・メソッドが不正・抽出の書き方の誤りなど）は、行の番号とともにエラー・警告として表示します。\n\n### 生成されるファイル\n<!-- cols: 34,84 -->\n| ファイル | 内容 |\n|---|---|\n| JMX名.jmx | 画面テストのテスト計画。JMeter の GUI で開きます |\n| JMX名_gui.bat | ダブルクリックで JMeter の GUI を起動し、この JMX を開くバッチ。JMeter のログは results\\jmeter_gui.log に出力します |\n| JMX名_gui_guide.txt | この JMX の内容（スレッド数・画面操作の一覧・差し込み要素）と、GUI での実行・監視・停止・結果の確認の手順 |\n| data\\users.csv | テストデータ（ログインユーザー）のサンプル。既にある場合は上書きしません（-f で作り直し） |\n| warmup\\ | ウォームアップのスクリプト（warmup.bat・warmup.ps1）と、この JMX の接続先の一覧（JMX名_targets.txt） |\n\n### 生成される JMX の構成\n```\nテストプラン\n├ [必須] 共通変数（ユーザー定義変数）          … PROTOCOL・HOST・PORT・THREADS・RAMP_UP・LOOPS・THINK_TIME_RATE など\n├ [必須] HTTPリクエスト初期値                  … 文字コード・タイムアウト\n├ [必須] ブラウザ共通ヘッダ                    … User-Agent・Accept・Accept-Language・Accept-Encoding\n├ [必須] クッキー管理・セッション維持\n├ [任意] キャッシュ管理\n├ [任意] 事前処理（setUp スレッドグループ）\n│   └ [任意] テスト開始処理                    … run_info.txt に実行条件を記録\n├ [必須] 画面操作（スレッドグループ）\n│   ├ [任意] テストデータ読込（CSV Data Set Config）\n│   ├ [必須] トークン取得・トークン送信（CSRF / ViewState）\n│   ├ [必須] セッション切れ検出\n│   ├ [任意] 共通エラー画面検出\n│   ├ S01_SC01_ログイン_初期表示（トランザクションコントローラ）\n│   │   └ S01-1_ログイン画面（HTTP リクエスト）＋ 検証・抽出\n│   ├ [任意] S01 思考時間（Flow Control Action ＋ 一様乱数タイマ）\n│   ├ S02_SC01_ログイン_ログインボタン押下\n│   │   ├ S02-1_ログイン認証\n│   │   └ S02-2_お知らせ件数（Ajax）\n│   └ …（画面操作ごとに繰り返し）\n├ [任意] 事後処理（tearDown スレッドグループ）\n│   └ [任意] テスト終了処理                    … 件数の記録・jmeter.log の写し\n├ [必須] 集計レポート・監視用（Summary Report）\n├ [任意] 統計レポート・監視用（Aggregate Report）\n├ [任意] 応答時間グラフ・監視用（Response Time Graph）\n├ [任意] 結果ツリー・すべて（View Results Tree）\n├ [必須] 結果ファイル出力 result.jtl\n├ [任意] エラー詳細出力 error_detail.xml\n├ [任意] 結果ログ出力 scrn_result.log\n└ [任意] 定期サマリー（jmeter.log）\n```\nログイン方式が once（初回のみログイン）の場合は、処理区分「ログイン」の画面操作を If Controller（未ログインのときだけ実行）で囲み、ログアウトの画面操作は無効で生成します。\n\n### 要素の名前のルール\n- [必須] / [任意] は差し込み要素の区分です。[任意] の要素は、GUI で右クリック →「削除」（Remove）で取り除いても、他の要素に影響しません。\n- 画面操作は「S + 番号_画面ID_画面名_操作」、リクエストは「S + 画面操作の番号-順番_リクエスト名」です。Excel レポートはこの名前で画面操作とリクエストを分けて集計するため、GUI で名前を変える場合は先頭の「S01_」「S01-1_」の形を残してください。\n- 各要素のコメント欄（GUI の右側の「コメント」）に、その要素の役割と、削除・無効化したときの影響を書いています。\n\n## 8.GUIでの実行\n<!-- summary: JMeter の GUI で JMX を開き、開始ボタンで実行し、リスナーで監視して、停止ボタンで止める手順 -->\n\n### JMeter の GUI で JMX を開く\n次のどれかで開きます。\n1. output フォルダの「JMX名_gui.bat」をダブルクリックします（推奨。ヒープ・JMeter のログの出力先を設定して起動します）。\n2. ツールの gui コマンドで起動します。\n```\n.\\jmeter_scrn_tool.bat gui -t output\\scrn_test.jmx\n.\\jmeter_scrn_tool.bat gui -t output\\scrn_test.jmx -Prop THREADS=1,LOOPS=1,THINK_TIME_RATE=0\n```\n3. JMeter の bin\\jmeter.bat を起動し、メニュー［ファイル］→［開く］（Ctrl+O）で JMX を選びます。\n\nJMeter の GUI は、Windows の表示言語が日本語の場合は日本語の表示になります（一部は英語のままです）。本書では「日本語の表示（英語の表示）」の形で書きます。\n\n### 実行前の確認\n1. 左のツリーの「[必須] 共通変数」を選び、接続先（PROTOCOL・HOST・PORT）・THREADS・RAMP_UP・LOOPS・THINK_TIME_RATE を確かめます。値は `${__P(THREADS,5)}` の形（-J の指定が無ければ 5）です。変える場合は、値の欄を数値・ホスト名に書き換えます（例: `${__P(THREADS,5)}` → `10`）。\n2. 初めて動かすときは、THREADS=1・LOOPS=1・THINK_TIME_RATE=0 にして 1 回だけ通し、結果ツリーで全部の画面が成功することを確かめます（既定の view_tree_errors_only=false で正常・エラーをすべて表示します）。\n3. GUI で値を書き換えた JMX を保存する場合は、メニュー［ファイル］→［テスト計画を保存］（Ctrl+S）です。保存しなければ、次に開いたときは生成したときの値に戻ります。\n\n### 開始\n1. メニュー［実行］→［全て消去］（Clear All。Ctrl+E）で、前回の表示を消します。\n2. ツールバーの「開始」ボタン（Start。緑の右向き矢印。Ctrl+R）を押します。\n3. 右上の数字（例: 5/5）が、動いているスレッド数 / 全スレッド数です。ランプアップの秒数をかけて増えていきます。\n\n- 「開始(タイマを無視)」（Start no pauses）は思考時間を飛ばして実行します。動作確認のときだけ使います。\n- 開始ボタンを押すたびに、結果フォルダ（results\\JMX名_日時）が新しく作られます。\n\n### 実行中の監視\n<!-- cols: 34,84 -->\n| リスナー（左のツリー） | 見るところ |\n|---|---|\n| [必須] 集計レポート・監視用（Summary Report） | 監視の中心です。S01_～ が画面操作、S01-1_～ がリクエストの行です。# Samples = 件数、Average = 平均応答時間（ms）、Min / Max = 最小 / 最大、Error % = エラー率、Throughput = 1 秒（/sec）または 1 分（/min）あたりの件数 |\n| [任意] 統計レポート・監視用（Aggregate Report） | Median = 中央値、90% Line・95% Line・99% Line = 全体の 90% などがこの値以下になる応答時間 |\n| [任意] 応答時間グラフ・監視用（Response Time Graph） | 「Graph settings」で間隔（Interval）を選び、「Display Graph」で画面操作ごとの応答時間の推移を表示します |\n| [任意] 結果ツリー・すべて（View Results Tree） | 正常・エラーを含むすべてのリクエストを選ぶと、「サンプラー結果」（ステータス・応答時間）、「リクエスト」（送信した URL・送信データ・ヘッダ）、「応答データ」（返った画面の HTML）を確かめられます。表示形式を「HTML」にすると画面の見た目で表示します |\n| ログビューア | 右上の黄色い三角（警告・エラーの件数）をクリックするか、メニュー［オプション］→［ログビューア］で表示します。[セッション切れ検出]・[ログイン失敗] の警告、30 秒ごとの定期サマリーが出ます |\n\n- エラー率が増え続ける・応答時間が伸び続ける場合は、停止して、結果ツリーの応答の画面とサーバのログで原因を確かめます。\n- 結果ツリーは、多くの結果を表示するとメモリを使います。長時間・多スレッドで負荷をかける場合は、設定 view_tree_errors_only=true にするか GUI で「エラーのみ」にチェックを入れます。\n- 結果フォルダの scrn_result.log は、実行中もメモ帳で開いて 1 件ずつ確かめられます。\n\n### 停止（ループ回数 -1 = 無限の場合）\n<!-- cols: 34,84 -->\n| ボタン | 動作 |\n|---|---|\n| 「停止」（Stop。赤い STOP 標識のアイコン。Ctrl+.） | 実行中のリクエストを中断して、すぐに止めます。中断したリクエストはエラーとして記録されることがあります |\n| 「シャットダウン」（Shutdown。停止ボタンの右隣。Ctrl+,） | 各スレッドが実行中のリクエストを最後まで実行してから止めます（推奨） |\n\n- 右上の数字が 0/5 になり、開始ボタンが押せる状態に戻ったら、停止の完了です。\n- 停止した後に「テスト終了処理」が件数を run_info.txt に書き、jmeter.log のこのテストの分を結果フォルダに写します。JMeter の GUI は、停止が完了してから閉じてください。\n- 実行時間（DURATION）を指定した場合、ループ回数が 1 以上の場合は、自動的に終了します。\n- シャットダウンを押しても止まらない（応答の無いリクエストを待ち続けている）場合は、停止ボタンを押します。\n\n### GUI の操作一覧\n<!-- cols: 40,22,56 -->\n| 操作（日本語の表示 / 英語の表示） | キー | 内容 |\n|---|---|---|\n| 開始 / Start | Ctrl+R | テストを開始します |\n| 開始(タイマを無視) / Start no pauses | Ctrl+Shift+N | 思考時間・タイマーを飛ばして開始します（動作確認用） |\n| 停止 / Stop | Ctrl+. | 実行中のリクエストを中断して止めます |\n| シャットダウン / Shutdown | Ctrl+, | 実行中のリクエストが終わってから止めます |\n| 全て消去 / Clear All | Ctrl+E | すべてのリスナーの表示を消します |\n| 消去 / Clear | Ctrl+Shift+E | 選んでいるリスナーの表示を消します |\n| 有効・無効の切り替え / Toggle | Ctrl+T | 選んでいる要素の有効・無効を切り替えます |\n| テスト計画を保存 / Save | Ctrl+S | JMX を保存します |\n| 開く / Open | Ctrl+O | JMX を開きます |\n| 検索 / Search | Ctrl+F | ツリーの要素を名前で探します |\n| 関数ヘルパー / Function Helper | Ctrl+Shift+F1 | ${__Random} などの関数の書き方を組み立てます |\n\n## 9.セッションとログイン\n<!-- summary: ログイン方式（毎回 / 初回のみ）、セッション切れの検出、ログインの判定、CSRF トークン・クッキー・Basic 認証 -->\n\n### ログイン方式\n<!-- cols: 22,48,48 -->\n| 設定 login_mode | 1 回の反復（ループ）の内容 | 向いている試験 |\n|---|---|---|\n| each（既定） | ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して、新しいセッションで始めます | 利用者が入れ替わる業務（ログイン・ログアウトの負荷も含めて測る） |\n| once | 各スレッドで最初の 1 回だけログインし、以降は業務の画面だけを繰り返します。ログアウトの画面操作は無効で生成します | 利用者がログインしたまま長く使う業務。セッションを長く保てるかの確認 |\n\n- once では、セッション切れを検出すると、次の反復でログインからやり直します。\n- 処理区分「ログイン」の行が無い場合は、ログインの制御を行いません（ログインの無い画面のテスト）。\n\n### セッション切れの検出\n差し込み要素 session_check は、業務の画面の応答について、次のどちらかに当てはまるとセッション切れとして記録します。\n1. リダイレクトの後の最終の URL が、ログイン画面（設定 session_login_url。空欄 = 処理区分「ログイン」の最初の GET の行のパス）である。\n2. 応答に、セッション切れの文言（設定 session_expired_texts）のどれかが含まれている。\n\n検出した後の動作は設定 session_expired_action で選びます（既定 next_iteration = 失敗として記録し、その反復の残りの画面を飛ばして次の反復へ）。検出した回数は jmeter.log（[セッション切れ検出]）・run_info.txt に記録され、Excel レポートの問題点に表示されます。\n\nセッション切れが起きる主な原因:\n- セッションのタイムアウトが、思考時間・ループの間隔より短い。\n- 同じユーザーで同時にログインし、前のセッションが無効になった（テストデータのユーザー数がスレッド数より少ない）。\n- クッキーが送られていない（cookie_manager が OFF、ドメインの不一致）。\n- ロードバランサの振り分けで、別のサーバに送られた（スティッキーセッションが無効）。\n\n### ログインの成否の判定\n差し込み要素 login_control は、連続する「ログイン」区間の有効な HTTP リクエストがすべて検証に通ったときだけ成功とします。ログイン後の画面を返す行（記入例では POST）の画面検証文字列に、その画面にだけある文字列（例: `<title>メニュー</title>`）を書いてください。失敗したときの動作は設定 login_failure_action で選びます（既定 next_iteration = 業務の画面を飛ばして次の反復へ）。\n\n### CSRF トークン・ViewState の引継ぎ\n差し込み要素 token_carry は、画面の HTML の hidden 項目（`<input type=\"hidden\">` または type の省略）と `<meta>` から、設定 token_names に書いた名前の値を取り出し、次のフォームの送信（POST など）に自動で付けます。\n- 既定の token_names は、Spring（_csrf）・Rails（authenticity_token）・Django（csrfmiddlewaretoken）・Laravel（_token）・ASP.NET（__RequestVerificationToken・__VIEWSTATE・__EVENTVALIDATION）・Struts・JSF（javax.faces.ViewState）の標準の名前です。業務で使う hidden 項目の名前を足すこともできます。\n- 送信データに同じ名前を書いた場合は、書いた値を優先します。\n- 同じ名前が複数ある場合は最後の値を使います。フォームごとに値が違う場合は、対象のフォームから CSS 抽出し、送信データに明示してください。\n- token_names の順で最初に見つかった CSRF トークンは変数 ${CSRF_TOKEN}、項目ごとの値は ${SCRN_TOKEN_項目名} でも使えます。\n- Ajax の POST などでトークンをヘッダで送る画面は、設定 token_header_name（例: X-CSRF-TOKEN）を指定します。\n\n### クッキー\n差し込み要素 cookie_manager は、応答の Set-Cookie（JSESSIONID などのセッション ID）を保存し、以降のリクエストで送ります。スレッドごとに別のクッキーを持つため、スレッド = 別々の利用者になります。\n- 反復ごとにクッキーを消すかは設定 cookie_clear_each_iteration（auto = each は消す・once は消さない）です。\n- 言語の設定など、最初から送るクッキーは設定 cookies に書きます。\n\n### Basic 認証\nブラウザの認証ダイアログが出る環境（Basic 認証）は、差し込み要素 auth_manager を ON にし、設定 auth_url・auth_user・auth_password を指定します。フォームのログイン画面には使いません（画面一覧にログインの行を書きます）。\n\n## 10.思考時間と埋め込みリソース\n<!-- summary: 思考時間・埋め込みリソースの取得・キャッシュ・スループット制御で、実際の利用者に近い負荷にする -->\n\n### 思考時間\n- 画面操作の後に、画面一覧の「思考時間(ms)」の時間だけ待ちます（空欄 = 設定 think_time_ms ＋ 0～think_time_random_ms のばらつき、0 = 待たない、2000-5000 = 2～5 秒の一様乱数）。\n- 共通変数 THINK_TIME_RATE で、すべての思考時間に倍率を掛けられます（0 = 思考時間なし、50 = 半分、200 = 2 倍）。GUI の共通変数で変えると、生成し直さずに調整できます。\n- 思考時間は応答時間に含みません。1 スレッドの 1 回の画面操作は「応答時間 ＋ 思考時間」なので、スレッド数と思考時間で業務量（1 時間あたりの操作件数）が決まります。\n\n業務量の目安: 1 時間あたりの画面操作の件数 ≒ スレッド数 × 3,600 ÷（画面操作の平均応答時間〔秒〕＋ 平均思考時間〔秒〕）\n\n### 埋め込みリソース\n- 種別「画面」のリクエストは、応答の HTML から画像・CSS・JavaScript・フォントを取得し、画面の応答時間に含めます（差し込み要素 embedded_resources）。種別「Ajax」は取得しません。行ごとに変える場合は、画面一覧の「埋め込みリソース」列に Y / N を書きます。\n- 同時に取得する数は設定 embedded_parallel（ブラウザと同じ 6 程度）です。\n- 取得する範囲は設定 embedded_include（空欄 = 接続先と同じホストだけ）・embedded_exclude で絞れます。外部の CDN・解析タグ・広告を取得しないようにするには、embedded_include を空欄のままにします。\n- JavaScript が実行時に読み込むリソース・Ajax は取得しません。必要なものは画面一覧に Ajax の行として書きます。\n\n### キャッシュ\n差し込み要素 cache_manager は、一度取得した画像・CSS・JavaScript を、Cache-Control・Expires・ETag に従って再利用します（ブラウザと同じ）。ログイン方式 each では反復ごとにキャッシュを消すため、初めて来た利用者と同じ取得になります。\n\n### スループット制御\n差し込み要素 throughput_timer を ON にすると、全スレッドの HTTP リクエストの合計を、1 分あたり設定 throughput_per_min の件数以下に抑えます（既定は DISABLE = 無効で生成）。スレッド数を多めにして、送る件数を一定にしたい場合に使います。\n- 数えるのは HTTP リクエストだけです。思考時間・デバッグサンプラー・埋め込みリソースは件数に含めません。\n- 目標は上限です。応答が遅い・スレッドが足りない・思考時間が長い場合は、目標の件数に届きません。\n\n## 11.テストデータ\n<!-- summary: ログインユーザーなどのテストデータ（data\\users.csv）の書き方と読み込み方 -->\n\n### data\\users.csv\n差し込み要素 csv_data は、設定 csv_file（既定 data/users.csv。JMX のフォルダからの相対パス）を 1 反復につき 1 行読み込み、列を変数にします。\n```\nUSER_ID,PASSWORD\nuser001,Passw0rd\nuser002,Passw0rd\n```\n- 1 行目は変数名です。画面一覧の送信データで `${USER_ID}` `${PASSWORD}` と参照します。\n- 列を足すと、その列名の変数が増えます（設定 csv_variables が空欄の場合、生成するときに 1 行目を読み取ります。生成した後で列を足した場合は、generate し直すか、GUI の「[任意] テストデータ読込」の変数名を書き換えます）。\n- 文字コードは UTF-8（設定 csv_encoding）です。Excel で保存する場合は「CSV UTF-8（コンマ区切り）」を選びます。\n\n### ユーザーの割り当て\n<!-- cols: 26,92 -->\n| 設定 | 動作 |\n|---|---|\n| csv_share_mode = all（既定） | 全スレッドで 1 行ずつ分け合います。同時に同じユーザーでログインしないよう、行数をスレッド数以上にします |\n| csv_recycle = true（既定） | 最後の行の次は先頭の行に戻ります（無限ループで使う場合は true） |\n| csv_stop_thread = true | 最後の行まで読んだらスレッドを止めます（各ユーザーで 1 回ずつ実行する場合。csv_recycle=false と一緒に使います） |\n\nログイン方式 once では、各スレッドが最初の反復で読んだユーザーでログインし続けます（2 回目以降に読んだ行は、ログインし直すときに使われます）。\n\n### jmeter_csv_editor\njmeter_csv_editor.bat でテストデータの CSV を開くと、文字コード・区切り文字・列の数など、JMeter が読める形かを確かめながら編集できます。\n```\n.\\jmeter_csv_editor.bat output\\data\\users.csv\n```\n\n### 連番・乱数\n- 差し込み要素 counter を ON にすると、反復ごとに連番を変数（既定 ${SEQ}。書式 000000）に設定します。登録する番号の重複を避ける場合に使います。\n- 差し込み要素 random_variable を ON にすると、反復ごとに乱数を変数（既定 ${RANDOM_NO}）に設定します。\n- 画面から取り出した値に加算する場合は、画面一覧の変数加算の列を使います（「4.入力項目_画面一覧」）。\n\n## 12.結果確認\n<!-- summary: 結果フォルダのファイル、Excel レポート（jmeter_report）、HTML レポートの作り方 -->\n\n### 結果フォルダ\n開始ボタンを押すたびに、設定 result_dir（既定 ~/results。~ は JMX のフォルダ）の下に「JMX名_日時」のフォルダができ、次のファイルが出力されます。\n<!-- cols: 24,22,72 -->\n| ファイル | 出力する要素 | 内容 |\n|---|---|---|\n| result.jtl | [必須] 結果ファイル出力 | すべての画面操作・リクエスト・サブリクエストの結果（CSV）。Excel レポートの元データです |\n| error_detail.xml | [任意] エラー詳細出力 | 失敗したリクエストの送信内容・応答の全文。GUI の結果ツリーで「参照」から開くと、画面の HTML を確かめられます |\n| scrn_result.log | [任意] 結果ログ出力 | 1 件 1 行の結果（日時・種別・結果・ステータス・応答時間・ラベル・URL）。失敗したリクエストは本文の先頭も書きます（設定 log_response） |\n| run_info.txt | [任意] 開始・終了処理 | 実行の条件（スレッド数・ループ回数・ログイン方式・接続先など）と、終了時の件数（画面操作・リクエストの件数と失敗、セッション切れ、ログインの成否） |\n| jmeter.log | [任意] 開始・終了処理 | JMeter のログのうち、このテストの分の写し（UTF-8） |\n\nGUI 起動用のバッチで起動した場合、JMeter のログ全体は results\\jmeter_gui.log に出力されます（複数回の実行分を含みます）。\n\n### Excel レポート（jmeter_report）\n```\n# 結果フォルダを指定する（レポートは結果フォルダに出力）\n.\\jmeter_report.bat -i output\\results\\scrn_test_20261218_100000\n\n# 結果フォルダの親を指定すると、最も新しい結果を使う\n.\\jmeter_report.bat -i output\\results\n\n# 引数なし: 結果フォルダを選ぶダイアログ（レポートは reports フォルダ）\n.\\jmeter_report.bat\n\n# 判定の基準を変える（画面操作の 95%tile が 2 秒以下・エラー率が 0.5% 以下）\n.\\jmeter_report.bat -i output\\results\\scrn_test_20261218_100000 -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5\n```\nレポート（JMeter_Scrn_Report_RUN ID.xlsx）には次のシートがあります。各数値の意味は docs\\JMeter_Report_Metrics_Guide.xlsx（jmeter_report.bat -Guide で出力）を参照してください。\n<!-- cols: 22,96 -->\n| シート | 内容 |\n|---|---|\n| サマリー | 総合判定（合格 / 要確認 / 不合格）、試験の概要、主要指標、判定基準と結果、ポイント、問題点・リスクと推奨対応 |\n| 画面別統計 | 画面操作ごとの件数・エラー率・応答時間（平均・90/95/99%tile・最大）と、画面操作の内訳（どのリクエストが時間を使っているか） |\n| リクエスト別統計 | リクエストごとの統計と、応答時間の内訳（接続・応答待ち・受信） |\n| 埋め込みリソース | 画像・CSS・JavaScript・リダイレクトの種類別・URL 別の集計 |\n| 時系列 | 一定間隔ごとの件数・応答時間・エラー・スレッド数のグラフ |\n| 周期・スパイク分析 | 遅いリクエストが 1 秒間に集中した時間（スパイク）と、その周期・原因の切り分け |\n| 応答時間分布 | パーセンタイル・度数分布・Apdex |\n| エラー分析 | エラーの分類（セッション切れ・エラー画面の検出・画面検証エラー・HTTP エラーなど）と、エラーの詳細（応答の画面） |\n| ログ分析 | jmeter.log の WARN / ERROR と定期サマリー |\n| 試験情報 | 実行情報（run_info.txt）・入力ファイル・データの照合・判定基準 |\n\n### HTML レポート\nJMeter の HTML レポート（ダッシュボード）は、結果フォルダで次のコマンドを実行して作ります。\n```\ncd output\\results\\scrn_test_20261218_100000\n& \"$env:JMETER_HOME\\bin\\jmeter.bat\" -g result.jtl -o report\n```\nreport\\index.html をブラウザで開きます。HTML レポートは画面操作・リクエスト・サブリクエストを同じ一覧に表示します。\n\n## 13.変数と関数\n<!-- summary: 生成される変数、画面一覧で使える関数、抽出・Groovy の書き方 -->\n\n### 生成される変数\n<!-- cols: 26,92 -->\n| 変数 | 内容 |\n|---|---|\n| ${PROTOCOL} ${HOST} ${PORT} | 接続先（設定 base_url から作る共通変数。-JHOST=… などで変更） |\n| ${THREADS} ${RAMP_UP} ${LOOPS} ${DURATION} | スレッド数・ランプアップ秒・ループ回数・実行時間 |\n| ${THINK_TIME_RATE} | 思考時間の倍率（%） |\n| ${RESULT_DIR} ${RUN_ID} | 結果フォルダの親と、今回の実行の ID（JMX名_日時） |\n| ${CSRF_TOKEN} | トークン自動引継ぎが取り出した CSRF トークン |\n| ${SCRN_TOKEN_項目名} | トークン自動引継ぎが取り出した hidden 項目の値（例: ${SCRN_TOKEN___VIEWSTATE}） |\n| ${USER_ID} ${PASSWORD} など | テストデータ（data\\users.csv）の列 |\n| 抽出の変数（例: ${ITEM_ID}） | 画面一覧の正規表現抽出・CSS抽出・JSON抽出で設定した変数 |\n| 加算後の変数（例: ${NEXT_ID}） | 画面一覧の変数加算で設定した変数 |\n| ${SEQ} ${RANDOM_NO} | 連番・乱数（差し込み要素 counter・random_variable が ON の場合） |\n| 設定 user_variables の変数 | 「名前=値」で追加した変数 |\n\n### よく使う関数\n<!-- cols: 40,78 -->\n| 関数 | 結果の例・用途 |\n|---|---|\n| ${__Random(1,100)} | 1～100 の乱数 |\n| ${__RandomString(8,abcdef0123456789)} | 指定した文字からなる 8 文字の文字列 |\n| ${__UUID()} | 一意な ID |\n| ${__time(yyyyMMdd,)} | 今日の日付（例: 20261218） |\n| ${__timeShift(yyyy-MM-dd,,P1D,,)} | 明日の日付（例: 2026-12-19） |\n| ${__threadNum} | スレッドの番号（1 から） |\n| ${__counter(FALSE,)} | 全スレッドで通しの連番 |\n| ${__P(名前,既定値)} | JMeter のプロパティ（-J名前=値）の値 |\n| ${__urlencode(${KEYWORD})} | URL のパスなどで明示的にエンコードしたい場合。通常の GET パラメータは自動でエンコードするため重ねて使いません |\n\n### Groovy（前処理スクリプト・後処理スクリプト）\n画面一覧の前処理スクリプト・後処理スクリプトには Groovy を書きます。よく使う書き方:\n```\n// 変数の読み書き\ndef id = vars.get('ITEM_ID')\nvars.put('ITEM_ID2', id + '-01')\n\n// 後処理: 応答の本文・ステータス\ndef body = prev.getResponseDataAsString()\ndef code = prev.getResponseCode()\n\n// 後処理: 条件によって失敗にする\nif (!body.contains('完了')) { prev.setSuccessful(false); prev.setResponseMessage('完了の文言がありません') }\n\n// jmeter.log に書く（GUI のログビューアで確認）\nlog.info('ITEM_ID=' + id)\n```\n- スクリプトの中で `${変数}` と書くと、実行前に値に置き換わり、キャッシュが効かなくなります。変数は vars.get('名前') で読みます。\n\n## 14.トラブル対応\n<!-- summary: よくあるエラーと対処方法 -->\n\n<!-- cols: 34,40,44 -->\n| 症状 | 主な原因 | 対処 |\n|---|---|---|\n| JMX名_gui.bat で「JMeter not found」 | JMeter の場所が分からない | 環境変数 JMETER_HOME を設定するか、設定 jmeter_home に JMeter のフォルダを書いて generate し直します |\n| GUI が起動しない・すぐ閉じる | Java が無い・古い、ヒープが大きすぎる | `java -version` で 17 以上か確かめます。設定 heap を小さく（例: 1g）します |\n| ログイン後の画面がすべてログイン画面になる | クッキーが送られていない、CSRF トークンが送られていない | cookie_manager・token_carry が ON か確かめます。結果ツリーで Set-Cookie と送信データを確かめます |\n| ログインの POST が 403 / 419 | CSRF トークンの名前が token_names に無い | ログイン画面の HTML の hidden 項目の名前を token_names に足します |\n| セッション切れが多い | タイムアウト・同時ログイン・ユーザーの不足 | 「9.セッションとログイン」のセッション切れの原因を確かめます |\n| GUI の集計レポートではログインの画面操作が 0.00% なのに、Excel レポートでは失敗になる | JMeter は、途中で次の反復へ移った画面操作の成否を、最後のリクエストの成否だけで記録する | Excel レポートと scrn_result.log は、途中のリクエストの失敗も画面操作の失敗に数えます。GUI では、リクエストの行（S02-1_～ など）の Error % も確かめます |\n| 画面検証エラーが出る | 画面の文言の変更・テストデータの不足・抽出の失敗 | 結果ツリーの応答データで実際の画面を確かめ、画面検証文字列・抽出を直します |\n| 変数が ${ITEM_ID} のまま送られる・NOT_FOUND | 抽出の式が一致しない、前の画面が失敗した | 画面一覧の「デバッグサンプラー」列（Y 等）または差し込み要素 debug_sampler を有効にして変数を確かめ、抽出の式を直します |\n| 更新後のリンクが抽出できない | JavaScript が受信後に DOM を書き換えている | 「18.非同期DOMと後続GET」の手順で Ajax 応答や入力値から GET を組み立てます |\n| 文字化けした値が送られる | 画面の文字コードと設定 content_encoding が違う | Shift_JIS の画面は content_encoding を Windows-31J にします |\n| 埋め込みリソースで 404 | 存在しないリソース、外部のサイトのリソース | embedded_exclude で除外するか、embedded_include を空欄にします |\n| 応答時間がブラウザより長い・短い | 埋め込みリソースの取得・キャッシュの違い、JavaScript の実行時間を含まない | embedded_parallel・cache_manager を実際の利用に合わせます。JMeter は画面の描画・JavaScript の実行を測りません |\n| GUI が重い・OutOfMemoryError | 結果ツリーにすべて表示している、スレッドが多い | view_tree_errors_only=true、heap を増やします。不要な監視用のリスナーを無効（Ctrl+T）にします |\n| 停止しても終わらない | 応答の無いリクエストを待っている | 「停止」ボタンを押します。設定 response_timeout を短くします |\n| 結果フォルダに run_info.txt・jmeter.log が無い | 停止の完了前に JMeter を閉じた、setup_teardown が OFF | 右上の数字が 0 になってから閉じます |\n| generate で「有効な画面の定義が 1 行もありません」 | 列名が違う、No が # で始まっている | 1 行目の列名がテンプレートと同じか確かめます |\n| .ps1 を直接実行するとエラー | 実行ポリシーで禁止されている | .bat から実行します |\n\n## 15.コマンド一覧\n<!-- summary: jmeter_scrn_tool・jmeter_report・jmeter_base64_decode と JMeter のコマンドラインオプション -->\n\n### jmeter_scrn_tool\n<!-- cols: 54,64 -->\n| コマンド | 内容 |\n|---|---|\n| jmeter_scrn_tool.bat init [-OutDir フォルダ] [-Force] | 入力テンプレート（xlsx・Base64・CSV 4 つ）を作成します（既定: input） |\n| jmeter_scrn_tool.bat generate -i 入力ファイル [-s 設定] [-e 差し込み要素] [-c コントローラ] [-o フォルダ] [-n JMX名] [-f] | 画面定義から JMX・GUI 起動用のバッチ・手順書・テストデータのサンプル・ウォームアップを生成します（既定: output） |\n| jmeter_scrn_tool.bat gui [-t JMX] [-s 設定] [-JMeterHome フォルダ] [-Heap サイズ] [-Prop 名前=値,...] [-DryRun] | JMeter の GUI を起動して JMX を開きます（-t 省略時は output の最も新しい JMX） |\n| jmeter_scrn_tool.bat manual [-OutDir フォルダ] | 本書（JMeter_Scrn_Usage_Guide.xlsx）と手動コントローラ追加手順書（JMeter_Manual_Controller_Guide.xlsx）、および各 Base64 文字列を出力します（既定: docs） |\n| jmeter_scrn_tool.bat controller-guide [-OutDir フォルダ] | 自動生成 JMX への独自コントローラ手動追加手順書（JMeter_Manual_Controller_Guide.xlsx）と Base64 文字列を出力します（既定: docs） |\n| jmeter_scrn_tool.bat help / version | 使い方・バージョンを表示します |\n\n### jmeter_report\n<!-- cols: 54,64 -->\n| コマンド | 内容 |\n|---|---|\n| jmeter_report.bat | 結果フォルダを選ぶダイアログを表示します |\n| jmeter_report.bat -i 結果フォルダ [-o 出力先] | 結果フォルダから Excel レポートを作成します |\n| -Percentile 50/90/95/99・-ResponseTimeLimit ms・-ErrorRateLimit % | 判定の基準（既定: 90%tile が 3,000 ms 以下・エラー率が 1% 以下） |\n| -ApdexSatisfied ms・-ApdexTolerated ms・-Interval 秒・-Title 名前・-SlowThreshold ms | Apdex のしきい値・時系列の間隔・テストプラン名・「遅いリクエスト」とみなす応答時間 |\n| -Base64 | レポートと同じ内容の Base64 文字列も出力します |\n| jmeter_report.bat -Guide | レポートの指標の説明書と、その Base64 文字列を出力します |\n\n### jmeter_base64_decode\n<!-- cols: 54,64 -->\n| コマンド | 内容 |\n|---|---|\n| jmeter_base64_decode.bat | docs・input フォルダの xlsx名_base64.txt のうち、xlsx がまだ無いものを復元します |\n| jmeter_base64_decode.bat ファイル名_base64.txt [-OutFile 出力ファイル] | 指定した Base64 のファイルを復元します |\n| jmeter_base64_decode.bat フォルダ [-Recurse] | フォルダの中のすべての xlsx名_base64.txt を復元します |\n| jmeter_base64_decode.bat -Clipboard -OutFile 出力ファイル | クリップボードの Base64 文字列から復元します |\n| -Force | 同じ名前のファイルがあっても上書きします（既定は上書きしません） |\n\n### JMeter の主なオプション\n<!-- cols: 40,78 -->\n| オプション | 内容 |\n|---|---|\n| -t JMX | 開く（実行する）JMX |\n| -J名前=値 | JMeter のプロパティ（共通変数の ${__P(名前,既定値)} に入ります。例: -JTHREADS=10） |\n| -j ログファイル | JMeter のログの出力先 |\n| -n -t JMX -l 結果.jtl | GUI を使わずに実行します（CLI。本ツールは GUI での実行を基本にしています） |\n| -g 結果.jtl -o フォルダ | JTL から HTML レポートを作成します |\n| -v | バージョンを表示します |\n\n## 16.Base64からの復元\n<!-- summary: xlsx名_base64.txt から xlsx を復元するスクリプト（Windows PowerShell 5.1）と、スクリプトを使わない方法 -->\n\n### Base64 のファイルについて\n本書・入力テンプレート・レポートの説明書は、同じフォルダに「xlsx名_base64.txt」を出力しています。xlsx とまったく同じ内容を Base64 の文字列（改行なしの 1 行）にしたもので、xlsx（バイナリ）を扱えない場所（GitHub の画面・テキストだけを送れる環境）でも、コピーした文字列から元の xlsx に戻せます。\n\n### 復元スクリプト（jmeter_base64_decode）\njmeter_base64_decode.ps1 は Windows 11 の Windows PowerShell 5.1 で動作します。jmeter_base64_decode.bat から起動すると、実行ポリシーの設定に関係なく実行できます。\n```\n# docs・input の xlsx名_base64.txt から、まだ無い xlsx を復元する\n.\\jmeter_base64_decode.bat\n\n# ファイルを指定して復元する（docs\\JMeter_Scrn_Usage_Guide.xlsx ができる）\n.\\jmeter_base64_decode.bat docs\\JMeter_Scrn_Usage_Guide_base64.txt\n\n# クリップボード（GitHub の Copy raw file でコピーした文字列）から復元する\n.\\jmeter_base64_decode.bat -Clipboard -OutFile JMeter_Scrn_Usage_Guide.xlsx\n```\n- 出力するファイル名は、Base64 のファイル名から「_base64.txt」を除き、内容から判定した拡張子（xlsx など）を付けたものです。\n- 復元した後に、xlsx として正しい形か（ZIP の構造と [Content_Types].xml）を確かめ、サイズと SHA-256 を表示します。\n- 同じ名前のファイルがある場合は上書きしません（-Force で上書き）。\n- スクリプトの文字はすべて ASCII で書いているため、メモ帳などで UTF-8（BOM なし）で保存し直しても、Windows PowerShell 5.1 で文字化けせずに動作します。\n\n### スクリプトを使わない方法\n```\n# PowerShell（クリップボードから）\n[IO.File]::WriteAllBytes(\"$PWD\\JMeter_Scrn_Usage_Guide.xlsx\", [Convert]::FromBase64String((Get-Clipboard -Raw).Trim()))\n\n# PowerShell（貼り付けて保存したファイルから）\n[IO.File]::WriteAllBytes(\"$PWD\\JMeter_Scrn_Usage_Guide.xlsx\", [Convert]::FromBase64String((Get-Content .\\JMeter_Scrn_Usage_Guide_base64.txt -Raw).Trim()))\n\n# コマンドプロンプト\ncertutil -decode JMeter_Scrn_Usage_Guide_base64.txt JMeter_Scrn_Usage_Guide.xlsx\n```\n\n\n## 17.ロジックコントローラ\n<!-- summary: 画面定義（scrn_definition.xlsx / CSV）で Loop・If・While・ForEach 等のロジックコントローラを設定する方法 -->\n\n### できること\n「ロジックコントローラ」シート（CSV 版は `入力ファイル名_controllers.csv`）と「画面一覧」シートの「コントローラ」列を使うことで、JMeter 5.6.3 の主要なロジックコントローラをすべて定義ファイルから自動生成できます。\n\n- **画面操作単位（既定）**: 複数の画面操作（例: 検索 → 検索実行 → 詳細表示）とその思考時間をまとめてループ・条件分岐・割合実行で囲めます。\n- **リクエスト単位**: `適用単位 = リクエスト` とすると、1 つの画面操作（Transaction Controller）の内側で特定の HTTP リクエスト（Ajax ポーリング等）だけをループ・条件分岐で囲めます。\n- **入れ子（ネスト）対応**: 「親コントローラID」または `LC01 > LC02` の連結指定により、Loop の中に If、If の中に ForEach といった多段の入れ子を自由に構成できます。\n- **共通変数・コマンドライン連携（`prop=変数名`）**: `オプション` 列に `prop=SEARCH_LOOPS` と書くと、共通変数に `SEARCH_LOOPS = ${__P(SEARCH_LOOPS,3)}` を自動追加し、JMeter GUI や `-JSEARCH_LOOPS=10` で回数を動的に変更できます。\n- **簡易（インライン）指定**: 「ロジックコントローラ」シートに書かなくても、画面一覧の「コントローラ」列に `loop:3` や `once` を直接書いて利用できます。\n- **全件抽出（`変数名[-1]=式`）との連携**: 正規表現抽出・CSS抽出・JSON抽出で `ITEM_ID[-1]=...`（または `ITEM_ID[*]=...`）と全件抽出し、ForEach Controller で全件を順に処理できます。\n- **一括無効化**: 差し込み要素 `logic_controller` を `OFF` にすると、定義を消さずに全コントローラを外した 1 回通し確認用 JMX を生成できます。\n\n> 自動生成後の JMX に、JMeter GUI や XML 編集で**独自に手動でコントローラを追加する詳しい手順**は、別冊の **docs\\JMeter_Manual_Controller_Guide.xlsx**（`jmeter_scrn_tool.bat controller-guide` で出力。Base64 版: `docs\\JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。\n\n### 「ロジックコントローラ」シートの列\n<!-- @CONTROLLER_COLUMNS_TABLE@ -->\n\n### 対応するロジックコントローラ一覧（全 15 種）\n<!-- cols: 16,22,26,30,44 -->\n| 種別キー | 日本語別名 | JMeter 要素 | 設定値の書き方 | 主なオプション（`オプション` 列） |\n|---|---|---|---|---|\n| `loop` | ループ / 繰り返し | Loop Controller | 回数（正の整数 / `-1`=無限 / `${VAR}`） | `prop=変数名`（共通変数に `${__P(変数名,回数)}` を自動登録） |\n| `if` | 条件 / 条件分岐 | If Controller | 条件式（例: `${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\")}`） | `use_expression=true`（既定 `true`）<br>`evaluate_all=false`（既定 `false`） |\n| `while` | 条件繰り返し | While Controller | 継続条件（空欄=失敗まで / `LAST` / `${__jexl3(...)}`） | （なし） |\n| `foreach` | 全件繰り返し / 各要素 | ForEach Controller | `入力変数->出力変数`（例: `ITEM_ID->CUR_ITEM_ID`） | `start=0`（省略可）/ `end=5`（省略可）<br>`separator=true`（`_` 区切り。既定 `true`） |\n| `once` | 一度だけ / 初回のみ | Once Only Controller | （空欄） | （なし） |\n| `simple` | シンプル / グループ | Simple Controller | （空欄） | （なし） |\n| `throughput` | スループット / 割合 | Throughput Controller | 割合（例: `30%`）または回数（例: `5`） | `style=percent\\|total` / `per_thread=false`<br>`prop=変数名` |\n| `switch` | スイッチ / 切替 | Switch Controller | 選択値（`0`, `1`, 子要素名, `${VAR}`） | `prop=変数名` |\n| `random` | ランダム | Random Controller | （空欄） | `ignore_sub_controllers=false`（既定 `false`） |\n| `random_order` | ランダム順序 / 順不同 | Random Order Controller | （空欄） | （なし） |\n| `interleave` | インターリーブ / 交互 | Interleave Controller | （空欄） | `ignore_sub_controllers=false`<br>`across_threads=false` |\n| `runtime` | ランタイム / 時間指定 | Runtime Controller | 実行時間（秒。例: `60` / `${VAR}`） | `prop=変数名` |\n| `critical` | クリティカルセクション / 排他 | Critical Section Controller | ロック名（既定 `global_lock`） | （なし） |\n| `transaction` | トランザクション | Transaction Controller | （空欄） | `parent=false` / `include_timers=false` |\n| `include` | インクルード / 外部読込 | Include Controller | 外部 JMX ファイルのパス（例: `fragments/common.jmx`） | （なし。画面一覧で URL 空欄の単独行に指定可） |\n\n### 画面一覧の「コントローラ」列の書き方\n<!-- cols: 38,80 -->\n| 書き方 | 意味・生成結果 |\n|---|---|\n| `LC01` | 「ロジックコントローラ」シートの `LC01` で囲みます。`LC01` に親コントローラIDがあれば親ごと自動で入れ子にします |\n| `LC01 > LC02`（またはセル内改行） | 外側から `LC01` → 内側に `LC02` の順に入れ子で囲みます |\n| `loop:3` / `loop:3\\|検索ループ` | シート定義なしで Loop Controller（3 回）を生成します。同じ指定の連続する行は 1 つのループにまとまります |\n| `if:${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\")}` | シート定義なしで If Controller を生成します（`useExpression=true`） |\n| `foreach:ITEM_ID->CUR_ITEM_ID` | シート定義なしで ForEach Controller を生成します |\n| `throughput:30%` / `runtime:60` / `once` | シート定義なしで Throughput / Runtime / Once Only Controller を生成します |\n| `req:loop:5` / `[req]while:${__jexl3(...)}` | リクエスト単位（Transaction Controller の内側）でインラインコントローラを適用します |\n\n### Random / Switch / Interleave 配下の思考時間の自動保護\n`random` / `random_order` / `interleave` / `switch` の直下に画面操作（Transaction Controller + 思考時間）を置くと、思考時間だけが独立した分岐として選ばれ、画面が実行されない回ができます。本ツールでは、これら 4 種のコントローラ直下に思考時間付きの画面操作が置かれた場合、自動的に画面操作ラベル名の **Simple Controller で「画面操作＋思考時間」を 1 つの分岐にまとめて生成**します。\n\n### 記入時の注意点\n- 処理区分（`ログイン` / `業務` / `ログアウト`）をまたいで同じコントローラIDを指定すると、処理区分ごとに分割して生成されます（警告を表示します）。シナリオ全体を繰り返す場合は「設定」シートの `loops` を使ってください。\n- 差し込み要素 `transaction` が `ON` の状態で、画面操作単位の `transaction` コントローラを重ねると、親と子の両方が `result.jtl` に記録され `jmeter_report` の画面操作件数が二重に集計されます（グループ化が目的なら `simple` を使用してください）。\n- `While Controller` を使う場合は、条件が永遠に真にならないよう必ず終了条件や回数上限を設けてください。\n",
- "template_guide_md": "## 記入方法\n\n### 入力の流れ\n1. **画面一覧**シートに、ブラウザで操作する順に 1 行 = 1 リクエストで記入します（URL とメソッドが必須）。\n2. ループ・条件分岐・割合実行などを使いたい場合は、**ロジックコントローラ**シートにコントローラを定義し、画面一覧の「コントローラ」列にコントローラID（例: `LC01`）を記入します（簡易指定 `loop:3` 等を直接書くこともできます）。\n3. **設定**シートで、接続先（`base_url`）・スレッド数・ループ回数・ログイン方式・思考時間・JMeter のフォルダなどを記入します。\n4. **差し込み要素**シートで、必要な要素の区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を確認します。\n5. 次のコマンドで JMX を生成し、出力された `JMX名_gui.bat` で JMeter の GUI を開いて実行します。\n```\n.\\jmeter_scrn_tool.bat generate -i input\\scrn_definition.xlsx\n```\n\n### 画面一覧の記入のポイント\n- **画面ID・画面名・操作**が同じ連続した行は、1 つの「画面操作」（Transaction Controller）にまとめ、画面の応答時間（リダイレクト・埋め込みリソース・Ajax を含む）を計測します。\n- **処理区分**は、ログイン画面の表示・ログイン送信を「ログイン」、ログアウトを「ログアウト」、それ以外は空欄（業務）にします。\n- **コントローラ**列に「ロジックコントローラ」シートの ID（例: `LC01`）または簡易書式（例: `loop:3`・`if:${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\")}`・`once`・`foreach:ITEM_ID->CUR_ID`・`throughput:30%`）を記入すると、同じ指定の連続する画面操作をまとめてそのコントローラで囲みます。入れ子は親コントローラIDまたは `>`（例: `LC01 > LC02`）で指定します。\n- **種別**は、画面（HTML）を「画面」（空欄）、画面から呼ぶ非同期通信を「Ajax」にします。\n- **送信データ**の CSRF トークン・ViewState などの hidden 項目は、差し込み要素 `token_carry` が画面から自動で取り出して送るため書かなくてかまいません。\n- **画面検証文字列**には、正しい画面が表示されたことが分かる文字列（例: `<title>メニュー</title>`）を記入します。\n- **正規表現抽出 / CSS抽出 / JSON抽出**で全件抽出（ForEach Controller 用）を行う場合は、`ITEM_ID[-1]=/detail\\?id=([0-9]+)` のように `[-1]`（または `[*]`）を付けます。\n- **変数加算**に `NEXT_ID=ITEM_ID+1`（加算後の変数=加算する変数+数値）と書くと、抽出した値に数値を加算し、次の行から `${NEXT_ID}` で使えます。0 埋めの値（例: `00099`）は、加算後も桁数を保ちます（`00100`）。\n- **思考時間**は、その画面操作の後にユーザーが画面を見て次の操作をするまでの時間です（空欄 = 設定 `think_time_ms` + ばらつき）。\n- **デバッグサンプラー**列に `Y`（または `後` / `前` / `前後` / `DISABLE`）を記入すると、そのリクエストの直後・直前に変数確認用の Debug Sampler を追加します（URL 空欄の行に `Y` 等、または種別=`デバッグ` で単独行として挿入することもできます）。\n- 1 つのセルに複数の値を書く場合は、セル内改行（Alt + Enter）で区切ります。\n- No が `#` で始まる行は読み飛ばします（4 行目の記入のヒントの行も読み込まれません）。\n\n### 差し込み要素の区分と差し込み\n| 指定 | 意味 |\n|---|---|\n| 区分 = 必須 | 画面テストの動作に必要な要素です。JMX の要素名が `[必須]` で始まり、差し込みを OFF / DISABLE にすると、generate が影響を警告します |\n| 区分 = 任意 | 必要に応じて使う要素です。JMX の要素名が `[任意]` で始まり、JMeter の GUI で削除しても他の要素に影響しません |\n| 差し込み = ON | 生成して有効にします |\n| 差し込み = OFF | 生成しません（JMX に入れません） |\n| 差し込み = DISABLE | 無効の状態で生成します（JMeter の GUI で右クリック → 有効（Enable）にすると使えます） |\n\n詳しい使い方: `docs\\JMeter_Scrn_Usage_Guide.xlsx`（`jmeter_scrn_tool.bat manual` で出力）\n手動でコントローラを追加する手順: `docs\\JMeter_Manual_Controller_Guide.xlsx`（`jmeter_scrn_tool.bat controller-guide` で出力）\n",
- "gui_bat": "@echo off\nrem ===========================================================================\nrem  @@STEM@@_gui.bat - opens @@JMX@@ in the JMeter GUI\nrem  (generated by jmeter_scrn_tool @@VERSION@@)\nrem\nrem  1. Check the User Defined Variables (THREADS / RAMP_UP / LOOPS / HOST ...)\nrem     in the GUI, then select Run > Clear All (Ctrl+E).\nrem  2. Press Start (green arrow icon, Ctrl+R).\nrem  3. Watch Summary Report / Aggregate Report / Response Time Graph /\nrem     View Results Tree while the test is running.\nrem  4. Stop with Stop (red STOP sign icon, Ctrl+.) or Shutdown (the next\nrem     icon, Ctrl+,). Shutdown waits for the running requests to finish.\nrem     (LOOPS = -1 repeats the screens until you stop the test.)\nrem  5. Results: results\\@@STEM@@_yyyyMMdd_HHmmss\\ next to this file.\nrem     Excel report: jmeter_report.bat -i <that folder>\nrem\nrem  JMeter folder: SCRN_JMETER_HOME below (setting jmeter_home), JMETER_HOME,\nrem  jmeter.bat on PATH, or the usual folders (C:\\apache-jmeter-5.6.3 ...).\nrem  JMeter options can be added: @@STEM@@_gui.bat -JTHREADS=10 -JLOOPS=1\nrem  The JMeter log of this GUI session: results\\jmeter_gui.log\nrem ===========================================================================\nsetlocal DisableDelayedExpansion\nset \"ERRORLEVEL=\"\nset \"SCRN_JMX=%~dp0@@JMX@@\"\nset \"SCRN_JMETER_HOME=@@JMETER_HOME@@\"\nset \"SCRN_JAVA_HOME=@@JAVA_HOME@@\"\nset \"SCRN_HEAP=@@HEAP@@\"\nif not exist \"%SCRN_JMX%\" (\n  echo [ERROR] JMX not found: \"%SCRN_JMX%\"\n  pause\n  exit /b 1\n)\nif not \"%SCRN_JMETER_HOME%\"==\"\" set \"JMETER_HOME=%SCRN_JMETER_HOME%\"\nif not \"%JMETER_HOME%\"==\"\" if exist \"%JMETER_HOME%\\bin\\jmeter.bat\" goto found\nset \"SCRN_PATH_JMETER=\"\nfor %%F in (jmeter.bat) do set \"SCRN_PATH_JMETER=%%~$PATH:F\"\nif not \"%SCRN_PATH_JMETER%\"==\"\" for %%B in (\"%SCRN_PATH_JMETER%\\..\\..\") do set \"JMETER_HOME=%%~fB\"\nif not \"%JMETER_HOME%\"==\"\" if exist \"%JMETER_HOME%\\bin\\jmeter.bat\" goto found\nfor %%D in (\"C:\\apache-jmeter-5.6.3\" \"C:\\tools\\apache-jmeter-5.6.3\" \"C:\\jmeter\\apache-jmeter-5.6.3\" \"D:\\apache-jmeter-5.6.3\" \"%USERPROFILE%\\apache-jmeter-5.6.3\" \"%ProgramFiles%\\apache-jmeter-5.6.3\") do (\n  if exist \"%%~D\\bin\\jmeter.bat\" (\n    set \"JMETER_HOME=%%~D\"\n    goto found\n  )\n)\necho [ERROR] JMeter not found. Set JMETER_HOME, or the setting jmeter_home in\necho         scrn_definition.xlsx and run generate again.\npause\nexit /b 1\n:found\nif not \"%SCRN_JAVA_HOME%\"==\"\" set \"JAVA_HOME=%SCRN_JAVA_HOME%\"\nif not \"%SCRN_JAVA_HOME%\"==\"\" set \"PATH=%SCRN_JAVA_HOME%\\bin;%PATH%\"\nif \"%HEAP%\"==\"\" set \"HEAP=%SCRN_HEAP%\"\nrem JMeter 5.6.3 remembers the selected look and feel in Java Preferences.\nrem For Windows, default to 100%% before Swing starts. JVM_ARGS can override DDRAW.\n\"%SystemRoot%\\System32\\reg.exe\" query \"HKCU\\Software\\JavaSoft\\Prefs\\org\\apache\\jmeter\\gui\\action\" /v laf.command 2>nul | \"%SystemRoot%\\System32\\find.exe\" /i \"laf:com.sun.java.swing.plaf.windows./Windows/Look/And/Feel\" >nul\nif not errorlevel 1 if not defined DDRAW set \"DDRAW=-Dsun.java2d.uiScale=1.0\"\nif not exist \"%~dp0results\" mkdir \"%~dp0results\"\ncd /d \"%~dp0\"\necho JMeter : %JMETER_HOME%\necho JMX    : %SCRN_JMX%\necho HEAP   : %HEAP%\necho Log    : %~dp0results\\jmeter_gui.log\necho Starting the JMeter GUI (it may take a while). Keep this window open.\ncall \"%JMETER_HOME%\\bin\\jmeter.bat\" -t \"%SCRN_JMX%\" -j \"%~dp0results\\jmeter_gui.log\" %*\nexit /b %ERRORLEVEL%\n",
- "gui_guide": "================================================================================\n  JMeter 画面テスト GUI での実行手順（@@JMX@@）\n  jmeter_scrn_tool @@VERSION@@ で生成（@@DATE@@ / 入力: @@INPUT@@）\n================================================================================\n\nこの JMX は、JMeter の GUI で開き、GUI の開始ボタンで実行する画面テストです。\n実行中は GUI のリスナー（集計レポートなど）で監視し、GUI の停止ボタンで止めます。\n\n--------------------------------------------------------------------------------\n■ この JMX の内容\n--------------------------------------------------------------------------------\n  スレッド数（同時ユーザー数） : @@THREADS@@        （共通変数 THREADS）\n  ランプアップ（秒）           : @@RAMP@@        （共通変数 RAMP_UP）\n  ループ回数                   : @@LOOPS@@        （共通変数 LOOPS。-1 = 停止ボタンで止めるまで無限）\n  実行時間                     : @@DURATION@@\n  思考時間の倍率（%）          : @@THINK@@        （共通変数 THINK_TIME_RATE。0 = 思考時間なし）\n  ログイン方式                 : @@LOGIN@@\n  結果の出力先                 : @@RESULT@@\\@@STEM@@_日時\\  （~ は JMX のフォルダ）\n\n  接続先（共通変数）:\n@@HOSTS@@\n\n  画面操作（上から順に実行。S01_～ の名前で応答時間を計測）:\n@@SCREENS@@\n\n  差し込み要素（[必須] / [任意] = 差し込み）:\n@@ELEMENTS@@\n\n--------------------------------------------------------------------------------\n■ 1. 実行前の準備\n--------------------------------------------------------------------------------\n  (1) Java 17 以上と Apache JMeter 5.6.3 をインストールします。\n  (2) テストデータ（ログインユーザーなど。data\\users.csv）を実際の値に書き換えます。\n      jmeter_csv_editor.bat で開くと、JMeter が読める形かを確かめながら編集できます。\n  (3) （任意）テスト用の LAN に接続した直後は、ウォームアップで接続先の名前解決を確かめます。\n        warmup\\warmup.bat -TargetFile warmup\\@@STEM@@_targets.txt\n      最後に「RESULT: OK」と表示されてから JMeter を起動してください。\n\n--------------------------------------------------------------------------------\n■ 2. JMeter の GUI で JMX を開く\n--------------------------------------------------------------------------------\n  次のどれかで開きます。\n    ・@@STEM@@_gui.bat をダブルクリック（JMeter の場所は設定 jmeter_home / 環境変数 JMETER_HOME）\n    ・jmeter_scrn_tool.bat gui -t <JMX のフォルダ>\\@@JMX@@\n    ・JMeter の bin\\jmeter.bat を起動し、メニュー［ファイル］→［開く］で @@JMX@@ を選ぶ\n  GUI の左のツリーの「[必須] 共通変数」を選び、THREADS・RAMP_UP・LOOPS・HOST などを確認します。\n  値は ${__P(名前,既定値)} の形です。変える場合は、値の欄をそのまま数値・ホスト名に書き換えます\n  （例: ${__P(THREADS,5)} → 10）。動作確認だけなら THREADS = 1・LOOPS = 1・THINK_TIME_RATE = 0 にします。\n\n--------------------------------------------------------------------------------\n■ 3. 実行（開始ボタン）\n--------------------------------------------------------------------------------\n  (1) メニュー［実行］→［全て消去］（Clear All。Ctrl+E）で、前回の表示を消します。\n  (2) ツールバーの「開始」ボタン（Start。緑の右向き矢印。Ctrl+R）を押します。\n      右上の数字（例: @@THREADS@@/@@THREADS@@）が、動いているスレッド数 / 全スレッド数です。\n      ※「開始(タイマを無視)」（Start no pauses）は思考時間を飛ばすため、動作確認のときだけ使います。\n\n--------------------------------------------------------------------------------\n■ 4. 実行中の監視\n--------------------------------------------------------------------------------\n  ・[必須] 集計レポート（Summary Report）: 監視の中心。S01_～ が画面操作、S01-1_～ がリクエストです。\n      # Samples = 件数 / Average = 平均応答時間（ms）/ Max = 最大 / Error % = エラー率 /\n      Throughput = 1 秒（/sec）または 1 分（/min）あたりの件数\n@@GRAPHS@@\n@@VIEW_TREE@@\n  ・ログビューア: 右上の黄色い三角（警告・エラーの件数）をクリックすると jmeter.log（セッション切れ・ログイン失敗の警告）を表示\n  エラー率が増える・応答時間が伸び続ける場合は、停止して原因（サーバのログ・結果ツリー）を確認します。\n\n--------------------------------------------------------------------------------\n■ 5. 停止（ループ回数 -1 = 無限の場合）\n--------------------------------------------------------------------------------\n  ・「停止」ボタン（Stop。赤い STOP 標識のアイコン。Ctrl+.）: 実行中のリクエストを中断してすぐに止めます。\n    中断したリクエストはエラーとして記録されることがあります。\n  ・「シャットダウン」ボタン（Shutdown。停止ボタンの右隣。Ctrl+,）: 実行中のリクエストが終わってから止めます（推奨）。\n  右上の数字が 0/@@THREADS@@ になり、開始ボタンが押せる状態に戻ったら停止の完了です。\n  停止後も「テスト終了処理」が件数を記録し、jmeter.log の写しを結果フォルダに作ります。\n  ※ 実行時間（DURATION）を指定した場合・ループ回数が 1 以上の場合は、自動的に終了します。\n\n--------------------------------------------------------------------------------\n■ 6. 結果の確認と Excel レポート\n--------------------------------------------------------------------------------\n  開始ボタンを押すたびに、@@RESULT@@\\@@STEM@@_日時\\ のフォルダに次のファイルができます。\n    result.jtl        すべての画面操作・リクエストの結果（Excel レポートの元データ）\n    error_detail.xml  失敗したリクエストの送信内容・応答の全文\n    scrn_result.log   1 件 1 行の結果ログ（実行中もメモ帳で確認可）\n    run_info.txt      実行条件（スレッド数など）と終了時の件数\n    jmeter.log        jmeter.log のこのテストの分の写し\n  Excel レポート（画面別統計・時系列・エラー分析など）は次のコマンドで作成します。\n    jmeter_report.bat -i <結果フォルダ>\n    jmeter_report.bat                 （ダイアログで結果フォルダを選択）\n\n詳しい使い方: docs\\JMeter_Scrn_Usage_Guide.xlsx（jmeter_scrn_tool.bat manual で出力）\n",
  "controller_columns": [
   {
    "key": "no",
@@ -2534,8 +2661,8 @@ $script:SpecJson = @'
    ],
    "required": true,
    "width": 16,
-   "hint": "loop / if / while / foreach / once / simple / throughput / switch / random / random_order / interleave / runtime / critical / transaction / include",
-   "desc": "生成する JMeter ロジックコントローラの種類。loop（ループ）/ if（条件）/ while（条件反復）/ foreach（全件反復）/ once（一度だけ）/ simple（グループ化）/ throughput（割合・回数）/ switch（切替）/ random（ランダム1件）/ random_order（順不同）/ interleave（交互）/ runtime（秒数反復）/ critical（排他制御）/ transaction（トランザクション）/ include（外部JMX読込）。日本語名（ループ・条件・一度だけ 等）も可",
+   "hint": "loop / if / while / poll / foreach / once / simple / throughput / switch / random / random_order / interleave / runtime / critical / transaction / include",
+   "desc": "生成する JMeter ロジックコントローラの種類。loop（ループ）/ if（条件）/ while（条件反復）/ poll（非同期完了待ちポーリング）/ foreach（全件反復）/ once（一度だけ）/ simple（グループ化）/ throughput（割合・回数）/ switch（切替）/ random（ランダム1件）/ random_order（順不同）/ interleave（交互）/ runtime（秒数反復）/ critical（排他制御）/ transaction（トランザクション）/ include（外部JMX読込）。日本語名（ループ・条件・ポーリング・一度だけ 等）も可",
    "example": "loop"
   },
   {
@@ -2566,8 +2693,8 @@ $script:SpecJson = @'
    ],
    "required": false,
    "width": 34,
-   "hint": "回数 / 条件式 / 入力->出力 / 割合% / 秒数 / ロック名 / パス",
-   "desc": "コントローラ種別ごとの主設定。loop: ループ回数（正の整数 / -1=無限 / ${変数}）/ if・while: 条件式（${__jexl3(...)} や ${__groovy(...)}）/ foreach: 入力変数->出力変数（例: ITEM_ID->CUR_ITEM_ID）/ throughput: 割合（30%）または回数（5）/ switch: 選択値（0, 1, 要素名, ${VAR}）/ runtime: 秒数 / critical: ロック名 / include: 外部JMXのパス",
+   "hint": "回数 / 条件式 / 変数=完了値 / 入力->出力 / 割合% / 秒数 / ロック名 / パス",
+   "desc": "コントローラ種別ごとの主設定。loop: ループ回数（正の整数 / -1=無限 / ${変数}）/ if・while: 条件式（${__jexl3(...)} や ${__groovy(...)}）/ poll: 変数名=完了値（例: JOB_STATUS=DONE、複数値はカンマ区切り、継続値は JOB_STATUS!=PENDING）/ foreach: 入力変数->出力変数（例: ITEM_ID->CUR_ITEM_ID）/ throughput: 割合（30%）または回数（5）/ switch: 選択値（0, 1, 要素名, ${VAR}）/ runtime: 秒数 / critical: ロック名 / include: 外部JMXのパス",
    "example": "3"
   },
   {
@@ -2582,7 +2709,7 @@ $script:SpecJson = @'
    "required": false,
    "width": 28,
    "hint": "キー=値（改行 / ; 区切り）",
-   "desc": "追加オプション（「キー=値」を改行または ; 区切り）。共通: prop=変数名（共通変数と -J プロパティを自動登録。loop/runtime/throughput/switch で有効）。if: use_expression=true, evaluate_all=false。foreach: start=0, end=5, separator=true。throughput: style=percent|total, per_thread=false。random/interleave: ignore_sub_controllers=false, across_threads=false。transaction: parent=false, include_timers=false",
+   "desc": "追加オプション（「キー=値」を改行または ; 区切り）。共通: prop=変数名（共通変数と -J プロパティを自動登録。loop/poll/runtime/throughput/switch で有効）、interval_ms=待機ms（while/loop/foreach/poll で待機タイマーを自動生成）。poll: max_count=10, interval_ms=1000, fail_values=ERROR,FAILED, count_var=POLL_CNT, wait_first=false, fail_on_timeout=true, fail_action=next_iteration。if: use_expression=true, evaluate_all=false。foreach: start=0, end=5, separator=true。throughput: style=percent|total, per_thread=false。random/interleave: ignore_sub_controllers=false, across_threads=false。transaction: parent=false, include_timers=false",
    "example": "prop=SEARCH_LOOPS"
   },
   {
@@ -2597,7 +2724,7 @@ $script:SpecJson = @'
    "required": false,
    "width": 12,
    "hint": "画面操作 / リクエスト",
-   "desc": "画面操作（既定）= Transaction Controller とその思考時間の外側を囲む / リクエスト = Transaction Controller の内側で個別 HTTP リクエストを囲む（画面表示中の Ajax ポーリング等）",
+   "desc": "画面操作（poll 以外の既定）= Transaction Controller とその思考時間の外側を囲む / リクエスト（poll の既定）= Transaction Controller の内側で個別 HTTP リクエストを囲む（画面表示中の Ajax ポーリング等）",
    "example": "画面操作"
   },
   {
@@ -2670,26 +2797,3457 @@ $script:SpecJson = @'
    "enabled": "Y",
    "id": "LC05",
    "parent_id": "",
-   "type": "while",
+   "type": "poll",
    "name": "集計完了待ちAjaxポーリング",
-   "value": "${__jexl3(\"${JOB_STATUS}\" != \"DONE\")}",
-   "options": "",
+   "value": "JOB_STATUS=DONE",
+   "options": "max_count=10;interval_ms=1000;fail_values=ERROR,FAILED",
    "scope": "リクエスト",
-   "comment": "適用単位=リクエストにすると Transaction Controller の内側で個別リクエストを繰り返します。DONE にならないと繰り返しが終わらないため、実際には回数の上限も条件に加えます（手動コントローラ追加手順書のポーリングの例を参照）"
+   "comment": "非同期処理の完了待ちポーリング（初期化・回数上限・待機タイマー・タイムアウト/エラー検出を自動生成。max_count や interval_ms 省略時は設定シートの値を使用）"
+  },
+  {
+   "no": "#例6",
+   "enabled": "Y",
+   "id": "LC06",
+   "parent_id": "",
+   "type": "while",
+   "name": "カスタム条件ポーリング（待機間隔指定）",
+   "value": "${__groovy(vars.get('STATE') == 'PENDING' && ((vars.get('COUNT') ?: '0') as int) < 10)}",
+   "options": "interval_ms=1000",
+   "scope": "リクエスト",
+   "comment": "独自の While 条件に interval_ms=1000 を指定すると、待機用の Constant Timer も自動生成されます"
   }
- ],
- "controller_guide_md": "# JMeter 自動生成 JMX への独自コントローラ手動追加手順書\n\n本書は、`jmeter_scrn_tool`（v@@VERSION@@）で自動生成した画面テスト用 JMX ファイル（例: `output\\scrn_test.jmx`）に対して、**JMeter 5.6.3 の GUI または XML 直接編集で独自にロジックコントローラを手動で追加・設定するための手順書**です（作成日: @@DATE@@）。\n\nJMeter のツリーを初めて編集する方でも作業できるよう、バックアップ手順・GUI のクリック単位の操作・全 16 種のコントローラ設定カタログ・実践レシピ・自動生成要素（CSRF トークン／セッション切れ検出／思考時間／Excel レポート）との共存ルール・XML を直接編集するためのテンプレート・トラブル対処をまとめています。\n\n> **はじめに確認**: ループ（Loop）・条件分岐（If / Switch）・条件反復（While）・全件反復（ForEach）・一度だけ実行（Once Only）・割合制御（Throughput）・ランダム／交互実行・ランタイム・排他制御（Critical Section）・シンプル／トランザクション／インクルードといった標準コントローラは、**`scrn_definition.xlsx` の「ロジックコントローラ」シートと「画面一覧」の「コントローラ」列（definition定義）でも自動生成可能**です。まず「1.全体像と使い分け」で、definition定義と手動追加のどちらが適しているかを確認してください。\n\n## 1.全体像と使い分け\n<!-- summary: definition定義と手動追加の使い分け、自動生成JMXのツリー構造、手動編集の決まり -->\n\n### definition定義でできること vs 手動追加が必要なケース\n`jmeter_scrn_tool` で再生成（`generate`）を行うと、JMX ファイルは最新の定義から作り直されます（元の JMX は `.bak` に退避されます）。そのため、**definition定義で表現できるものは定義ファイルに書き、定義ファイルでは表現しにくい高度なカスタマイズや一時的な検証だけを手動追加で行う**のが運用の基本です。\n\n<!-- cols: 30,44,44 -->\n| やりたいこと | 推奨方法 | 理由・補足 |\n|---|---|---|\n| 検索～詳細を N 回ループする、抽出成功時のみ次画面へ進む、30% のユーザーだけ別画面を開く、Ajax ポーリング、全件 ForEach、排他制御 | **definition定義**（「ロジックコントローラ」シート + 「画面一覧」の「コントローラ」列） | `generate` を何度やり直しても設定が消えず、Excel/CSV で構成レビュー・バージョン管理ができる |\n| 共通操作を **Test Fragment + Module Controller** で複数箇所から呼び出す | **手動追加**（JMeter GUI） | Test Fragment の配置とツリーパスの参照指定が GUI 操作に向いている |\n| JMeter Plugins の独自コントローラ（Weighted Switch Controller・Parallel Controller・bzm 等）を追加する | **手動追加**（JMeter GUI） | 標準 JMeter 以外のプラグイン要素は GUI で追加・設定する |\n| 既存の JMX に対して試験直前に 1 回だけ試行錯誤（仮のループや分岐、一時的な無効化）を行う | **手動追加**（JMeter GUI） | GUI 上で即座に試行し、確定したら definition定義へ逆反映する（「10.definition反映とBase64復元」） |\n| Loop Controller の中に専用の **CSV Data Set Config** や **Counter** を個別配置し、ループ単位で別 CSV を読み進める | **手動追加**（JMeter GUI） | ループ内専用のローカル CSV やタイマー調整は GUI でのツリー配置が分かりやすい |\n\n### 自動生成 JMX（scrn_test.jmx）の全体ツリー構造と安全な配置場所\n手動でコントローラを追加する前に、**自動生成された JMX のどこに何が入っているか**を正確に把握してください。コントローラを追加・配置する場所は、原則として **`[必須] 画面操作 (Thread Group)` の配下**です。\n\n```\nテストプラン（画面テスト）\n├ [必須] 共通変数 (User Defined Variables)        ← ★変数追加OK（ループ回数等の -J 変数）\n├ [必須] HTTPリクエスト初期値                      ← ×移動・削除しない\n├ [必須] ブラウザ共通ヘッダ                        ← ×移動・削除しない\n├ [必須] クッキー管理・セッション維持              ← ×移動・削除しない\n├ [任意] キャッシュ管理\n├ [任意] 事前処理 (setUp Thread Group)             ← ×業務コントローラを入れない\n│   └ [任意] テスト開始処理 (JSR223 Sampler)\n│\n├ [必須] 画面操作 (Thread Group)                   ← ★★★ 手動コントローラを追加する場所 ★★★\n│   ├ [任意] テストデータ読込 (CSV Data Set Config)  ← スレッドグループ直下（反復ごと1行）\n│   ├ [必須] トークン取得・CSRF/ViewState             ← スレッドグループ直下（配下全リクエストに適用）\n│   ├ [必須] トークン送信・CSRF/ViewState             ← スレッドグループ直下（配下全リクエストに適用）\n│   ├ [必須] セッション切れ検出 (JSR223 Assertion)    ← スレッドグループ直下（業務リクエストに適用）\n│   ├ [任意] 共通エラー画面検出 (Response Assertion)  ← スレッドグループ直下（全リクエストに適用）\n│   │\n│   ├ ───【ログイン区間】───────────────────────────\n│   │  (login_mode=once の場合は「If Controller」で囲まれている)\n│   │  ├ S01_SC01_ログイン_初期表示 (Transaction Controller)\n│   │  │   └ S01-1_ログイン画面 (HTTP Request) + 検証 + ログイン結果の判定\n│   │  ├ [任意] S01 思考時間 (Flow Control Action + Uniform Random Timer)\n│   │  ├ S02_SC01_ログイン_ログインボタン押下 (Transaction Controller)\n│   │  │   ├ S02-1_ログイン認証 (HTTP Request) + 検証 + ログイン結果の判定\n│   │  │   └ S02-2_お知らせ件数 (HTTP Request) + JSON抽出 + ログイン結果の判定\n│   │  └ [任意] S02 思考時間 (Flow Control Action + Uniform Random Timer)\n│   │\n│   ├ ───【業務区間】★★★ 最も安全にコントローラを追加できる領域 ★★★\n│   │  ├ S03_SC02_検索_初期表示 (Transaction Controller)\n│   │  ├ [任意] S03 思考時間\n│   │  ├ S04_SC02_検索_検索ボタン押下 (Transaction Controller)\n│   │  ├ [任意] S04 思考時間\n│   │  ├ S05_SC03_詳細_初期表示 (Transaction Controller)\n│   │  └ [任意] S05 思考時間\n│   │\n│   ├ ───【ログアウト区間】─────────────────────────\n│   │  (login_mode=once の場合は無効状態の Simple Controller で囲まれている)\n│   │  └ S06_SC04_ログアウト_ログアウト (Transaction Controller)\n│   │\n│   └ [任意] 変数確認 (Debug Sampler / 既定は無効)   ← 検証時だけ Ctrl+T で有効化\n│\n├ [任意] 事後処理 (tearDown Thread Group)          ← ×業務コントローラを入れない\n├ [必須] 集計レポート・監視用 (Summary Report)     ← ×移動しない\n├ [任意] 統計レポート / 応答時間グラフ / 結果ツリー\n└ [必須] 結果ファイル出力 result.jtl / エラー詳細 / 結果ログ / 定期サマリー\n```\n\n### 手動で編集するときの 5 つの決まり\n1. **必ず別名コピー（バックアップ）を作ってから編集する**: `scrn_test.jmx` を直接上書きせず、`scrn_test_custom.jmx` のようにコピーするか、元の JMX を退避してください。`generate` を再実行すると同名 JMX は上書きされます（自動退避 `.bak` は作られます）。\n2. **`[必須]` 要素を削除・移動しない**: 共通変数・クッキー管理・トークン取得/送信・セッション切れ検出・集計レポート・結果ファイル出力はスレッドグループ直下／テストプラン直下にあることで全配下へ正しく作用します。\n3. **画面操作（`S0X_...`）とその直後の思考時間（`[任意] S0X 思考時間`）はセットで扱う**: Transaction Controller だけをコントローラ内に移動して思考時間を取り残すと、実行されない画面の思考時間だけ待ったり、ループ内で待ち時間が消えたりします。\n4. **ラベル命名規則（`S01_` / `S01-1_`）を壊さない**: `jmeter_report.bat` は Transaction Controller の応答メッセージとラベル先頭番号（`S01_`、`S01-1_`）を使って画面別統計とリクエスト内訳を紐付けます。手動でリクエストや Transaction Controller を増やす場合も `S07_SC05_画面名_操作` / `S07-1_リクエスト名` の命名規則に合わせてください。\n5. **編集後は必ず「1 スレッド・1 ループ・思考時間 0%・結果ツリー全表示」で動作確認する**: いきなり多スレッド・無限ループで動かさず、意図した回数・順序・条件分岐どおりにリクエストが飛んでいるかを結果ツリーと集計レポートで検証してから本番条件に戻します。\n\n## 2.事前準備とバックアップ\n<!-- summary: バックアップ作成、JMeter GUI の起動、日本語/英語メニュー対照表、検証モード切替手順 -->\n\n### 手順 1：JMX ファイルのバックアップと作業用コピー作成\n編集を始める前に、自動生成された JMX を保護するためコピーを作成します。\n\n```\n# 例：PowerShell で日付付きバックアップを作成し、手動編集用ファイルを用意する\nCopy-Item output\\scrn_test.jmx output\\scrn_test_orig_20261221.jmx\nCopy-Item output\\scrn_test.jmx output\\scrn_test_manual.jmx\n```\n- `output\\scrn_test.jmx` を直接編集した場合でも、後から `generate` を実行すると `scrn_test.jmx.yyyyMMdd_HHmmss.bak` に退避されますが、**最初から別名（例: `scrn_test_manual.jmx`）にしておくと `generate` による意図しない上書きを完全に防げます**。\n- 別名にした JMX は、同じ `output` フォルダに置いてください（`data\\users.csv` や `~/results` などの相対パスは JMX のあるフォルダ基準で解決されるためです）。\n\n### 手順 2：JMeter 5.6.3 の GUI で JMX を開く\n次のいずれかの方法で JMeter GUI を起動します。\n\n1. **生成済みバッチから開く（推奨）**: `output\\scrn_test_gui.bat` をダブルクリックします。別名ファイルを開く場合は、コマンドプロンプト／PowerShell から `.\\jmeter_scrn_tool.bat gui -t output\\scrn_test_manual.jmx` を実行します。\n2. **JMeter 起動後に開く**: JMeter GUI の上部メニューから **［ファイル］→［開く］**（英語: **File → Open**、ショートカット `Ctrl+O`）で対象の `.jmx` を選択します。\n\n### 手順 3：GUI の言語（日本語 / 英語）とメニュー対照表\nJMeter の表示言語は **［オプション］→［言語を選択］**（**Options → Choose Language**）で切り替えられます。環境によって日本語／英語が異なるため、本書では両方併記します。\n\n<!-- cols: 26,34,58 -->\n| 日本語メニュー | 英語メニュー | 用途・ショートカット |\n|---|---|---|\n| 追加 → ロジックコントローラ | Add → Logic Controller | 選択した要素の**末尾の子要素として**コントローラを新規追加 |\n| 親に挿入 → ロジックコントローラ | Insert Parent → Logic Controller | 選択した 1 つまたは複数の要素を**まとめて包み込む親として**コントローラを挿入（最もよく使う操作） |\n| 有効 / 無効 | Enable / Disable | 要素の実行 ON / OFF を切替（`Ctrl+T` でトグル）。コントローラを無効にすると配下すべてが無効になる |\n| 切り取り / コピー / 貼り付け | Cut / Copy / Paste | 要素の移動・複製（`Ctrl+X` / `Ctrl+C` / `Ctrl+V`）。**貼り付けは選択要素の子要素末尾に入る** |\n| 複製 | Duplicate | 選択した要素（配下含む）をすぐ下に丸ごと複製（`Ctrl+Shift+C`） |\n| 削除 | Remove | 選択した要素（配下含む）を削除（`Delete`） |\n| 保存 / 名前を付けて保存 | Save / Save Test Plan as | JMX の保存（`Ctrl+S` / `Ctrl+Shift+S`） |\n| 実行 → 全て消去 | Run → Clear All | すべてのリスナーの表示結果をクリア（`Ctrl+E`） |\n| オプション → ログビューア | Options → Log Viewer | 画面下部に `jmeter.log` をリアルタイム表示（エラーや Groovy の例外をすぐに確かめられる） |\n\n### 手順 4：安全な検証モードに切り替えておく\nコントローラを追加・編集する間は、テスト実行で即座に挙動を確認できるよう次の 4 点を一時的に設定します（本番前に元へ戻します）。\n\n1. 左ツリーの **`[必須] 共通変数 (User Defined Variables)`** をクリックし、次の 3 つの値を一時変更します。\n   - `THREADS`: `1`（元は `${__P(THREADS,5)}` 等。値をメモしてから変更、または起動時 `-Prop THREADS=1,LOOPS=1,THINK_TIME_RATE=0` を使うと、JMX を変えずに済む）\n   - `LOOPS`: `1`（無限ループ `-1` のままテストすると止まらないため必ず `1` にする）\n   - `THINK_TIME_RATE`: `0`（待ち時間を 0 にして検証を高速化）\n2. 左ツリーの **`[任意] 結果ツリー・すべて (View Results Tree)`** で、正常・エラーを問わず実行順序と回数を全件確認できる状態になっていることを確かめます（`view_tree_errors_only=true` で生成した場合は「エラーのみ (Errors)」のチェックを一時的に外します）。\n3. 変数の値を確認したい場合は、画面一覧の「デバッグサンプラー」列（`Y` / `前` / `後` / `前後`）で生成するか、スレッドグループ末尾の **`[任意] 変数確認 (Debug Sampler)`** を右クリック → **［有効］（Enable / `Ctrl+T`）**にする。\n4. 右上の黄色い三角アイコン（またはメニュー **［オプション］→［ログビューア］**）を開き、エラーログが見える状態にしておく。\n\n## 3.GUI基本操作_追加と移動\n<!-- summary: JMeter GUI でコントローラを追加・親に挿入・ドラッグ&ドロップ移動・ネストする詳細手順 -->\n\nJMeter GUI で自動生成された要素にコントローラを追加するには、**3 つの基本操作パターン**があります。ミスが最も少なく安全な「手順 B（親に挿入）」を最初に覚えることをお勧めします。\n\n### 【推奨】手順 B：既存の画面操作を「親に挿入（Insert Parent）」で囲む\nすでにある画面操作（例: `S03 検索初期表示`・`S04 検索実行`・`S05 商品詳細` とそれぞれの思考時間）をそのまま Loop Controller や If Controller で囲みたいときの**最も安全で確実な手順**です。\n\n1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を展開（左端の `>` をクリック）し、囲みたい画面操作が見える状態にします。\n2. 囲みたい要素をすべて**複数選択**します。\n   - 連続する要素を選ぶ場合: 先頭の要素（例: `S03_SC02_検索_初期表示`）をクリックし、**`Shift` キーを押しながら**末尾の要素（例: `[任意] S05 思考時間`）をクリックします。\n   - 飛び飛びではなく連続範囲を選ぶのが原則です。**画面操作の直後にある `[任意] S0X 思考時間` も忘れずに選択範囲に含めてください**。\n3. 選択範囲の上で**右クリック**します。\n4. メニューから **［親に挿入］→［ロジックコントローラ］→ 追加したいコントローラ（例: ［ループコントローラ］）**（英語: **Insert Parent → Logic Controller → Loop Controller**）をクリックします。\n5. 選択したすべての要素が、順番を保ったまま新しいコントローラの配下（1 段インデントされた状態）へまとめて移動します。\n6. 新しく作られたコントローラをクリックし、右ペインで**「名前」**（例: `検索～詳細 3回ループ (Loop Controller)`）と**「コメント」**、および各設定項目（例: ループ回数 `3`）を入力します。\n7. **`Ctrl+S`** で保存します。\n\n```\n【操作前（Shift+クリックで 6 要素を選択）】        【操作後（親に挿入 → ループコントローラ）】\n[必須] 画面操作 (Thread Group)                     [必須] 画面操作 (Thread Group)\n├ S01_SC01_ログイン_初期表示                       ├ S01_SC01_ログイン_初期表示\n├ [任意] S01 思考時間                              ├ [任意] S01 思考時間\n├ S02_SC01_ログイン_ログインボタン押下             ├ S02_SC01_ログイン_ログインボタン押下\n├ [任意] S02 思考時間                              ├ [任意] S02 思考時間\n├ ■ S03_SC02_検索_初期表示         ← 選択開始      ├ ▼ 検索～詳細 3回ループ (Loop Controller)  ★新設\n├ ■ [任意] S03 思考時間            ← 選択          │   ├ S03_SC02_検索_初期表示\n├ ■ S04_SC02_検索_検索ボタン押下   ← 選択          │   ├ [任意] S03 思考時間\n├ ■ [任意] S04 思考時間            ← 選択          │   ├ S04_SC02_検索_検索ボタン押下\n├ ■ S05_SC03_詳細_初期表示         ← 選択          │   ├ [任意] S04 思考時間\n├ ■ [任意] S05 思考時間            ← 選択終了      │   ├ S05_SC03_詳細_初期表示\n└ S06_SC04_ログアウト_ログアウト                   │   └ [任意] S05 思考時間\n                                                   └ S06_SC04_ログアウト_ログアウト\n```\n\n> **注意**: 複数選択した状態で「親に挿入」ができるのは、**同じ親の直下にある兄弟要素同士**です。階層が異なる要素（例: Transaction Controller とその中の HTTP Request）を混ぜて選択すると「親に挿入」が意図どおりに動かないため、必ず同じ階層の要素だけを選択してください。\n\n### 手順 A：空のコントローラを新規追加し、既存要素をドラッグ＆ドロップで中に入れる\nまずコントローラを好きな位置に作って設定してから、要素を 1 つずつ（または複数選択して）中へ移動する手順です。\n\n1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を右クリックします。\n2. **［追加］→［ロジックコントローラ］→ 追加したいコントローラ**（英語: **Add → Logic Controller → ...**）をクリックします。\n   - 新しいコントローラは、スレッドグループの**一番下（Debug Sampler のさらに下）**に追加されます。\n3. 新しいコントローラを**ドラッグして希望の位置（例: `S02 思考時間` の下）へ移動**します。\n   - **ドラッグ＆ドロップでは、落とす位置によって結果が 3 通りに変わります**（間違えると階層が崩れます）:\n\n<!-- cols: 24,30,64 -->\n| ドラッグ先の見た目 | マウスカーソルの当て方 | ドロップした結果 |\n|---|---|---|\n| **要素の上端に横線** | ターゲット要素の**少し上側**にカーソルを合わせる | ターゲット要素の**直前（同じ階層の兄）**に挿入される |\n| **要素の下端に横線** | ターゲット要素の**少し下側**にカーソルを合わせる | ターゲット要素の**直後（同じ階層の弟）**に挿入される |\n| **要素全体が枠／色でハイライト** | ターゲット要素の**中央（文字の上）**にカーソルを合わせる | ターゲット要素の**配下（子要素の末尾）**に入る |\n\n4. 続いて、コントローラの中に入れたい要素（`S03_...` や `[任意] S03 思考時間`）をドラッグし、新しいコントローラの**文字の中央（ハイライト状態）**でドロップします。\n5. 最後にツリーの**インデント（字下げ）と縦線**を目視確認し、新しいコントローラを折りたたんだ（左の `v` をクリックして `>` にした）ときに、中に入れたかった要素がすべて一緒に隠れ、関係ない要素（ログアウト等）が残っていることを必ず確認します。\n\n> **ドラッグ＆ドロップを使わない方法**: 移動したい要素を **`Ctrl+X`（切り取り）** し、移動先コントローラをクリックしてから **`Ctrl+V`（貼り付け）** をすると、そのコントローラの子要素の末尾に確実に入ります。\n\n### 手順 C：入れ子（ネスト）の作り方・階層を戻す方法・Undo の注意点\n- **コントローラの中に別のコントローラを入れ子にする**:\n  - 親コントローラ配下にある特定の画面操作（例: `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［If コントローラ］** を選びます。\n  - または、親コントローラを右クリック → **［追加］→［ロジックコントローラ］** で子コントローラを追加します。\n- **コントローラから要素を外へ出す**:\n  - 外に出したい要素をドラッグし、親コントローラ自身の**少し下側（下端に横線が出る位置）**または**少し上側（上端に横線が出る位置）**でドロップします。\n- **間違えて `S03` の中に `S04` を入れてしまった / 戻したいとき**:\n  - JMeter 5.6.3 には **`Ctrl+Z`（元に戻す / Undo）** がありますが、設定によって無効な場合や一部操作が戻らない場合があります。\n  - **最も確実な復旧方法**: 慌てて上書き保存（`Ctrl+S`）をせず、メニュー **［ファイル］→［開く］** で保存前の JMX を開き直すか、手順 1 で作ったバックアップから復元してください。\n\n### 思考時間（Flow Control Action）の配置ルール\n自動生成 JMX では、各画面操作の後ろに `[任意] S0X 思考時間 (Flow Control Action)` が兄弟要素として並んでいます。コントローラ種別によって最適な配置が異なります。\n\n<!-- cols: 26,34,58 -->\n| コントローラ種別 | 思考時間の正しい配置 | 誤った配置で起きる問題 |\n|---|---|---|\n| **Loop / While / ForEach / Runtime / If / Once Only** | 各画面操作の直後にそのまま一緒に中へ入れる（`S03` → `S03思考` → `S04` → `S04思考`） | 思考時間を外に残すとループ内の操作が待ち時間なしで続けて実行され、負荷が大きくなりすぎる。逆に If で飛ばした画面の思考時間が外に残ると、画面を実行していないのに待ち時間だけ発生する |\n| **Random / Random Order / Interleave / Switch** | **必ず 1 画面操作＋その思考時間を 1 個の `Simple Controller` で包んでから**配下に置く | 思考時間を直接兄弟として置くと、Random / Switch / Interleave が**思考時間だけを実行して HTTP リクエストを送らない**ことがある |\n| **Throughput / Critical Section** | 画面操作と一緒に中へ入れる（ただし Critical Section ではロック保持時間を最小化するため、最後の思考時間はロックの外に出すのが望ましい） | Critical Section の中に長い思考時間を入れると、思考中も他スレッドをブロックしスループットが激減する |\n\n## 4.コントローラ別設定カタログ\n<!-- summary: JMeter 5.6.3 の全 16 種ロジックコントローラの画面項目・入力例・使いどころの一覧 -->\n\nJMeter 5.6.3 標準のロジックコントローラ全 16 種のリファレンスです。GUI のメニュー名（日本語／英語）、設定項目、推奨値、注意点をすべてまとめています。\n\n### 全 16 種ロジックコントローラ早見表\n<!-- cols: 22,24,18,54 -->\n| 日本語名 | 英語名（GUI） | XML タグ | 主な用途・動き |\n|---|---|---|---|\n| ループコントローラ | Loop Controller | `LoopController` | 配下の要素を指定回数（または `-1` で無限）繰り返す |\n| If コントローラ | If Controller | `IfController` | 条件式が `true` のときだけ配下を実行する |\n| While コントローラ | While Controller | `WhileController` | 条件が `false` になるまで配下を繰り返す（ポーリング・ページ送り等） |\n| ForEach コントローラ | ForEach Controller | `ForeachController` | `VAR_1`, `VAR_2`… の連続変数を 1 つずつ取り出して配下を繰り返す |\n| 一度だけ実行コントローラ | Once Only Controller | `OnceOnlyController` | 親ループ（スレッドグループ等）の **1 回目の反復だけ** 配下を実行する |\n| シンプルコントローラ | Simple Controller | `GenericController` | 制御は行わず、要素をフォルダのようにグループ化・一括有効/無効化する |\n| トランザクションコントローラ | Transaction Controller | `TransactionController` | 配下の全リクエストの合計応答時間を 1 つのトランザクションとして計測する |\n| スループットコントローラ | Throughput Controller | `ThroughputController` | 配下の実行割合（%）または総実行回数を制御する |\n| Switch コントローラ | Switch Controller | `SwitchController` | 番号（`0,1,…`）または子要素名に一致する **1 つだけ** を実行する |\n| ランダムコントローラ | Random Controller | `RandomController` | 配下の子要素から毎回 **ランダムに 1 つだけ** 選んで実行する |\n| ランダム順序コントローラ | Random Order Controller | `RandomOrderController` | 配下の **すべての** 子要素をランダムな順番で 1 回ずつ実行する |\n| インターリーブコントローラ | Interleave Controller | `InterleaveControl` | 親ループの反復ごとに配下の子要素を **先頭から 1 つずつ交互に** 実行する |\n| ランタイムコントローラ | Runtime Controller | `RunTime` | 指定した秒数のあいだ、配下を繰り返し実行する |\n| クリティカルセクションコントローラ | Critical Section Controller | `CriticalSectionController` | 同じロック名を持つ区間を同時に 1 スレッドだけ実行する（排他制御） |\n| モジュールコントローラ | Module Controller | `ModuleController` | テストプラン内の Test Fragment や他コントローラを呼び出して再利用する |\n| インクルードコントローラ | Include Controller | `IncludeController` | 外部の `.jmx`（Test Fragment）を読み込んで実行する |\n\n### 各コントローラの詳細設定項目と記入ルール\n<!-- cols: 22,28,22,46 -->\n| コントローラ | 設定項目（日本語 / 英語） | 推奨設定・入力例 | 詳細説明・間違えやすい点 |\n|---|---|---|---|\n| **Loop Controller** | ループ回数 (Loop Count)<br>無限 (Forever) | `3` または `${SEARCH_LOOPS}`<br>チェック OFF（無限時は ON） | 変数や `${__P(SEARCH_LOOPS,3)}` を書ける。`0` を入れると 1 回も実行されない。スレッドグループのループ回数と掛け算される点に注意（例: TG=2 × Loop=3 → 計 6 回） |\n| **If Controller** | 条件 (Condition)<br>変数式として解釈 (Interpret Condition as Variable Expression?)<br>全子要素で評価 (Evaluate for all children?) | `${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\")}`<br>**チェック ON（強く推奨）**<br>通常チェック OFF | **最重要**: JMeter 5.6.3 では「変数式として解釈」を ON にして `${__jexl3(...)}` または `${__groovy(...)}` を使う。OFF（旧 JavaScript 評価）は非常に遅く非推奨。文字列比較では `\"${VAR}\"` のように二重引用符で囲む |\n| **While Controller** | 条件 (Condition) | `${__jexl3(\"${STATUS}\" != \"DONE\" && ${POLL_CNT} < 20)}` | 空欄 = 配下の直前サンプラーが失敗するまで継続 / `LAST` = 直前サンプラーが成功の間継続 / 式 = 結果が文字列 `false`（大文字小文字無視）になるまで継続。**必ず回数の上限を入れて、無限ループを防ぐ** |\n| **ForEach Controller** | 入力変数プレフィックス (Input variable prefix)<br>開始インデックス (Start index / exclusive)<br>終了インデックス (End index / inclusive)<br>出力変数名 (Output variable name)<br>「_」を付ける (Add \"_\" before number?) | `ITEM_ID`<br>空欄（0 扱い → `_1` から開始）<br>空欄（見つかるまで全件）<br>`CUR_ITEM_ID`<br>**チェック ON** | 開始インデックスは **exclusive（その次の番号から）**、終了インデックスは **inclusive（その番号まで）**。空欄なら `ITEM_ID_1`, `ITEM_ID_2`… が存在しなくなるまで回す。前の抽出要素の Match No. を **`-1`** にする |\n| **Once Only Controller** | 名前・コメントのみ | 設定項目なし | スレッドグループの 1 回目の反復のみ実行。**注意**: Loop Controller の中に置くと、その Loop Controller の各ループでは 1 回目だけ実行されるが、外側のスレッドグループが次の反復に入ると再度 1 回実行される |\n| **Simple Controller** | 名前・コメントのみ | 設定項目なし | 処理のまとまりをフォルダ整理する目的のほか、**Random / Switch / Interleave 配下で「画面操作＋思考時間」を 1 枝にまとめる**ためにも使う |\n| **Transaction Controller** | 親サンプルを生成 (Generate parent sample)<br>タイマー時間を含める (Include duration of timer...) | **チェック OFF**<br>**チェック OFF** | 既に自動生成された `S0X_...` を別の Transaction Controller で囲むと、`jmeter_report` で画面操作件数が二重計上されるため原則重ねない（詳細は「7.自動生成要素との共存と注意点」） |\n| **Throughput Controller** | 実行方式 (Based on)<br>スループット (Throughput)<br>ユーザーごと (Per User) | `Percent Executions`（割合）または `Total Executions`（総回数）<br>`30.0`（%時）または `5`（回数時）<br>通常 OFF（スレッド別なら ON） | `Percent Executions` で `30.0` にすると全体の約 30% の反復で実行される。**注意**: 複数個を並べても排他（合計 100% でどれか 1 つ）にはならず、それぞれ独立に判定される。排他比率にしたい場合は Random 変数＋If/Switch を使う |\n| **Switch Controller** | 切替値 (Switch Value) | `${MENU_NO}` または `0` / `画面A` | 数値なら 0 始まりのインデックス（`0`=1番目, `1`=2番目）、文字列なら**子要素の「名前」に完全一致**する要素を実行。どれにも一致しない場合は名前が `default` の子要素を実行（無ければ 0 番目ではなく何も実行しない。空欄は 0 番目） |\n| **Random Controller** | サブコントローラを無視 (Ignore sub-controller blocks) | 通常 **チェック OFF** | OFF の場合、子に置いた Simple Controller 内の全要素をまとめて 1 塊として実行する。ON にすると子コントローラを無視して中から 1 サンプラーだけ抜くため通常は OFF のままにする |\n| **Random Order Controller** | 名前・コメントのみ | 設定項目なし | 子要素すべてをランダム順に 1 回ずつ実行する。子に画面操作＋思考時間を置く場合は必ず Simple Controller で 1 塊に包む |\n| **Interleave Controller** | サブコントローラを無視 (Ignore sub-controller blocks)<br>スレッドをまたいで交互 (Interleave across threads) | 通常 **チェック OFF**<br>通常 **チェック OFF** | 親の反復 1 回目は 1 番目の子、2 回目は 2 番目の子…と順番に 1 つずつ実行する。「スレッドをまたいで交互」ON だと全スレッド共有の順番で交互に選ばれる |\n| **Runtime Controller** | 実行時間(秒) (Runtime (seconds)) | `60` または `${RUN_SEC}` | 指定秒数に達するまで配下を何度も繰り返す。途中で秒数に達しても実行中のリクエスト完了後に抜ける。`0` にすると 1 回も実行されない |\n| **Critical Section Controller** | ロック名 (Lock Name) | `global_lock`（用途別に `order_lock` 等） | 同じロック名の区間を JVM 内で 1 スレッドずつ直列実行する。ロック名を変数 `${LOCK_KEY}` にしてユーザー種別ごと・データ単位の排他も可能 |\n| **Module Controller** | 実行対象モジュール (Module To Run) | ツリーから Test Fragment や Simple Controller を選択 | テストプラン直下に「追加 → テストフラグメント → テストフラグメント (Test Fragment)」を作り、共通画面操作をそこへ入れておき、複数箇所から Module Controller で呼び出す |\n| **Include Controller** | ファイル名 (Filename) | `fragments/common_search.jmx` | 外部に保存した Test Fragment 用 JMX を読み込む。相対パスは JMX ファイルのあるフォルダ基準（または `includecontroller.prefix`） |\n\n## 5.実践レシピ_ループと反復\n<!-- summary: Loop・While・ForEach・Runtime コントローラを自動生成JMXへ手動追加する具体的ステップ手順 -->\n\n自動生成された `scrn_test.jmx`（ログイン → 検索画面 → 検索実行 → 商品詳細 → ログアウト）をベースにした、そのまま試せる 5 つのレシピです。\n\n### レシピ 1：業務画面（検索→詳細）だけを指定回数繰り返す（Loop Controller）\n**目的**: 1 回のログインで「検索画面 → 検索実行 → 商品詳細」を 3 回繰り返してからログアウトする。さらにループ回数を共通変数 `SEARCH_LOOPS` にして GUI／`-J` から変更できるようにする。\n\n#### ステップ 1：共通変数にループ回数を登録する（推奨）\n1. 左ツリーで **`[必須] 共通変数 (User Defined Variables)`** をクリックします。\n2. 下部の **［追加］（Add）** ボタンを押し、新しい行に次を入力します。\n   - 名前 (Name): `SEARCH_LOOPS`\n   - 値 (Value): `${__P(SEARCH_LOOPS,3)}`\n   - 説明 (Description): `検索～詳細のループ回数（-JSEARCH_LOOPS=値 で変更可）`\n   - （固定でよければこのステップは省略し、ステップ 2 のループ回数欄に直接 `3` と書いても構いません。）\n\n#### ステップ 2：対象の画面操作を Loop Controller で囲む\n1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を展開します。\n2. `S03_SC02_検索_初期表示` をクリックし、**`Shift` キーを押しながら** `[任意] S05 思考時間` をクリックして次の 6 要素をまとめて選択します。\n   - `S03_SC02_検索_初期表示`\n   - `[任意] S03 思考時間`\n   - `S04_SC02_検索_検索ボタン押下`\n   - `[任意] S04 思考時間`\n   - `S05_SC03_詳細_初期表示`\n   - `[任意] S05 思考時間`\n3. 選択範囲を右クリック → **［親に挿入］→［ロジックコントローラ］→［ループコントローラ］**（**Insert Parent → Logic Controller → Loop Controller**）をクリックします。\n4. 挿入された `ループコントローラ` をクリックし、右ペインを設定します。\n   - **名前**: `[任意] 検索～詳細ループ (Loop Controller)`\n   - **コメント**: `検索初期表示～商品詳細を SEARCH_LOOPS 回繰り返す`\n   - **ループ回数**: `${SEARCH_LOOPS}`（変数を使わない場合は `3`。「無限」チェックは OFF）\n5. `Ctrl+S` で保存します。\n\n#### 完成ツリーと期待実行件数（THREADS=1, LOOPS=1, SEARCH_LOOPS=3）\n```\n[必須] 画面操作 (Thread Group)\n├ S01_SC01_ログイン_初期表示                  … 1 回\n├ [任意] S01 思考時間\n├ S02_SC01_ログイン_ログインボタン押下        … 1 回\n├ [任意] S02 思考時間\n├ ▼ [任意] 検索～詳細ループ (Loop Controller: ${SEARCH_LOOPS})\n│   ├ S03_SC02_検索_初期表示                  … 3 回 ★\n│   ├ [任意] S03 思考時間\n│   ├ S04_SC02_検索_検索ボタン押下            … 3 回 ★\n│   ├ [任意] S04 思考時間\n│   ├ S05_SC03_詳細_初期表示                  … 3 回 ★\n│   └ [任意] S05 思考時間\n└ S06_SC04_ログアウト_ログアウト              … 1 回\n```\n\n### レシピ 2：初回ログイン＋業務 5 回反復＋最後にログアウト（ログイン方式との使い分け）\n「ログイン 1 回 → 業務を 5 回 → ログアウト 1 回」を全スレッドで 1 セット（または何回も）回すには、次の 2 通りの作り方があります。\n\n<!-- cols: 26,46,46 -->\n| パターン | 作り方 | 向いている試験 |\n|---|---|---|\n| **パターン A（推奨）**<br>`login_mode = each` + 業務に Loop Controller（5 回） | ログイン（each）→ `[Loop Controller: 5回]`（業務画面）→ ログアウト。反復ごとにクッキーがクリアされ新しいセッションになる | 「ログイン→5回検索→ログアウト」を何度も繰り返す長時間の定常負荷試験（セッション枯渇も起きにくい） |\n| **パターン B**<br>`login_mode = once` + ログアウトは実行しない | `login_mode = once` なら、そもそも初回だけログインし業務画面だけを `LOOPS` 回繰り返す（Loop Controller 不要）。セッション切れ時も自動再ログインしてくれる | ログインしっぱなしで業務画面を繰り返す負荷試験 |\n\n### レシピ 3：完了ステータスになるまで Ajax ポーリングを繰り返す（While Controller ＋ 安全上限）\n**目的**: 集計ボタン押下（`S04`）の後、進捗確認 Ajax（`/api/job/status`）をレスポンス JSON の `$.status` が `\"DONE\"` になるまで 2 秒間隔で最大 20 回ポーリングする。\n\n1. 進捗確認 Ajax の HTTP リクエスト（例: `S04-2_進捗確認`）に **JSON Extractor** があること（または右クリック → 追加 → 後処理 → JSON抽出 で追加）を確認します。\n   - 作成する変数名 (Names of created variables): `JOB_STATUS`\n   - JSON Path 式 (JSON Path expressions): `$.status`\n   - デフォルト値 (Default Values): `PENDING`\n2. While の無限ループを防ぐため、ポーリングした回数を数える変数 `POLL_CNT` を用意します。\n   - **ループの前に 1 回だけ初期化する**: ループに入る前のリクエスト（例: 集計を開始する `S04-1`）の配下に「追加 → 後処理 → JSR223 PostProcessor」を追加し、次を書きます。\n     ```groovy\n     vars.put('JOB_STATUS', 'PENDING')\n     vars.put('POLL_CNT', '0')\n     ```\n   - **ポーリングのたびに 1 を足す**: 進捗確認 Ajax（`S04-2`）の配下に「追加 → 後処理 → JSR223 PostProcessor」を追加し、次を書きます。\n     ```groovy\n     vars.put('POLL_CNT', String.valueOf(((vars.get('POLL_CNT') ?: '0') as int) + 1))\n     ```\n   - 初期化を進捗確認 Ajax の前処理（PreProcessor）に書かないでください。ポーリングのたびに回数が 0 に戻り、上限が効かなくなります。\n3. 進捗確認 Ajax（とポーリング間隔用の `Flow Control Action` 一時停止 2000ms）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［While コントローラ］** を選びます。\n4. `While コントローラ` の **条件 (Condition)** に次を入力します。\n   ```\n   ${__jexl3(\"${JOB_STATUS}\" != \"DONE\" && ${POLL_CNT} < 20)}\n   ```\n5. **配置位置の選択**:\n   - ポーリング完了までを 1 回の画面操作応答時間に含めたい場合: `S04_...`（Transaction Controller）の**内側**に `While コントローラ` を置きます。\n   - ポーリング自体を独立した操作として別計測したい場合: `S04` の**後ろ（外側）**に `While コントローラ` を置きます。\n\n> **重要（無限ループ対策）**: While Controller で `\"${JOB_STATUS}\" != \"DONE\"` だけを書くと、サーバがエラーを返したり画面構造が変わったりして `DONE` が返らないときに**スレッドが永久に抜けられなくなります**。必ず `&& ${POLL_CNT} < 20` のような回数の上限も条件に入れてください。\n\n### レシピ 4：検索結果の全件に対して詳細画面を順番に開く（抽出 Match No. `-1` ＋ ForEach Controller）\n**目的**: `S04-1_検索実行` の HTML に含まれるすべての商品リンク（`/detail?id=101`, `/detail?id=102`, ...）を抽出し、その全件に対して `S05_SC03_詳細_初期表示` を順番に実行する。\n\n1. `S04-1_検索実行` の配下にある **`正規表現抽出 ITEM_ID (Regular Expression Extractor)`** をクリックします。\n2. **一致番号 (Match No.)** を `1` から **`-1`** に変更します。\n   - これにより JMeter は `${ITEM_ID_1}=101`, `${ITEM_ID_2}=102`, ..., `${ITEM_ID_matchNr}=2` を自動作成します。\n3. 左ツリーで `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間` の 2 つを選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ForEach コントローラ］** を選びます。\n4. `ForEach コントローラ` の右ペインを設定します。\n   - **名前**: `[任意] 検索結果全件の詳細閲覧 (ForEach Controller)`\n   - **入力変数プレフィックス (Input variable prefix)**: `ITEM_ID`\n   - **開始インデックス (Start index for loop (exclusive))**: 空欄（`_1` から開始。2 件目からなら `1`）\n   - **終了インデックス (End index for loop (inclusive))**: 空欄（全件。最大 5 件までにする場合は `5`）\n   - **出力変数名 (Output variable name)**: `CUR_ITEM_ID`\n   - **数字の前に \"_\" を付ける (Add \"_\" before number?)**: **チェック ON**\n5. `S05-1_商品詳細` の HTTP リクエストをクリックし、パラメータ `id` の値を `${ITEM_ID}` から **`${CUR_ITEM_ID}`** に書き換えます。\n6. 検証: 検索結果が 2 件なら `S05-1_商品詳細` が `?id=101` と `?id=102` で **2 回** 実行されます。\n\n### レシピ 5：一定時間（例：60 秒間）だけ業務操作を反復する（Runtime Controller）\n**目的**: ログイン後、60 秒間ずっと検索～詳細を繰り返し、60 秒経過したらログアウトする。\n\n1. 業務の画面操作一式（`S03`～`[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ランタイムコントローラ］**（**Runtime Controller**）を選びます。\n2. **実行時間(秒) (Runtime (seconds))** に `60`（または共通変数 `${BIZ_RUNTIME_SEC}`）を入力します。\n3. 確認ポイント: Runtime Controller は配下を実行し終わったタイミングで経過秒数を判定して抜けるため、ちょうど 60.0 秒ではなく「60 秒を超えた直後の画面操作完了時」に次（ログアウト）へ進みます。\n\n## 6.実践レシピ_条件分岐と比率\n<!-- summary: If・Throughput・Random・Interleave・Switch・OnceOnly・CriticalSection・Module Controller の実践レシピ -->\n\n### レシピ 6：検索結果があるときだけ詳細画面へ進む（If Controller）\n**目的**: `S04-1_検索実行` で `ITEM_ID` が抽出できたとき（`NOT_FOUND` でないとき）だけ `S05_SC03_詳細_初期表示` を実行する。\n\n1. `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間` の 2 つを選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［If コントローラ］** を選びます。\n2. `If コントローラ` の右ペインを設定します。\n   - **名前**: `[任意] 商品IDありのときのみ詳細表示 (If Controller)`\n   - **条件 (Condition)**:\n     ```\n     ${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\" && \"${ITEM_ID}\" != \"\")}\n     ```\n     （Groovy で書く場合: `${__groovy(vars.get(\"ITEM_ID\") != null && vars.get(\"ITEM_ID\") != \"NOT_FOUND\")}`）\n   - **変数式として条件を解釈 (Interpret Condition as Variable Expression?)**: **必ずチェック ON**\n   - **全子要素に対して評価 (Evaluate for all children?)**: **チェック OFF**（分岐入口で 1 回だけ判定。途中で変数が変わり各子要素ごとに再判定したい場合のみ ON）\n\n> **If Controller でよく使う条件式チートシート（`Interpret Condition as Variable Expression?` = ON）**:\n> - 文字列一致: `${__jexl3(\"${ROLE}\" == \"ADMIN\")}`\n> - 数値比較: `${__jexl3(${NOTICE_COUNT} > 0)}`（変数が未設定の場合がある場合は Groovy: `${__groovy(((vars.get(\"NOTICE_COUNT\") ?: \"0\") as int) > 0)}`）\n> - 直前のリクエストが成功したか: `${JMeterThread.last_sample_ok}`（変数そのものが `true`/`false` なので、そのまま書ける）\n> - ランダム確率 30%: `${__groovy(java.util.concurrent.ThreadLocalRandom.current().nextInt(100) < 30)}`\n\n### レシピ 7：操作比率を再現する（Throughput Controller vs 排他確率分岐）\n業務シナリオでは「全ユーザーのうち 30% だけが CSV ダウンロード画面を開く」「検索 70% / 登録 20% / 削除 10%」といった比率制御がよく使われます。**独立比率**か**排他比率（合計 100% で必ず 1 つだけ実行）**かで作り方が異なります。\n\n#### パターン 7A：独立比率（例: 30% の反復だけオプション画面を追加実行する → Throughput Controller）\n1. 対象画面操作（例: `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［スループットコントローラ］** を選びます。\n2. 右ペインを設定します。\n   - **Based on**: `Percent Executions`（実行割合）\n   - **スループット (Throughput)**: `30.0`\n   - **ユーザーごと (Per User)**: 全スレッド合計で 30% なら **OFF**、各スレッドそれぞれ 30% なら **ON**。\n\n#### パターン 7B：排他比率（例: 検索 70% / 登録 20% / 出力 10% で必ずどれか 1 つを実行する）\nThroughput Controller を 3 つ（70%・20%・10%）並べても、**それぞれ独立に判定されるため「0 個実行」や「2 個同時実行」が起きます**。必ずどれか 1 つだけを実行する場合は、次の手順で作ります（比率は乱数で決まるため、件数が少ないうちは指定した比率からずれます）。\n1. 分岐の直前に **Random Variable**（追加 → 設定エレメント → ランダム変数）を置く:\n   - 変数名: `BRANCH_RND` / 最小値: `1` / 最大値: `100`\n2. 3 つの **If コントローラ** を並べる:\n   - 検索（70%）: `${__jexl3(${BRANCH_RND} <= 70)}`\n   - 登録（20%）: `${__jexl3(${BRANCH_RND} > 70 && ${BRANCH_RND} <= 90)}`\n   - 出力（10%）: `${__jexl3(${BRANCH_RND} > 90)}`\n\n### レシピ 8：複数画面からランダムに 1 つ選ぶ / 順不同 / 交互に実行（Random / Random Order / Interleave）\n**重要**: 画面操作（`S0X_...`）と思考時間（`[任意] S0X 思考時間`）は、**必ず 1 つの `Simple Controller` にまとめてから** `Random / Random Order / Interleave` の直下に置いてください。\n\n1. 分岐先となる各画面操作について、それぞれ `[画面操作 + その思考時間]` の 2 要素を選び、右クリック → **［親に挿入］→［ロジックコントローラ］→［シンプルコントローラ］** で 1 枝にまとめます。\n   - 例: `分岐A_検索`（中に `S03` と `S03思考`）、`分岐B_詳細`（中に `S05` と `S05思考`）\n2. 作成した複数の `Simple Controller`（`分岐A_検索`, `分岐B_詳細`）をまとめて選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ランダムコントローラ］**（またはランダム順序／インターリーブ）を選びます。\n3. **`サブコントローラブロックを無視 (Ignore sub-controller blocks)` は必ずチェック OFF** のままにします。\n\n```\n▼ [任意] メニューランダム選択 (Random Controller / Ignore sub-controller = OFF)\n├ ▼ 分岐A_検索 (Simple Controller)          ← 1 番目の候補（全体で 1 塊）\n│   ├ S03_SC02_検索_初期表示 (Transaction Controller)\n│   └ [任意] S03 思考時間 (Flow Control Action)\n└ ▼ 分岐B_詳細 (Simple Controller)          ← 2 番目の候補（全体で 1 塊）\n    ├ S05_SC03_詳細_初期表示 (Transaction Controller)\n    └ [任意] S05 思考時間 (Flow Control Action)\n```\n\n### レシピ 9：CSV の値や変数に応じて実行ルートを切り替える（Switch Controller）\n**目的**: `data\\users.csv` に `ROLE` 列（`ADMIN` / `USER` / `GUEST`）を追加し、ログインユーザーの権限ごとに違う業務画面を実行する。\n\n1. `data\\users.csv` に `ROLE` 列を追加し、各ルート用の画面操作（＋思考時間）をそれぞれ **Simple Controller** で包みます。\n2. 各 Simple Controller の**「名前」**を CSV の値と**完全一致**させます（例: `ADMIN`, `USER`, `default`）。\n   - ※名前が `default` の子要素を用意しておくと、どの名前にも一致しない場合のフォールバックになります。\n3. それらの Simple Controller をまとめて選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［Switch コントローラ］** を選びます。\n4. `Switch コントローラ` の **切替値 (Switch Value)** に **`${ROLE}`** と入力します。\n\n### レシピ 10：マスタ更新など同時実行を避けたい区間を排他制御する（Critical Section Controller）\n1. 排他制御したい画面操作（例: `S05_SC03_マスタ更新_保存ボタン押下`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［クリティカルセクションコントローラ］** を選びます。\n   - **ポイント**: 画面操作の直後にある**思考時間は Critical Section の外側に残してください**（思考時間中まで他スレッドを待たせないため）。\n2. **ロック名 (Lock Name)** に用途が分かる名前（例: `master_update_lock`）を入力します。異なるロック名同士は互いにブロックしません。\n\n### レシピ 11：共通画面操作を再利用する（Test Fragment ＋ Module Controller）\n「検索して詳細を見る」という一連の操作を、シナリオ内の複数箇所（例: 変更前確認と変更後確認）から重複なく呼び出したいときの定番構成です。\n\n1. 左ツリー最上位の **テストプラン** を右クリック → **［追加］→［テストフラグメント］→［テストフラグメント (Test Fragment)］** を追加します（Test Fragment 自体は単体では実行されません）。\n2. 共通化したい画面操作一式を Test Fragment の配下へ移動（またはコピー）します。見やすくするため中に Simple Controller（例: `共通_検索フロー`）を置いて整理します。\n3. 呼び出したい場所（スレッドグループ内の任意の位置）を右クリック → **［追加］→［ロジックコントローラ］→［モジュールコントローラ (Module Controller)］** を追加し、目的の位置へ移動します。\n4. `モジュールコントローラ` をクリックし、右ペインの「実行対象モジュール (Module To Run)」ツリーから **`共通_検索フロー`** を選択して保存します。\n\n## 7.自動生成要素との共存と注意点\n<!-- summary: CSRF自動引継ぎ・セッション切れ検出・ログイン制御・CSV読込・思考時間・jmeter_report との相互作用と注意点 -->\n\n`jmeter_scrn_tool` が自動生成した JMX には、画面テストを正しく動かすための仕組み（トークン自動引継ぎ・セッション切れ検出・ログイン判定・レポート集計）が組み込まれています。手動でコントローラを追加する際は、**以下の 6 つの相互作用を必ず理解したうえで配置してください**。\n\n### 1. スコープの法則（スレッドグループ直下の自動生成要素はどう作用するか）\nJMeter では、**PreProcessor / PostProcessor / Assertion / Timer / Config Element は「同じ親の配下にあるすべての子孫サンプラー」に自動的に適用**されます。\n\n<!-- cols: 30,22,66 -->\n| 自動生成要素（配置場所） | 手動追加コントローラ配下への影響 | 注意点 |\n|---|---|---|\n| `トークン取得` / `トークン送信`<br>（スレッドグループ直下） | **そのまま自動で効く** | コントローラで何段ネストしても、HTML 応答から CSRF / ViewState を取り出し、次の POST に自動で付け続けてくれる |\n| `セッション切れ検出`<br>（スレッドグループ直下） | **そのまま自動で効く** | 業務区間の全リクエストに適用される。**手動でログイン用サンプラーを追加した場合のみ**、パラメータ欄 4 項目目の「対象外ラベル先頭（例: `S01_,S02_`）」にその先頭文字を追加しないとログイン画面自体がセッション切れとして扱われる |\n| `共通エラー画面検出`<br>（スレッドグループ直下） | **そのまま自動で効く** | 手動追加コントローラ配下の全リクエストにも共通エラー文字列チェックが適用される |\n| `CSV Data Set Config`<br>（スレッドグループ直下） | **スレッドグループの 1 反復ごとに 1 行だけ進む** | スレッドグループ直下に置いた CSV は、内側に追加した Loop Controller が 5 回回っても**同じ行のまま（進まない）**。ループのたびに別データを読みたい場合は下の「4. CSV 読み込みタイミング」を参照 |\n\n### 2. CSRF トークン / ViewState 自動引継ぎ（`token_carry`）との兼ね合い\n`token_carry` は直前の HTML 応答から取り出した hidden 項目を `${SCRN_TOKEN_<名前>}` に上書き保持し、次の POST フォーム送信へ自動付与します。\n- **ループで安全に動かすコツ**: Loop Controller の中で POST フォーム送信（例: `POST /search`）を行う場合、**必ずそのフォームを表示する GET 画面（例: `GET /search`）もループの中に含める**か、POST の応答 HTML に最新の CSRF トークンが含まれていることを確認してください（ワンタイムトークン方式のアプリで GET をループ外に置くと、2 回目の POST が 403（CSRF エラー）になります）。\n- **If / Switch で画面を飛ばすときの注意**: 分岐によって前の画面とトークン体系が異なる画面へ飛ぶ場合は、対象フォームの GET を必ず経由させてから POST してください。\n\n### 3. ログイン制御（`login_control`）とログイン方式（`each` / `once`）の注意点\n- **`login_mode = once` の場合**: ログイン区間全体が `[必須] ログイン・未ログインのときだけ実行 (If Controller)` の中に入っています。業務用の Loop Controller 等は、**必ずこのログイン用 If Controller の外側（後ろ）**に置いてください（中に入れると、業務の画面が初回しか実行されません）。\n- **`[必須] S0X-Y ログイン結果の判定 (JSR223 Assertion)` のパラメータ**: ログイン区間の各リクエストに `first` / `middle` / `last` / `only` が設定されています。ログイン区間内のリクエスト順序を手動で入れ替えたり削除したりした場合は、**区間の最初を `first`、最後を `last`（1 件だけなら `only`）**に保ってください。\n- **セッション切れやログイン失敗が Loop Controller の中で起きた場合**: `session_expired_action = next_iteration`（既定）は `START_NEXT_ITERATION_OF_THREAD` を発行するため、内側の Loop Controller の残り回数も打ち切ってスレッドグループの次の反復へ進みます（`once` モードでは自動的に再ログインします）。\n\n### 4. CSV Data Set Config（テストデータ）をループごとに進めたい場合\nスレッドグループ直下の `[任意] テストデータ読込 (CSV Data Set Config)` は、ログインユーザー（`users.csv`）をスレッド反復ごとに 1 行読む設計です。\n- **やりたいこと**: ログインは同じユーザー（`users.csv`）のまま、業務の `Loop Controller`（例: 検索 5 回）の中で、**検索キーワードだけを毎回別の値にしたい**。\n- **正しい手順**:\n  1. 検索キーワード用の別 CSV（例: `output\\data\\keywords.csv`、1 行目 `KEYWORD`）を用意します。\n  2. `Loop Controller` の**直下（先頭）**を右クリック → **［追加］→［設定エレメント］→［CSV Data Set Config］** を追加します。\n  3. ファイル名に `data/keywords.csv`、変数名に `KEYWORD`、EOF でリサイクル = `True`、共有モード = `All threads` を設定します。\n  4. ループ内の `POST /search` の送信データに `keyword=${KEYWORD}` と書きます。\n  - **重要**: 既存の `users.csv` を Loop Controller の中へ移動しないでください（ログイン前に `${USER_ID}` が読めなくなります）。ループ用 CSV は**別ファイルとして Loop Controller 直下に新規追加**してください。\n\n### 5. Excel レポート（`jmeter_report.bat`）との整合性\n`jmeter_report.ps1` は `result.jtl` を読み込み、応答メッセージが `Number of samples in transaction : ...` である行を「画面操作（Transaction Controller）」、それ以外の親サンプルを「リクエスト」、末尾 `-0, -1...` を「サブリクエスト」として集計します。\n\n<!-- cols: 30,88 -->\n| 手動編集の内容 | `jmeter_report.bat` への影響と正しい対処 |\n|---|---|\n| Loop / If / While / ForEach / Simple / Once Only / Random / Switch / Throughput / Runtime / Critical Section を追加した | **影響ありません（そのまま正しく集計されます）。** これらのロジックコントローラは JTL にサンプル行を出力しないため、内側の画面操作（`S01_...`）とリクエスト（`S01-1_...`）が実行回数どおり正確に集計されます |\n| 既存の `S03_...` や `S04_...` を**別の Transaction Controller で囲んだ** | **件数が二重に集計されます。** 親の Transaction Controller も子の `S03_...`・`S04_...` も両方「画面操作」として集計され、サマリーの総件数・平均が水増しされます。グループ整理だけなら **Simple Controller** を使ってください。どうしても一連フローの合算応答時間を測りたい場合は、子の Transaction Controller を外すか、レポート読解時に親行を区別してください |\n| Transaction Controller の「親サンプルを生成 (Generate parent sample)」を ON にした | **ON にしないでください。** ON にすると子リクエストがサブリクエスト扱いになり、画面別内訳やリクエスト別統計が正しく出なくなります。必ず **OFF** のままにしてください |\n| Transaction Controller の「タイマー時間を含める (Include duration of timer...)」を ON にした | **ON にしないでください。** 思考時間やタイマー待ち時間が画面の応答時間に加算され、性能判定が誤ります。必ず **OFF** のままにしてください |\n| 手動で新しい Transaction Controller / HTTP Request を追加した | 名前を `S07_SC05_画面名_操作`、配下リクエストを `S07-1_リクエスト名` の形式にすると、Excel レポートの「画面別統計」の内訳表に自動で正しく紐付きます |\n\n### 6. `run_info.txt`・ウォームアップ（`warmup\\`）への影響\n- 手動で**新しい接続先ホスト**（例: 外部 API サーバ）のリクエストを追加した場合は、`output\\warmup\\JMX名_targets.txt` にもそのホストを追記しておくと接続確認が漏れません。\n- 手動追加したコントローラの設定値（例: Loop 回数）自体は `run_info.txt` には自動記録されませんが、実行された画面操作・リクエストの実績件数（`tx_total`, `req_total`）は自動で正確に集計・記録されます。\n\n## 8.XML直接編集リファレンス\n<!-- summary: テキストエディタで .jmx（XML）を直接編集するための hashTree 規則と全コントローラ XML テンプレート -->\n\nVS Code やテキストエディタ、あるいはスクリプトで `.jmx` ファイルを直接編集する場合のリファレンスです。以下の XML はすべて **Apache JMeter 5.6.3 の `SaveService` で検証済みの正確な形式**です。\n\n### 【最重要ルール】JMX の `<要素>` と `<hashTree>` は必ず 1 対 1 のペア\nJMeter の `.jmx` は一般的な XML と少し違い、**子要素は親要素タグの「内側」ではなく、直後に続く兄弟の `<hashTree> ... </hashTree>` の中に書きます**。このペアが 1 箇所でも崩れると、JMeter はファイルを開けなくなります。\n\n```xml\n<!-- 正しい構造: LoopController の直後の <hashTree> の中に子要素（TransactionController 等）を入れる -->\n<LoopController guiclass=\"LoopControlPanel\" testclass=\"LoopController\" testname=\"検索ループ\" enabled=\"true\">\n  <stringProp name=\"TestPlan.comments\">検索～詳細を3回繰り返す</stringProp>\n  <boolProp name=\"LoopController.continue_forever\">true</boolProp>\n  <stringProp name=\"LoopController.loops\">3</stringProp>\n</LoopController>\n<hashTree>\n  <!-- ここに、元の S03_... から [任意] S05 思考時間 までの「要素 + hashTree ペア」をそのまま移動する -->\n  <TransactionController guiclass=\"TransactionControllerGui\" testclass=\"TransactionController\" testname=\"S03_SC02_検索_初期表示\" enabled=\"true\">\n    ...\n  </TransactionController>\n  <hashTree>\n    ...\n  </hashTree>\n</hashTree>\n```\n\n> **絶対にやってはいけないミス**:\n> 1. `<LoopController> ... <TransactionController>...</TransactionController> </LoopController>` のようにタグの内側へ子要素を入れる（読み込みエラーになる）。\n> 2. 元の `<TransactionController>...</TransactionController>` だけを移動し、直後の `<hashTree>...</hashTree>` を移動し忘れる（親子関係が崩れる）。\n> 3. `<LoopController>` の直後に `<hashTree/>`（空閉じ）を書いてしまい、その外側に子要素を置く（コントローラが空になり、子要素がループ対象外になる）。\n\n### コピペ用 XML テンプレート集（JMeter 5.6.3 準拠）\n\n#### 1. ループコントローラ（Loop Controller）\n```xml\n<LoopController guiclass=\"LoopControlPanel\" testclass=\"LoopController\" testname=\"[任意] 検索ループ (Loop Controller)\" enabled=\"true\">\n  <boolProp name=\"LoopController.continue_forever\">true</boolProp>\n  <stringProp name=\"LoopController.loops\">3</stringProp> <!-- 無限は -1、変数は ${SEARCH_LOOPS} -->\n</LoopController>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n```\n\n> **重要（LoopController.continue_forever の落とし穴）**: スレッドグループ配下に手動配置する子要素の `LoopController` は、**必ず `LoopController.continue_forever` を `true`** にしてください（ThreadGroup 本体の `main_controller` は `false` ですが、子コントローラに `false` をコピーすると JMeter 5.6.3 では 1 周目終了時に `setDone(true)` となり、スレッドグループの 2 周目以降まったく実行されなくなります）。無限ループの切替は `LoopController.loops` を `-1` にすることで制御します。\n\n#### 2. If コントローラ（If Controller）\n```xml\n<IfController guiclass=\"IfControllerPanel\" testclass=\"IfController\" testname=\"[任意] 詳細あり判定 (If Controller)\" enabled=\"true\">\n  <stringProp name=\"IfController.condition\">${__jexl3(&quot;${ITEM_ID}&quot; != &quot;NOT_FOUND&quot;)}</stringProp>\n  <boolProp name=\"IfController.evaluateAll\">false</boolProp>\n  <boolProp name=\"IfController.useExpression\">true</boolProp>\n</IfController>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n```\n\n#### 3. While コントローラ（While Controller）\n```xml\n<WhileController guiclass=\"WhileControllerGui\" testclass=\"WhileController\" testname=\"[任意] 完了待ち (While Controller)\" enabled=\"true\">\n  <stringProp name=\"WhileController.condition\">${__jexl3(&quot;${JOB_STATUS}&quot; != &quot;DONE&quot; &amp;&amp; ${POLL_CNT} &lt; 20)}</stringProp>\n</WhileController>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n```\n\n#### 4. ForEach コントローラ（ForEach Controller）\n```xml\n<ForeachController guiclass=\"ForeachControlPanel\" testclass=\"ForeachController\" testname=\"[任意] 全件詳細ループ (ForEach Controller)\" enabled=\"true\">\n  <stringProp name=\"ForeachController.inputVal\">ITEM_ID</stringProp>\n  <stringProp name=\"ForeachController.returnVal\">CUR_ITEM_ID</stringProp>\n  <boolProp name=\"ForeachController.useSeparator\">true</boolProp>\n  <!-- 範囲制限したい場合のみ startIndex / endIndex を追加 -->\n  <!-- <stringProp name=\"ForeachController.startIndex\">0</stringProp> -->\n  <!-- <stringProp name=\"ForeachController.endIndex\">5</stringProp> -->\n</ForeachController>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n```\n\n#### 5. 一度だけ実行 / シンプル / ランダム順序（プロパティなし系）\n```xml\n<!-- 一度だけ実行コントローラ -->\n<OnceOnlyController guiclass=\"OnceOnlyControllerGui\" testclass=\"OnceOnlyController\" testname=\"[任意] 初回のみ (Once Only Controller)\" enabled=\"true\"/>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n\n<!-- シンプルコントローラ -->\n<GenericController guiclass=\"LogicControllerGui\" testclass=\"GenericController\" testname=\"業務グループA\" enabled=\"true\"/>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n\n<!-- ランダム順序コントローラ -->\n<RandomOrderController guiclass=\"RandomOrderControllerGui\" testclass=\"RandomOrderController\" testname=\"[任意] 順不同実行 (Random Order Controller)\" enabled=\"true\"/>\n<hashTree>\n  <!-- 子要素（Simple Controller で包んだ各画面操作）をここに配置 -->\n</hashTree>\n```\n\n#### 6. スループットコントローラ（Throughput Controller）\n```xml\n<!-- style: 1 = Percent Executions (割合%), 0 = Total Executions (総回数) -->\n<ThroughputController guiclass=\"ThroughputControllerGui\" testclass=\"ThroughputController\" testname=\"[任意] 30%実行 (Throughput Controller)\" enabled=\"true\">\n  <intProp name=\"ThroughputController.style\">1</intProp>\n  <boolProp name=\"ThroughputController.perThread\">false</boolProp>\n  <stringProp name=\"ThroughputController.maxThroughput\">1</stringProp>\n  <stringProp name=\"ThroughputController.percentThroughput\">30.0</stringProp>\n</ThroughputController>\n<hashTree>\n  <!-- 子要素をここに配置 -->\n</hashTree>\n```\n\n#### 7. Switch / Random / Interleave / Runtime / Critical Section / Include\n```xml\n<!-- Switch コントローラ -->\n<SwitchController guiclass=\"SwitchControllerGui\" testclass=\"SwitchController\" testname=\"[任意] 権限分岐 (Switch Controller)\" enabled=\"true\">\n  <stringProp name=\"SwitchController.value\">${ROLE}</stringProp>\n</SwitchController>\n<hashTree/>\n\n<!-- Random コントローラ (InterleaveControl.style: 1=サブコントローラを維持[推奨], 0=無視) -->\n<RandomController guiclass=\"RandomControlGui\" testclass=\"RandomController\" testname=\"[任意] ランダム1件 (Random Controller)\" enabled=\"true\">\n  <intProp name=\"InterleaveControl.style\">1</intProp>\n</RandomController>\n<hashTree/>\n\n<!-- Interleave コントローラ (注意: JMeter のプロパティ名は accrossThreads で c が 2 つ) -->\n<InterleaveControl guiclass=\"InterleaveControlGui\" testclass=\"InterleaveControl\" testname=\"[任意] 交互実行 (Interleave Controller)\" enabled=\"true\">\n  <intProp name=\"InterleaveControl.style\">1</intProp>\n  <boolProp name=\"InterleaveControl.accrossThreads\">false</boolProp>\n</InterleaveControl>\n<hashTree/>\n\n<!-- Runtime コントローラ -->\n<RunTime guiclass=\"RunTimeGui\" testclass=\"RunTime\" testname=\"[任意] 60秒反復 (Runtime Controller)\" enabled=\"true\">\n  <stringProp name=\"RunTime.seconds\">60</stringProp>\n</RunTime>\n<hashTree/>\n\n<!-- Critical Section コントローラ -->\n<CriticalSectionController guiclass=\"CriticalSectionControllerGui\" testclass=\"CriticalSectionController\" testname=\"[任意] 排他区間 (Critical Section Controller)\" enabled=\"true\">\n  <stringProp name=\"CriticalSectionController.lockName\">global_lock</stringProp>\n</CriticalSectionController>\n<hashTree/>\n\n<!-- Include コントローラ（子要素は持たず <hashTree/> で閉じる） -->\n<IncludeController guiclass=\"IncludeControllerGui\" testclass=\"IncludeController\" testname=\"[任意] 共通処理読込 (Include Controller)\" enabled=\"true\">\n  <stringProp name=\"IncludeController.includepath\">fragments/common.jmx</stringProp>\n</IncludeController>\n<hashTree/>\n```\n\n### XML エスケープと保存時のチェック手順\nXML 内に条件式を書くときは、以下の 5 文字を必ずエスケープしてください（文字コードは **UTF-8・BOM なし**）。\n\n<!-- cols: 16,20,82 -->\n| 文字 | XML での書き方 | 使用例 |\n|---|---|---|\n| `&` | `&amp;` | `&&` は `&amp;&amp;` と書く |\n| `<` | `&lt;` | `< 20` は `&lt; 20` と書く |\n| `>` | `&gt;` | `> 0` は `&gt; 0` と書く |\n| `\"` | `&quot;` | `\"${ITEM_ID}\"` は `&quot;${ITEM_ID}&quot;` と書く |\n| `'` | `&apos;` | Groovy の `'DONE'` は `&apos;DONE&apos;` と書く（テキストノード内はそのままでも可） |\n\n編集後、JMeter で開く前に PowerShell で XML 構文エラーがないかを確認できます。\n```powershell\n[xml](Get-Content -Raw -Encoding UTF8 output\\scrn_test_manual.jmx) | Out-Null; Write-Host 'XML OK'\n```\n\n## 9.動作確認とトラブル対処\n<!-- summary: 手動追加後の段階的な検証チェックリストと、よくあるトラブル 15 選の原因・解決策 -->\n\n### 手動追加後の 5 ステップ検証チェックリスト\n<!-- cols: 10,26,82 -->\n| Step | 確認項目 | 具体的な手順・合格基準 |\n|---|---|---|\n| 1 | **ツリーの折りたたみ確認** | 追加したコントローラ左の `v` をクリックして閉じ、囲んだつもりの全要素（思考時間含む）が一緒に隠れ、外に残すべき要素（ログアウト等）が残っているか目視確認する |\n| 2 | **1 スレッド・1 ループ実行** | 共通変数 `THREADS=1`, `LOOPS=1`, `THINK_TIME_RATE=0`、結果ツリー全件表示確認（既定は全件表示）、Debug Sampler 有効化 → `Ctrl+E`（消去）→ `Ctrl+R`（開始） |\n| 3 | **結果ツリーで順序・変数を検証** | 結果ツリーを上から順に追い、ループ回数・If 分岐の有無・ForEach の各要素値・Debug Sampler の変数値（`ITEM_ID_1`, `CUR_ITEM_ID`, `CSRF_TOKEN` 等）が期待どおりか確認する |\n| 4 | **集計レポートで件数比を検証** | 集計レポートの `# Samples` を確認する（例: ログイン 1 件に対し 3 回ループ内の画面操作が 3 件になっているか、Error % が 0.00% か） |\n| 5 | **本番設定へ戻して保存** | `THREADS`・`LOOPS`・`THINK_TIME_RATE` を元の `${__P(...)}` へ戻し、不要な Debug Sampler を無効化（長時間・多スレッド負荷でメモリを抑える場合は結果ツリー「エラーのみ」チェック ON） → `Ctrl+S` で保存。必要なら `jmeter_report.bat` で Excel レポートの集計も確認する |\n\n### よくあるトラブル 15 選と対処法\n<!-- cols: 30,36,52 -->\n| 症状・トラブル | 主な原因 | 対処法 |\n|---|---|---|\n| **1. If Controller の中が 1 回も実行されない** | ①「変数式として解釈」が ON なのに条件に `a == b` のように生式を書いている（`${__jexl3(...)}` で包んでいない）<br>② 文字列比較で `\"${VAR}\"` の引用符が抜けている | 条件式を `${__jexl3(\"${VAR}\" == \"OK\")}` または `${__groovy(vars.get(\"VAR\") == \"OK\")}` に書き換え、Debug Sampler で変数値を確認する |\n| **2. While Controller が止まらない（無限ループ）** | 終了条件の変数が更新されていない、またはエラー応答で期待値（`DONE` 等）が返らない | ① 条件に必ず `&& ${POLL_CNT} < 20` のような回数上限を追加する<br>② テスト停止ボタン（`Ctrl+.`）で停止し、結果ツリーで応答本文と抽出結果を確認する |\n| **3. ForEach Controller が 1 回も回らない** | ① 前の抽出要素の Match No. が `1` のまま（`-1` になっていない）<br>② 入力変数プレフィックスに `${ITEM_ID}` と `${}` を書いてしまった<br>③ 開始インデックスに `1` と書いた（1 件目 `_1` が飛ばされる） | ① 抽出要素の Match No. を **`-1`** にする<br>② 入力変数プレフィックスは変数名だけ（`ITEM_ID`）書く<br>③ 開始インデックスは**空欄**（または `0`）にする |\n| **4. Loop Controller の 2 周目から 403 / CSRF エラーになる** | フォーム表示の `GET` がループの外にあり、使い捨て CSRF トークンが 2 周目で古くなっている | フォームを表示する `GET` 画面も Loop Controller の中に含めるか、POST 後の応答に最新トークンが含まれているか確認する |\n| **5. Loop Controller の中で CSV の値が毎回同じになる** | `CSV Data Set Config` がスレッドグループ直下にあるため、スレッドグループの反復単位でしか次の行へ進まない | ループ用の別 CSV を作り、**Loop Controller の直下**に新しい `CSV Data Set Config` を追加する（「7.自動生成要素との共存と注意点」参照） |\n| **6. Random / Switch / Interleave でリクエストが飛ばない回がある** | 直下に `[任意] S0X 思考時間 (Flow Control Action)` が Simple Controller で包まれずに置かれ、思考時間だけが分岐先として選ばれた | 各「画面操作＋思考時間」を **Simple Controller** で 1 つに包んでから Random / Switch / Interleave の直下に置く |\n| **7. Switch Controller が期待した子要素を実行しない** | ① インデックスを 1 始まりで指定した（JMeter は 0 始まり）<br>② 名前指定で子要素名と全角空白・記号が 1 文字違う | 0 始まり（`0, 1, 2...`）を確認する。名前指定なら子 Simple Controller の名前をコピー＆ペーストして完全一致させ、`default` 分岐も用意する |\n| **8. Throughput Controller を 70% と 30% で並べたのに両方動いたり両方動かなかったりする** | Throughput Controller は、それぞれが自分の割合だけを見て実行するかを決める（ほかのコントローラの結果とは連動しない） | 排他比率にしたい場合は「レシピ 7B（Random Variable 1～100 + If Controller）」に変更する |\n| **9. `login_mode = once` なのに業務が初回しか動かない** | 業務画面操作を誤って `[必須] ログイン・未ログインのときだけ実行 (If Controller)` の中に入れてしまった | 業務コントローラをログイン用 If Controller の**外側（下）**へ移動する |\n| **10. `jmeter_report` の画面操作件数が実態の 2 倍になる** | 既存の `S0X_...`（Transaction Controller）の外側を、さらに別の Transaction Controller で囲んだ | グループ化用コントローラを **Simple Controller** に差し替える（Transaction Controller を入れ子にしない） |\n| **11. `jmeter_report` で応答時間が思考時間込みで異常に長くなる** | 手動追加した Transaction Controller で「タイマー時間を含める (Include duration of timer...)」を ON にした | チェックを **OFF** にする（あわせて「親サンプルを生成」も OFF にする） |\n| **12. 手動追加したログイン系リクエストがセッション切れ扱いになる** | `[必須] セッション切れ検出` の対象外ラベル先頭一覧に、手動追加リクエストのラベル先頭が含まれていない | `セッション切れ検出` のパラメータ欄 4 項目目（例: `S01_,S02_`）に、対象外にしたいリクエストのラベル先頭をカンマ区切りで追記する |\n| **13. XML 直接編集後、JMeter で JMX を開くとエラーが出る** | `<要素>` と `<hashTree>` の 1 対 1 ペアが崩れた、または `&` / `<` / `\"` の XML エスケープ漏れ | PowerShell の `[xml](Get-Content -Raw ...)` で構文エラー行を特定し、`<hashTree>` の閉じタグ対応とエスケープを修正する |\n| **14. コントローラを無効にしたのに配下が動く／逆に全部止まった** | 親コントローラを無効（`Ctrl+T`）にすると配下すべてが無効になる。逆に親を有効にしても子個別の無効は残る | 親と子の文字色（灰色＝無効、黒＝有効）を確認し、必要な要素を `Ctrl+T` で有効化する |\n| **15. `generate` を再実行したら手動編集が消えてしまった** | 同名の `output\\scrn_test.jmx` に対して `generate` を実行して上書きされた | `output` フォルダ内に自動で作られた **`scrn_test.jmx.yyyyMMdd_HHmmss.bak`** の名前を `.jmx` で終わる名前に変えると、直前の手動編集版に戻せる。今後も使う設定は definition定義へ反映する |\n\n## 10.definition反映とBase64復元\n<!-- summary: 手動追加したコントローラを scrn_definition.xlsx へ逆反映する手順と、本手順書の Base64 復元方法 -->\n\n### 手動追加したコントローラを `scrn_definition.xlsx` へ逆反映する\nJMeter GUI で試行錯誤して構成が固まったら、可能な限り **`input\\scrn_definition.xlsx`（definition定義）へ逆反映**しておきましょう。そうすることで、画面追加や URL 変更で `generate` を再実行しても、コントローラ構成が何度でも 1 コマンドで再現できます。\n\n<!-- cols: 26,40,52 -->\n| GUI で手動追加した構成 | `ロジックコントローラ` シートへの転記内容 | `画面一覧` の `コントローラ` 列 |\n|---|---|---|\n| Loop Controller（3 回、変数 `SEARCH_LOOPS`） | ID=`LC01`, 種別=`loop`, 設定値=`3`, オプション=`prop=SEARCH_LOOPS`, 適用単位=`画面操作` | 対象行すべてに `LC01` |\n| Loop 内の If Controller（商品IDあり） | ID=`LC02`, 親ID=`LC01`, 種別=`if`, 設定値=`${__jexl3(\"${ITEM_ID}\" != \"NOT_FOUND\")}`, オプション=`use_expression=true;evaluate_all=false` | 対象行に `LC02`（親 `LC01` は自動ネスト） |\n| ForEach Controller（全件詳細） | ID=`LC03`, 種別=`foreach`, 設定値=`ITEM_ID->CUR_ITEM_ID`, オプション=`separator=true` | 前の抽出列に `ITEM_ID[-1]=...`、対象行に `LC03` |\n| Throughput Controller（30%） | ID=`LC04`, 種別=`throughput`, 設定値=`30%`, オプション=`per_thread=false` | 対象行に `LC04` |\n| Transaction 内の While ポーリング | ID=`LC05`, 種別=`while`, 設定値=`${__jexl3(\"${JOB_STATUS}\" != \"DONE\" && ${POLL_CNT} < 20)}`, 適用単位=`リクエスト` | ポーリング Ajax 行に `LC05` |\n| Random / Switch / Interleave | ID=`LC06`, 種別=`random`（または `switch` / `interleave`）※思考時間付き画面操作の Simple Controller 囲みも自動生成されます | 対象の各画面操作行に `LC06` |\n\n### 本手順書（Excel）の再出力と Base64 からの復元方法\n本手順書（`docs\\JMeter_Manual_Controller_Guide.xlsx`）は、まったく同じ内容の 1 行 Base64 テキストファイル（`docs\\JMeter_Manual_Controller_Guide_base64.txt`）とセットで出力されます。バイナリファイルを送れない環境や GitHub の画面上からでも、以下のコマンドでバイト単位で完全に同じ `.xlsx` を復元できます。\n\n```\n# 1. 本手順書（Excel + Base64）を再生成する\n.\\jmeter_scrn_tool.bat controller-guide\n# （.\\jmeter_scrn_tool.bat manual でも利用方法と本手順書の両方を出力します）\n\n# 2. 同梱スクリプトで Base64 ファイルから Excel を復元する\n.\\jmeter_base64_decode.bat docs\\JMeter_Manual_Controller_Guide_base64.txt\n\n# 3. 既存ファイルを上書きして復元する場合\n.\\jmeter_base64_decode.bat docs\\JMeter_Manual_Controller_Guide_base64.txt -Force\n\n# 4. クリップボード（GitHub の Copy raw file 等）から復元する場合\n.\\jmeter_base64_decode.bat -Clipboard -OutFile JMeter_Manual_Controller_Guide.xlsx\n```\n\nスクリプトを使わずに PowerShell やコマンドプロンプトだけで復元する方法は次のとおりです。\n```\n# PowerShell（保存した Base64 ファイルから復元）\n[IO.File]::WriteAllBytes(\"$PWD\\JMeter_Manual_Controller_Guide.xlsx\", [Convert]::FromBase64String((Get-Content .\\docs\\JMeter_Manual_Controller_Guide_base64.txt -Raw).Trim()))\n\n# コマンドプロンプト（certutil）\ncertutil -decode docs\\JMeter_Manual_Controller_Guide_base64.txt docs\\JMeter_Manual_Controller_Guide.xlsx\n```\n"
+ ]
 }
 '@
 
-$script:Spec = $script:SpecJson | ConvertFrom-Json
-$script:Tool = $script:Spec.tool
-$script:Xl = $script:Spec.xlsx
-$script:Tpl = $script:Spec.template
-$script:U = $script:Xl.units
-$script:UUpper = [int]$script:U.upper; $script:UDigit = [int]$script:U.digit; $script:ULower = [int]$script:U.lower
-$script:UPunct = [int]$script:U.punct; $script:ULatin = [int]$script:U.latin; $script:UHankaku = [int]$script:U.hankaku
-$script:UKana = [int]$script:U.kana; $script:UWide = [int]$script:U.wide
+$script:WarmupBatText = @'
+@echo off
+rem ===========================================================================
+rem  warmup.bat - launcher for warmup.ps1 (Windows 11)
+rem  Warm-up before running JMeter: resolves each target host (and connects to
+rem  its TCP port, if one is given) with retries, then checks all targets once
+rem  more. Then, if requests.txt (or -RequestFile) is given, sends each HTTP
+rem  request in it once with curl.exe and checks that it returns status 200.
+rem  Exit code: 0 = all checks OK, 1 = a check failed, 2 = usage error.
+rem  Runs the PowerShell script with "-ExecutionPolicy Bypass" for this process
+rem  only, so it works even when running .ps1 files is restricted.
+rem  Usage: warmup.bat app.test.local api.test.local:8443
+rem         warmup.bat -TargetFile targets.txt -MaxAttempts 20
+rem         warmup.bat -RequestFile requests.txt -SkipCertificateCheck
+rem         warmup.bat -Help
+rem ===========================================================================
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
+set "WU_PS1=%~dp0warmup.ps1"
+if not exist "%WU_PS1%" (
+  echo [ERROR] warmup.ps1 not found: "%WU_PS1%"
+  exit /b 2
+)
+:scan_args
+if "%~1"=="" goto scan_empty
+if /i "%~1"=="-Help" goto help
+if /i "%~1"=="-h" goto help
+if /i "%~1"=="--help" goto help
+if "%~1"=="-?" goto help
+if "%~1"=="/?" goto help
+shift
+goto scan_args
+:scan_empty
+if [%1]==[] goto scan_done
+shift
+goto scan_args
+:scan_done
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%WU_PS1%" %*
+exit /b %ERRORLEVEL%
+
+:help
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "Get-Help -Detailed -Name $env:WU_PS1"
+exit /b 0
+
+'@
+
+$script:WarmupPs1Text = @'
+<#
+.SYNOPSIS
+    Warm-up before running JMeter (Windows 11 / PowerShell 5.1 or later).
+
+.DESCRIPTION
+    Right after the PC is connected to the test LAN (static IP + DNS server set
+    by hand), the first name resolution is slow and JMeter fails with an
+    "unknown host" error. This script resolves every target host (and connects
+    to its TCP port, if one is given), retrying until it succeeds, then checks
+    all targets once more.
+
+    After that, it sends each HTTP request in the request file (requests.txt)
+    once with curl.exe and checks that the response status is 200. All requests
+    are sent, even if some of them (or the warm-up above) failed. The hosts of
+    the requests are warmed up as targets, too.
+
+    Exit code: 0 = every check is OK, 1 = a check failed, 2 = usage error
+    (bad option value, unreadable target or request file, curl.exe not found).
+
+    Name resolution uses System.Net.Dns, which goes through the Windows resolver
+    (hosts file + DNS client), the same path JMeter (Java) uses.
+
+    If running .ps1 files is restricted by the execution policy, run this
+    script with warmup.bat in the same folder (it starts this script with
+    "-ExecutionPolicy Bypass" for that process only).
+
+    NOTE: This file is intentionally ASCII only. Windows PowerShell 5.1 reads a
+    script without BOM as ANSI (CP932), so Japanese text could break it.
+
+.PARAMETER Target
+    Targets to warm up. Formats:
+      host                 name resolution only
+      host:port            name resolution + TCP connect
+      http[s]://host/...   name resolution + TCP connect (port 80/443 if omitted)
+
+.PARAMETER TargetFile
+    Text file with targets (one per line, '#' starts a comment).
+    Default: targets.txt next to this script, if no -Target is given.
+
+.PARAMETER RequestFile
+    Text file (UTF-8) with the HTTP requests to send after the warm-up.
+    Default: requests.txt next to this script, if it exists.
+    Format (see requests.sample.txt):
+      [GET|POST] URL       start of a request (GET if the method is omitted)
+      Name: value          request header
+      (blank line)
+      body                 request body (POST only, may span several lines)
+    A request ends at the next request line or at a line starting with "###".
+    Lines starting with '#' are comments.
+
+.PARAMETER MaxAttempts
+    Max attempts per target (default: 10).
+
+.PARAMETER IntervalSec
+    Wait between attempts in seconds (default: 3).
+
+.PARAMETER TimeoutSec
+    Timeout of a single check in seconds (default: 5).
+
+.PARAMETER HttpTimeoutSec
+    Timeout of a single HTTP request in seconds (default: 30).
+
+.PARAMETER SkipCertificateCheck
+    Do not verify the server certificate of HTTPS requests
+    (e.g. for a test server with a self-signed certificate).
+
+.PARAMETER NoFlushDns
+    Do not run "ipconfig /flushdns" before a retry.
+
+.EXAMPLE
+    .\warmup.bat app.test.local db.test.local:5432
+
+.EXAMPLE
+    .\warmup.bat -TargetFile .\targets.txt -MaxAttempts 20
+
+.EXAMPLE
+    .\warmup.bat -RequestFile .\requests.txt -SkipCertificateCheck
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\warmup.ps1 -TargetFile .\targets.txt
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$Target,
+    [string]$TargetFile,
+    [string]$RequestFile,
+    # The numeric options are bound as strings and checked below, so that a value
+    # that is not an integer (abc, 1.5) is a usage error (exit code 2), not a
+    # parameter binding error (exit code 1, which means "a check failed").
+    [string]$MaxAttempts = '10',
+    [string]$IntervalSec = '3',
+    [string]$TimeoutSec = '5',
+    [string]$HttpTimeoutSec = '30',
+    [switch]$SkipCertificateCheck,
+    [switch]$NoFlushDns
+)
+
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }
+
+function Exit-Usage([string]$Message) {
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+    Write-Host "Try 'warmup.bat -Help' (or 'Get-Help .\warmup.ps1 -Detailed') for help."
+    exit 2
+}
+
+# Parses an integer option (decimal digits with an optional sign only) or exits with code 2.
+function ConvertTo-IntOption([string]$Name, [string]$Value, [int]$Min, [int]$Max) {
+    $n = 0
+    $ok = [int]::TryParse($Value, [System.Globalization.NumberStyles]::Integer,
+        [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)
+    if (-not $ok -or $n -lt $Min -or $n -gt $Max) { Exit-Usage ('-{0} must be an integer between {1} and {2}' -f $Name, $Min, $Max) }
+    return $n
+}
+
+# Replace the string parameters with untyped integer variables (a [string]
+# parameter keeps its type, so "$TimeoutSec * 1000" would repeat the text).
+foreach ($opt in @(@('MaxAttempts', 1, 1000), @('IntervalSec', 0, 3600), @('TimeoutSec', 1, 300), @('HttpTimeoutSec', 1, 3600))) {
+    $n = ConvertTo-IntOption $opt[0] ([string](Get-Variable -Name $opt[0] -ValueOnly)) $opt[1] $opt[2]
+    Remove-Variable -Name $opt[0] -Force
+    Set-Variable -Name $opt[0] -Value $n
+}
+
+# ---- Build the target list ---------------------------------------------------
+
+# Split "host", "host:port", "[v6]:port" or "http(s)://host[:port]/path".
+function ConvertTo-TargetInfo([string]$Raw) {
+    $rest = $Raw
+    $port = $null
+    if ($rest -match '^https://') { $port = 443; $rest = $rest.Substring(8) }
+    elseif ($rest -match '^http://') { $port = 80; $rest = $rest.Substring(7) }
+    $rest = ($rest -split '[/?#]', 2)[0]                    # drop path / query / fragment
+    $rest = $rest.Substring($rest.LastIndexOf('@') + 1)     # drop user:pass@
+
+    $hostName = $null
+    $portText = $null
+    if ($rest -match '^\[([^\]]+)\](?::(\d+))?$') {          # [IPv6]:port
+        $hostName = $Matches[1]; $portText = $Matches[2]
+    }
+    elseif ($rest -match '^([^:]+)(?::(\d+))?$') {           # host:port
+        $hostName = $Matches[1]; $portText = $Matches[2]
+    }
+    elseif ($rest -match '^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$') { # bare IPv6
+        $hostName = $rest
+    }
+    else {
+        Exit-Usage "invalid target: $Raw"
+    }
+    if ($hostName.StartsWith('-')) {
+        Exit-Usage "invalid target: $Raw"
+    }
+    if ($portText) {
+        $parsedPort = 0
+        if (-not [int]::TryParse($portText, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+            Exit-Usage "invalid port in target: $Raw"
+        }
+        $port = $parsedPort
+    }
+    if ($null -ne $port -and ($port -lt 1 -or $port -gt 65535)) {
+        Exit-Usage "invalid port in target: $Raw"
+    }
+
+    $label = $hostName
+    if ($null -ne $port) {
+        if ($hostName.Contains(':')) { $label = "[$hostName]:$port" } else { $label = "${hostName}:$port" }
+    }
+    # LastDetail keeps the error of the last failed check (for the result).
+    return New-Object PSObject -Property @{ Host = $hostName; Port = $port; Label = $label; LastDetail = '' }
+}
+
+$rawTargets = New-Object System.Collections.Generic.List[string]
+
+# "-File warmup.ps1 -Target a,b" passes "a,b" as ONE string, so split non-URL tokens on commas.
+if ($Target) {
+    foreach ($item in $Target) {
+        foreach ($chunk in ($item -split '\s+')) {
+            if (-not $chunk) { continue }
+            if ($chunk -match '^https?://') {
+                foreach ($word in ($chunk -split ',(?=https?://)')) {
+                    if ($word) { $rawTargets.Add($word) }
+                }
+            }
+            else {
+                foreach ($word in ($chunk -split ',')) {
+                    if ($word) { $rawTargets.Add($word) }
+                }
+            }
+        }
+    }
+}
+
+if ($rawTargets.Count -eq 0 -and -not $TargetFile) {
+    $defaultFile = Join-Path $PSScriptRoot 'targets.txt'
+    if (Test-Path -LiteralPath $defaultFile -PathType Leaf) { $TargetFile = $defaultFile }
+}
+
+if ($TargetFile) {
+    if (-not (Test-Path -LiteralPath $TargetFile -PathType Leaf)) {
+        Exit-Usage "cannot read target file: $TargetFile"
+    }
+    # Resolve the path first: .NET methods do not follow Set-Location.
+    $targetPath = (Resolve-Path -LiteralPath $TargetFile).ProviderPath
+    $targetText = [System.IO.File]::ReadAllText($targetPath, (New-Object System.Text.UTF8Encoding($false, $false)))
+    if ($targetText.Length -gt 0 -and $targetText[0] -eq [char]0xFEFF) { $targetText = $targetText.Substring(1) }
+    foreach ($line in ($targetText -split "`r?`n")) {
+        $line = $line -replace '#.*$', ''
+        foreach ($word in ($line -split '\s+')) {
+            if ($word) { $rawTargets.Add($word) }
+        }
+    }
+}
+
+# ---- Read the HTTP requests --------------------------------------------------
+#
+# Format (see requests.sample.txt):
+#   [GET|POST] URL    start of a request (GET if the method is omitted)
+#   Name: value       request header
+#   (blank line)
+#   body              request body (POST only, may span several lines)
+# A request ends at the next request line or at a "###" line. '#' = comment.
+
+$requests = New-Object System.Collections.Generic.List[object]
+
+if (-not $RequestFile) {
+    $defaultFile = Join-Path $PSScriptRoot 'requests.txt'
+    if (Test-Path -LiteralPath $defaultFile -PathType Leaf) { $RequestFile = $defaultFile }
+}
+
+function Exit-RequestFileError([int]$LineNo, [string]$Message) {
+    $where = $RequestFile
+    if ($LineNo -gt 0) { $where = '{0} line {1}' -f $RequestFile, $LineNo }
+    Write-Host ('ERROR: {0}: {1}' -f $where, $Message) -ForegroundColor Red
+    Write-Host 'See requests.sample.txt for the format.'
+    exit 2
+}
+
+# "[METHOD] http(s)://..." starts a new request. Unsupported methods (PUT, ...)
+# are matched here too, so that they can be reported as errors.
+$RequestLinePattern = '^\s*(?:(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+)?(https?://\S+)(?:\s+HTTP/[\d.]+)?\s*$'
+$HeaderPattern = '^[A-Za-z0-9!#$%&*+.^_|~-]+:'
+
+# Finish the request being read and add it to $requests.
+function Add-Request($Current) {
+    if ($null -eq $Current) { return }
+    $lines = $Current.Body.ToArray()
+    $first = 0
+    $last = $lines.Count - 1
+    # Blank lines before and after the body are ignored.
+    while ($first -le $last -and $lines[$first].Trim() -eq '') { $first++ }
+    while ($last -ge $first -and $lines[$last].Trim() -eq '') { $last-- }
+    $body = ''
+    if ($first -le $last) { $body = $lines[$first..$last] -join "`n" }
+    $requests.Add((New-Object PSObject -Property @{
+        Method  = $Current.Method
+        Url     = $Current.Url
+        Headers = $Current.Headers.ToArray()
+        Body    = $body
+        Label   = '{0,-4} {1}' -f $Current.Method, $Current.Url
+    }))
+}
+
+function Read-RequestFile([string]$Path) {
+    # The body is sent as UTF-8, so the file must be UTF-8. (Get-Content of
+    # Windows PowerShell 5.1 would read a file without BOM as CP932.)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    try {
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes)
+    }
+    catch {
+        Exit-RequestFileError 0 'the file is not UTF-8 text. Save it in UTF-8.'
+    }
+    $text = $text.TrimStart([char]0xFEFF)       # BOM
+
+    $current = $null
+    $state = 'none'
+    $lines = $text -split '\r?\n'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $lineNo = $i + 1
+        if ($line -match '^\s*###') {           # separator
+            Add-Request $current
+            $current = $null
+            $state = 'none'
+            continue
+        }
+        if ($line -match '^\s*#') { continue }  # comment
+        if ($line -match $RequestLinePattern) { # start of a new request
+            $method = 'GET'
+            if ($Matches[1]) { $method = $Matches[1].ToUpperInvariant() }
+            $url = $Matches[2]
+            $schemeEnd = $url.IndexOf('://')                # "HTTPS://..." is accepted, too
+            $url = $url.Substring(0, $schemeEnd).ToLowerInvariant() + $url.Substring($schemeEnd)
+            if ($method -ne 'GET' -and $method -ne 'POST') {
+                Exit-RequestFileError $lineNo ("unsupported method '{0}' (use GET or POST)" -f $method)
+            }
+            Add-Request $current
+            $current = @{
+                Method  = $method
+                Url     = $url
+                Headers = (New-Object System.Collections.Generic.List[string])
+                Body    = (New-Object System.Collections.Generic.List[string])
+            }
+            $state = 'headers'
+            continue
+        }
+        $trimmed = $line.Trim()
+        if ($state -eq 'none') {
+            if ($trimmed -eq '') { continue }
+            Exit-RequestFileError $lineNo ("expected a request line like 'GET https://host/path': {0}" -f $trimmed)
+        }
+        elseif ($state -eq 'headers') {         # headers, up to a blank line
+            if ($trimmed -eq '') {
+                $state = 'body'
+                continue
+            }
+            if ($trimmed -notmatch $HeaderPattern) {
+                Exit-RequestFileError $lineNo ("invalid header (write 'Name: value'; put a blank line before the body): {0}" -f $trimmed)
+            }
+            $current.Headers.Add($trimmed)
+        }
+        else {                                  # body, after the blank line
+            if ($current.Method -eq 'GET') {
+                if ($trimmed -eq '') { continue }
+                Exit-RequestFileError $lineNo ("a GET request cannot have a body (use POST): {0}" -f $trimmed)
+            }
+            $current.Body.Add($line)
+        }
+    }
+    Add-Request $current
+}
+
+if ($RequestFile) {
+    if (-not (Test-Path -LiteralPath $RequestFile -PathType Leaf)) {
+        Exit-Usage "cannot read request file: $RequestFile"
+    }
+    # Resolve the path first: .NET methods do not follow Set-Location.
+    Read-RequestFile (Resolve-Path -LiteralPath $RequestFile).ProviderPath
+}
+
+# ---- Split the targets ---------------------------------------------------------
+
+$targets = New-Object System.Collections.Generic.List[object]
+$seen = @{}
+function Add-Target([string]$Raw) {
+    $info = ConvertTo-TargetInfo $Raw
+    if (-not $seen.ContainsKey($info.Label)) {      # ignore duplicates
+        $seen[$info.Label] = $true
+        $targets.Add($info)
+    }
+}
+foreach ($raw in $rawTargets) { Add-Target $raw }
+# The hosts of the HTTP requests are warmed up, too.
+foreach ($request in $requests) { Add-Target $request.Url }
+
+if ($targets.Count -eq 0) { Exit-Usage 'no targets given' }
+
+# Call curl.exe explicitly: in Windows PowerShell, "curl" is an alias of
+# Invoke-WebRequest. (curl.exe comes with Windows 10 1803 or later.)
+$CurlPath = $null
+if ($requests.Count -gt 0) {
+    $curlCommand = Get-Command -Name 'curl.exe', 'curl' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $curlCommand) { Exit-Usage "curl.exe is required for the HTTP requests in $RequestFile" }
+    $CurlPath = $curlCommand.Path
+}
+
+# ---- Checks ------------------------------------------------------------------
+
+function New-CheckResult([bool]$Ok, [string]$Detail, [string]$Excerpt = '') {
+    return New-Object PSObject -Property @{ Ok = $Ok; Detail = $Detail; Excerpt = $Excerpt }
+}
+
+# Check one target: resolve the name, then connect to the port (if any).
+function Test-Target($Info) {
+    $timeoutMs = $TimeoutSec * 1000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $addresses = @()
+    try {
+        $task = [System.Net.Dns]::GetHostAddressesAsync($Info.Host)
+        if (-not $task.Wait($timeoutMs)) {
+            return New-CheckResult $false "DNS timeout (${TimeoutSec}s)"
+        }
+        $addresses = @($task.Result)
+    }
+    catch {
+        $message = $_.Exception.GetBaseException().Message
+        return New-CheckResult $false ("DNS: {0} ({1} ms)" -f $message, $sw.ElapsedMilliseconds)
+    }
+    if ($addresses.Count -eq 0) {
+        return New-CheckResult $false ("DNS: no address returned ({0} ms)" -f $sw.ElapsedMilliseconds)
+    }
+    $detail = "DNS {0} ({1} ms)" -f (($addresses | ForEach-Object { $_.ToString() }) -join ','), $sw.ElapsedMilliseconds
+
+    if ($null -eq $Info.Port) { return New-CheckResult $true $detail }
+
+    # Try IPv4 addresses first, like Java does by default.
+    $ordered = @($addresses | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }) +
+               @($addresses | Where-Object { $_.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork })
+    $sw.Restart()
+    $lastError = 'connect failed'
+    foreach ($address in $ordered) {
+        $client = New-Object System.Net.Sockets.TcpClient($address.AddressFamily)
+        try {
+            $task = $client.ConnectAsync($address, [int]$Info.Port)
+            if ($task.Wait($timeoutMs)) {
+                return New-CheckResult $true ("{0}, TCP {1} connected ({2} ms)" -f $detail, $Info.Port, $sw.ElapsedMilliseconds)
+            }
+            $lastError = "timeout (${TimeoutSec}s)"
+        }
+        catch {
+            $lastError = $_.Exception.GetBaseException().Message
+        }
+        finally {
+            $client.Close()
+        }
+    }
+    return New-CheckResult $false ("{0}, TCP {1} {2}" -f $detail, $Info.Port, $lastError)
+}
+
+# Windows caches failed lookups for a while; clear the cache so that a retry
+# really asks the DNS server again. (Does not require administrator rights.)
+function Clear-DnsCache {
+    if ($NoFlushDns -or $env:OS -ne 'Windows_NT') { return }
+    try { & ipconfig.exe /flushdns | Out-Null } catch { }
+}
+
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# Reason phrases of HTTP status codes (for the messages).
+$HttpReasons = @{
+    201 = 'Created'; 202 = 'Accepted'; 204 = 'No Content'
+    301 = 'Moved Permanently'; 302 = 'Found'; 303 = 'See Other'; 304 = 'Not Modified'
+    307 = 'Temporary Redirect'; 308 = 'Permanent Redirect'
+    400 = 'Bad Request'; 401 = 'Unauthorized'; 403 = 'Forbidden'; 404 = 'Not Found'
+    405 = 'Method Not Allowed'; 408 = 'Request Timeout'; 409 = 'Conflict'
+    413 = 'Content Too Large'; 415 = 'Unsupported Media Type'; 422 = 'Unprocessable Content'
+    429 = 'Too Many Requests'; 500 = 'Internal Server Error'; 501 = 'Not Implemented'
+    502 = 'Bad Gateway'; 503 = 'Service Unavailable'; 504 = 'Gateway Timeout'
+}
+
+# Quote a value for a curl config file ("curl.exe -K FILE").
+function ConvertTo-CurlConfigString([string]$Value) {
+    return '"' + ($Value -replace '\\', '\\' -replace '"', '\"') + '"'
+}
+
+# The ANSI code page of Windows (CP932 on Japanese Windows).
+function Get-AnsiEncoding {
+    try { return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }
+    catch { return [System.Text.Encoding]::Default }
+}
+
+# Read an error message file of curl.exe. It is UTF-8 or ANSI text, depending
+# on how curl.exe was built (Windows error messages can be in Japanese).
+function Read-CurlMessage([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    try { return (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes) }
+    catch { return (Get-AnsiEncoding).GetString($bytes) }
+}
+
+# The beginning of the response body as one line (for a failed request).
+function Get-ResponseExcerpt([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $buffer = New-Object byte[] 2000
+    $stream = [System.IO.File]::OpenRead($Path)
+    try { $count = $stream.Read($buffer, 0, $buffer.Length) }
+    finally { $stream.Dispose() }
+    $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $count)
+    $text = ($text -replace '[\x00-\x1F\x7F\uFEFF]', ' ' -replace '\s+', ' ').TrimEnd([char]0xFFFD).Trim()
+    if ($text.Length -gt 120) { $text = $text.Substring(0, 120) + '...' }
+    return $text
+}
+
+# Send one HTTP request with curl.exe. Ok is $true when the status is 200.
+# The URL and the headers are passed in a curl config file, not as arguments,
+# so that double quotes in them reach the server exactly as written (Windows
+# PowerShell 5.1 drops them from the arguments of a native command). The body
+# is passed in a file for the same reason.
+function Invoke-HttpCheck($Request) {
+    $configFile = Join-Path $WorkDir 'curl.cfg'
+    $bodyFile = Join-Path $WorkDir 'body.bin'
+    $responseFile = Join-Path $WorkDir 'response.bin'
+    $stderrFile = Join-Path $WorkDir 'stderr.txt'
+    foreach ($file in $responseFile, $stderrFile) {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+    }
+
+    $config = New-Object System.Collections.Generic.List[string]
+    $config.Add('silent')
+    $config.Add('show-error')
+    $config.Add('max-time = ' + $HttpTimeoutSec)
+    $config.Add('write-out = "%{http_code}|%{time_total}|%{redirect_url}"')
+    if ($SkipCertificateCheck) { $config.Add('insecure') }
+    # Skip the certificate revocation check (Schannel): a test LAN usually
+    # cannot reach the CRL servers. Java (JMeter) does not check it either.
+    if ($env:OS -eq 'Windows_NT') { $config.Add('ssl-no-revoke') }
+    $config.Add('url = ' + (ConvertTo-CurlConfigString $Request.Url))
+    foreach ($header in $Request.Headers) {
+        $config.Add('header = ' + (ConvertTo-CurlConfigString $header))
+    }
+    [System.IO.File]::WriteAllText($configFile, ($config.ToArray() -join "`n") + "`n", $Utf8NoBom)
+
+    # File paths are passed as arguments, not in the config file, so that a
+    # TEMP path with a Japanese user name works with any build of curl.exe.
+    # -q must come first to ignore user curl settings (redirects, retries, etc.).
+    $curlArgs = @('-q', '--globoff', '--stderr', $stderrFile, '-K', $configFile, '-o', $responseFile)
+    if ($Request.Method -eq 'POST') {
+        [System.IO.File]::WriteAllText($bodyFile, $Request.Body, $Utf8NoBom)
+        $curlArgs += @('--data-binary', ('@' + $bodyFile))
+    }
+    $writeOut = & $CurlPath @curlArgs
+    $exitCode = $LASTEXITCODE
+
+    $code = '000'
+    $seconds = ''
+    $location = ''
+    if ((@($writeOut) -join '') -match '^(\d{3})\|([^|]*)\|(.*)$') {
+        $code = $Matches[1]
+        $seconds = $Matches[2]
+        $location = $Matches[3]
+    }
+    $elapsed = ''
+    if ($seconds -match '^(\d+)[.,](\d{3})') {
+        $elapsed = ' ({0} ms)' -f ([int]$Matches[1] * 1000 + [int]$Matches[2])
+    }
+
+    if ($exitCode -ne 0) {
+        # No HTTP response: name resolution, connection, timeout, TLS error, ...
+        $lines = @((Read-CurlMessage $stderrFile) -split '\r?\n' | Where-Object { $_.Trim() -ne '' })
+        $errorLines = @($lines | Where-Object { $_ -match '^curl: \(' })
+        if ($errorLines.Count -gt 0) { $message = $errorLines[-1].Trim() }
+        elseif ($lines.Count -gt 0) { $message = ($lines -join ' ').Trim() }
+        else { $message = 'curl.exe exit code {0}' -f $exitCode }
+        if (($exitCode -eq 51 -or $exitCode -eq 60) -and -not $SkipCertificateCheck) {
+            $message += ' (to skip the certificate check, run with -SkipCertificateCheck)'
+        }
+        return New-CheckResult $false $message
+    }
+    if ($code -eq '200') { return New-CheckResult $true ('HTTP 200' + $elapsed) }
+    if ($code -eq '000') { return New-CheckResult $false 'no HTTP response' }
+
+    $detail = 'HTTP ' + $code
+    $reason = $HttpReasons[[int]$code]
+    if ($reason) { $detail += ' ' + $reason }
+    $detail += ', expected 200' + $elapsed
+    if ($location) { $detail += ', Location: ' + $location }
+    return New-CheckResult $false $detail (Get-ResponseExcerpt $responseFile)
+}
+
+Write-Host ("=== JMeter warm-up: {0} target(s), max {1} attempts, interval {2}s, timeout {3}s ===" -f `
+    $targets.Count, $MaxAttempts, $IntervalSec, $TimeoutSec)
+if (Get-Command Get-DnsClientServerAddress -ErrorAction SilentlyContinue) {
+    try {
+        Get-DnsClientServerAddress -AddressFamily IPv4 |
+            Where-Object { $_.ServerAddresses } |
+            ForEach-Object { Write-Host ("DNS servers: {0} [{1}]" -f ($_.ServerAddresses -join ', '), $_.InterfaceAlias) }
+    }
+    catch { }
+}
+
+# Retry only the targets that have not succeeded yet, until all of them are OK
+# or MaxAttempts is reached.
+# NOTE: do not write "@($targets)" here. Windows PowerShell 5.1 fails with
+# "Argument types do not match" when @() is applied to a generic List.
+$pending = $targets.ToArray()
+$attempt = 1
+while ($true) {
+    $failed = @()
+    foreach ($info in $pending) {
+        $result = Test-Target $info
+        if ($result.Ok) {
+            Write-Host ("[ OK ] {0,-30} {1} (attempt {2})" -f $info.Label, $result.Detail, $attempt) -ForegroundColor Green
+        }
+        else {
+            Write-Host ("[FAIL] {0,-30} {1} (attempt {2}/{3})" -f $info.Label, $result.Detail, $attempt, $MaxAttempts) -ForegroundColor Yellow
+            $info.LastDetail = $result.Detail
+            $failed += $info
+        }
+    }
+    $pending = $failed
+    if ($pending.Count -eq 0 -or $attempt -ge $MaxAttempts) { break }
+    $attempt++
+    Write-Host ("  ... {0} target(s) not ready, retrying in {1}s" -f $pending.Count, $IntervalSec)
+    Start-Sleep -Seconds $IntervalSec
+    Clear-DnsCache
+}
+
+# Final verification: check every target once more in the warmed-up state.
+$ng = @()
+if ($pending.Count -eq 0) {
+    Write-Host '--- verify ---'
+    foreach ($info in $targets) {
+        $result = Test-Target $info
+        if ($result.Ok) {
+            Write-Host ("[ OK ] {0,-30} {1}" -f $info.Label, $result.Detail) -ForegroundColor Green
+        }
+        else {
+            Write-Host ("[FAIL] {0,-30} {1}" -f $info.Label, $result.Detail) -ForegroundColor Red
+            $info.LastDetail = $result.Detail
+            $ng += $info
+        }
+    }
+}
+else {
+    $ng = $pending
+}
+
+# HTTP check: send every request once, even if some of them (or the warm-up
+# above) failed.
+$httpNg = New-Object System.Collections.Generic.List[object]
+if ($requests.Count -gt 0) {
+    $width = 30                                 # column width (max 60)
+    foreach ($request in $requests) {
+        if ($request.Label.Length -gt $width) { $width = $request.Label.Length }
+    }
+    if ($width -gt 60) { $width = 60 }
+
+    Write-Host ("--- HTTP check: {0} request(s), timeout {1}s ---" -f $requests.Count, $HttpTimeoutSec)
+    $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ('warmup-' + [System.IO.Path]::GetRandomFileName())
+    [System.IO.Directory]::CreateDirectory($WorkDir) | Out-Null
+    try {
+        foreach ($request in $requests) {
+            $result = Invoke-HttpCheck $request
+            $line = '{0} {1}' -f $request.Label.PadRight($width), $result.Detail
+            if ($result.Ok) {
+                Write-Host ('[ OK ] ' + $line) -ForegroundColor Green
+            }
+            else {
+                Write-Host ('[FAIL] ' + $line) -ForegroundColor Red
+                if ($result.Excerpt) { Write-Host ('       response: ' + $result.Excerpt) }
+                $httpNg.Add((New-Object PSObject -Property @{
+                    Label  = '{0} {1}' -f $request.Method, $request.Url
+                    Detail = $result.Detail
+                }))
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($ng.Count -eq 0 -and $httpNg.Count -eq 0) {
+    $summary = 'all {0} target(s) are ready' -f $targets.Count
+    if ($requests.Count -gt 0) { $summary += ', all {0} HTTP request(s) returned 200' -f $requests.Count }
+    Write-Host ("=== RESULT: OK - {0}. You can start JMeter. ===" -f $summary) -ForegroundColor Green
+    exit 0
+}
+
+$parts = @()
+if ($ng.Count -gt 0) { $parts += '{0} of {1} target(s)' -f $ng.Count, $targets.Count }
+if ($httpNg.Count -gt 0) { $parts += '{0} of {1} HTTP request(s)' -f $httpNg.Count, $requests.Count }
+Write-Host ("=== RESULT: NG - {0} failed: ===" -f ($parts -join ' and ')) -ForegroundColor Red
+foreach ($info in $ng) { Write-Host ("  - {0}: {1}" -f $info.Label, $info.LastDetail) -ForegroundColor Red }
+foreach ($item in $httpNg) { Write-Host ("  - {0}: {1}" -f $item.Label, $item.Detail) -ForegroundColor Red }
+if ($ng.Count -gt 0) {
+    Write-Host 'Check the LAN cable / IP address / DNS server settings, then run again.'
+}
+if ($httpNg.Count -gt 0) {
+    Write-Host ("Check the server status and the HTTP requests in {0}, then run again." -f $RequestFile)
+}
+exit 1
+
+'@
+
+$script:GuiBatText = @'
+@echo off
+rem ===========================================================================
+rem  @@STEM@@_gui.bat - opens @@JMX@@ in the JMeter GUI
+rem  (generated by jmeter_scrn_tool @@VERSION@@)
+rem
+rem  1. Check the User Defined Variables (THREADS / RAMP_UP / LOOPS / HOST ...)
+rem     in the GUI, then select Run > Clear All (Ctrl+E).
+rem  2. Press Start (green arrow icon, Ctrl+R).
+rem  3. Watch Summary Report / Aggregate Report / Response Time Graph /
+rem     View Results Tree while the test is running.
+rem  4. Stop with Stop (red STOP sign icon, Ctrl+.) or Shutdown (the next
+rem     icon, Ctrl+,). Shutdown waits for the running requests to finish.
+rem     (LOOPS = -1 repeats the screens until you stop the test.)
+rem  5. Results: results\@@STEM@@_yyyyMMdd_HHmmss\ next to this file.
+rem     Excel report: jmeter_report.bat -i <that folder>
+rem
+rem  JMeter folder: SCRN_JMETER_HOME below (setting jmeter_home), JMETER_HOME,
+rem  jmeter.bat on PATH, or the usual folders (C:\apache-jmeter-5.6.3 ...).
+rem  JMeter options can be added: @@STEM@@_gui.bat -JTHREADS=10 -JLOOPS=1
+rem  The JMeter log of this GUI session: results\jmeter_gui.log
+rem ===========================================================================
+setlocal DisableDelayedExpansion
+set "ERRORLEVEL="
+set "SCRN_JMX=%~dp0@@JMX@@"
+set "SCRN_JMETER_HOME=@@JMETER_HOME@@"
+set "SCRN_JAVA_HOME=@@JAVA_HOME@@"
+set "SCRN_HEAP=@@HEAP@@"
+if not exist "%SCRN_JMX%" (
+  echo [ERROR] JMX not found: "%SCRN_JMX%"
+  pause
+  exit /b 1
+)
+if not "%SCRN_JMETER_HOME%"=="" set "JMETER_HOME=%SCRN_JMETER_HOME%"
+if not "%JMETER_HOME%"=="" if exist "%JMETER_HOME%\bin\jmeter.bat" goto found
+set "SCRN_PATH_JMETER="
+for %%F in (jmeter.bat) do set "SCRN_PATH_JMETER=%%~$PATH:F"
+if not "%SCRN_PATH_JMETER%"=="" for %%B in ("%SCRN_PATH_JMETER%\..\..") do set "JMETER_HOME=%%~fB"
+if not "%JMETER_HOME%"=="" if exist "%JMETER_HOME%\bin\jmeter.bat" goto found
+for %%D in ("C:\apache-jmeter-5.6.3" "C:\tools\apache-jmeter-5.6.3" "C:\jmeter\apache-jmeter-5.6.3" "D:\apache-jmeter-5.6.3" "%USERPROFILE%\apache-jmeter-5.6.3" "%ProgramFiles%\apache-jmeter-5.6.3") do (
+  if exist "%%~D\bin\jmeter.bat" (
+    set "JMETER_HOME=%%~D"
+    goto found
+  )
+)
+echo [ERROR] JMeter not found. Set JMETER_HOME, or the setting jmeter_home in
+echo         scrn_definition.xlsx and run generate again.
+pause
+exit /b 1
+:found
+if not "%SCRN_JAVA_HOME%"=="" set "JAVA_HOME=%SCRN_JAVA_HOME%"
+if not "%SCRN_JAVA_HOME%"=="" set "PATH=%SCRN_JAVA_HOME%\bin;%PATH%"
+if "%HEAP%"=="" set "HEAP=%SCRN_HEAP%"
+rem JMeter 5.6.3 remembers the selected look and feel in Java Preferences.
+rem For Windows, default to 100%% before Swing starts. JVM_ARGS can override DDRAW.
+"%SystemRoot%\System32\reg.exe" query "HKCU\Software\JavaSoft\Prefs\org\apache\jmeter\gui\action" /v laf.command 2>nul | "%SystemRoot%\System32\find.exe" /i "laf:com.sun.java.swing.plaf.windows./Windows/Look/And/Feel" >nul
+if not errorlevel 1 if not defined DDRAW set "DDRAW=-Dsun.java2d.uiScale=1.0"
+if not exist "%~dp0results" mkdir "%~dp0results"
+cd /d "%~dp0"
+echo JMeter : %JMETER_HOME%
+echo JMX    : %SCRN_JMX%
+echo HEAP   : %HEAP%
+echo Log    : %~dp0results\jmeter_gui.log
+echo Starting the JMeter GUI (it may take a while). Keep this window open.
+call "%JMETER_HOME%\bin\jmeter.bat" -t "%SCRN_JMX%" -j "%~dp0results\jmeter_gui.log" %*
+exit /b %ERRORLEVEL%
+
+'@
+
+$script:GuiGuideText = @'
+================================================================================
+  JMeter 画面テスト GUI での実行手順（@@JMX@@）
+  jmeter_scrn_tool @@VERSION@@ で生成（@@DATE@@ / 入力: @@INPUT@@）
+================================================================================
+
+この JMX は、JMeter の GUI で開き、GUI の開始ボタンで実行する画面テストです。
+実行中は GUI のリスナー（集計レポートなど）で監視し、GUI の停止ボタンで止めます。
+
+--------------------------------------------------------------------------------
+■ この JMX の内容
+--------------------------------------------------------------------------------
+  スレッド数（同時ユーザー数） : @@THREADS@@        （共通変数 THREADS）
+  ランプアップ（秒）           : @@RAMP@@        （共通変数 RAMP_UP）
+  ループ回数                   : @@LOOPS@@        （共通変数 LOOPS。-1 = 停止ボタンで止めるまで無限）
+  実行時間                     : @@DURATION@@
+  思考時間の倍率（%）          : @@THINK@@        （共通変数 THINK_TIME_RATE。0 = 思考時間なし）
+  ログイン方式                 : @@LOGIN@@
+  結果の出力先                 : @@RESULT@@\@@STEM@@_日時\  （~ は JMX のフォルダ）
+
+  接続先（共通変数）:
+@@HOSTS@@
+
+  画面操作（上から順に実行。S01_～ の名前で応答時間を計測）:
+@@SCREENS@@
+
+  差し込み要素（[必須] / [任意] = 差し込み）:
+@@ELEMENTS@@
+
+--------------------------------------------------------------------------------
+■ 1. 実行前の準備
+--------------------------------------------------------------------------------
+  (1) Java 17 以上と Apache JMeter 5.6.3 をインストールします。
+  (2) テストデータ（ログインユーザーなど。data\users.csv）を実際の値に書き換えます。
+      jmeter_csv_editor.bat で開くと、JMeter が読める形かを確かめながら編集できます。
+  (3) （任意）テスト用の LAN に接続した直後は、ウォームアップで接続先の名前解決を確かめます。
+        warmup\warmup.bat -TargetFile warmup\@@STEM@@_targets.txt
+      最後に「RESULT: OK」と表示されてから JMeter を起動してください。
+
+--------------------------------------------------------------------------------
+■ 2. JMeter の GUI で JMX を開く
+--------------------------------------------------------------------------------
+  次のどれかで開きます。
+    ・@@STEM@@_gui.bat をダブルクリック（JMeter の場所は設定 jmeter_home / 環境変数 JMETER_HOME）
+    ・jmeter_scrn_tool.bat gui -t <JMX のフォルダ>\@@JMX@@
+    ・JMeter の bin\jmeter.bat を起動し、メニュー［ファイル］→［開く］で @@JMX@@ を選ぶ
+  GUI の左のツリーの「[必須] 共通変数」を選び、THREADS・RAMP_UP・LOOPS・HOST などを確認します。
+  値は ${__P(名前,既定値)} の形です。変える場合は、値の欄をそのまま数値・ホスト名に書き換えます
+  （例: ${__P(THREADS,5)} → 10）。動作確認だけなら THREADS = 1・LOOPS = 1・THINK_TIME_RATE = 0 にします。
+
+--------------------------------------------------------------------------------
+■ 3. 実行（開始ボタン）
+--------------------------------------------------------------------------------
+  (1) メニュー［実行］→［全て消去］（Clear All。Ctrl+E）で、前回の表示を消します。
+  (2) ツールバーの「開始」ボタン（Start。緑の右向き矢印。Ctrl+R）を押します。
+      右上の数字（例: @@THREADS@@/@@THREADS@@）が、動いているスレッド数 / 全スレッド数です。
+      ※「開始(タイマを無視)」（Start no pauses）は思考時間を飛ばすため、動作確認のときだけ使います。
+
+--------------------------------------------------------------------------------
+■ 4. 実行中の監視
+--------------------------------------------------------------------------------
+  ・[必須] 集計レポート（Summary Report）: 監視の中心。S01_～ が画面操作、S01-1_～ がリクエストです。
+      # Samples = 件数 / Average = 平均応答時間（ms）/ Max = 最大 / Error % = エラー率 /
+      Throughput = 1 秒（/sec）または 1 分（/min）あたりの件数
+@@GRAPHS@@
+@@VIEW_TREE@@
+  ・ログビューア: 右上の黄色い三角（警告・エラーの件数）をクリックすると jmeter.log（セッション切れ・ログイン失敗の警告）を表示
+  エラー率が増える・応答時間が伸び続ける場合は、停止して原因（サーバのログ・結果ツリー）を確認します。
+
+--------------------------------------------------------------------------------
+■ 5. 停止（ループ回数 -1 = 無限の場合）
+--------------------------------------------------------------------------------
+  ・「停止」ボタン（Stop。赤い STOP 標識のアイコン。Ctrl+.）: 実行中のリクエストを中断してすぐに止めます。
+    中断したリクエストはエラーとして記録されることがあります。
+  ・「シャットダウン」ボタン（Shutdown。停止ボタンの右隣。Ctrl+,）: 実行中のリクエストが終わってから止めます（推奨）。
+  右上の数字が 0/@@THREADS@@ になり、開始ボタンが押せる状態に戻ったら停止の完了です。
+  停止後も「テスト終了処理」が件数を記録し、jmeter.log の写しを結果フォルダに作ります。
+  ※ 実行時間（DURATION）を指定した場合・ループ回数が 1 以上の場合は、自動的に終了します。
+
+--------------------------------------------------------------------------------
+■ 6. 結果の確認と Excel レポート
+--------------------------------------------------------------------------------
+  開始ボタンを押すたびに、@@RESULT@@\@@STEM@@_日時\ のフォルダに次のファイルができます。
+    result.jtl        すべての画面操作・リクエストの結果（Excel レポートの元データ）
+    error_detail.xml  失敗したリクエストの送信内容・応答の全文
+    scrn_result.log   1 件 1 行の結果ログ（実行中もメモ帳で確認可）
+    run_info.txt      実行条件（スレッド数など）と終了時の件数
+    jmeter.log        jmeter.log のこのテストの分の写し
+  Excel レポート（画面別統計・時系列・エラー分析など）は次のコマンドで作成します。
+    jmeter_report.bat -i <結果フォルダ>
+    jmeter_report.bat                 （ダイアログで結果フォルダを選択）
+
+詳しい使い方: docs\JMeter_Scrn_Usage_Guide.xlsx（jmeter_scrn_tool.bat manual で出力）
+
+'@
+
+$script:TemplateGuideMd = @'
+## 記入方法
+
+### 入力の流れ
+1. **画面一覧**シートに、ブラウザで操作する順に 1 行 = 1 リクエストで記入します（URL とメソッドが必須）。
+2. ループ・条件分岐・割合実行などを使いたい場合は、**ロジックコントローラ**シートにコントローラを定義し、画面一覧の「コントローラ」列にコントローラID（例: `LC01`）を記入します（簡易指定 `loop:3` 等を直接書くこともできます）。
+3. **設定**シートで、接続先（`base_url`）・スレッド数・ループ回数・ログイン方式・思考時間・JMeter のフォルダなどを記入します。
+4. **差し込み要素**シートで、必要な要素の区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を確認します。
+5. 次のコマンドで JMX を生成し、出力された `JMX名_gui.bat` で JMeter の GUI を開いて実行します。
+```
+.\jmeter_scrn_tool.bat generate -i input\scrn_definition.xlsx
+```
+
+### 画面一覧の記入のポイント
+- **画面ID・画面名・操作**が同じ連続した行は、1 つの「画面操作」（Transaction Controller）にまとめ、画面の応答時間（リダイレクト・埋め込みリソース・Ajax を含む）を計測します。
+- **処理区分**は、ログイン画面の表示・ログイン送信を「ログイン」、ログアウトを「ログアウト」、それ以外は空欄（業務）にします。
+- **コントローラ**列に「ロジックコントローラ」シートの ID（例: `LC01`）または簡易書式（例: `loop:3`・`if:${__jexl3("${ITEM_ID}" != "NOT_FOUND")}`・`req:poll:STATUS=DONE;interval_ms=1000;max=10`・`once`・`foreach:ITEM_ID->CUR_ID`・`throughput:30%`）を記入すると、同じ指定の連続する画面操作（またはリクエスト）をまとめてそのコントローラで囲みます。入れ子は親コントローラIDまたは `>`（例: `LC01 > LC02`）で指定します。
+- **種別**は、画面（HTML）を「画面」（空欄）、画面から呼ぶ非同期通信（XHR / Fetch）を「Ajax」にします。Ajax の自動ヘッダ（`X-Requested-With` / `Accept`）や非同期ポーリングの既定値は「設定」シートの「■ 非同期・Ajax」で変更できます。
+- **送信データ**の CSRF トークン・ViewState などの hidden 項目は、差し込み要素 `token_carry` が画面から自動で取り出して送るため書かなくてかまいません。
+- **画面検証文字列**には、正しい画面が表示されたことが分かる文字列（例: `<title>メニュー</title>`）を記入します。
+- **正規表現抽出 / CSS抽出 / JSON抽出**で後続の非同期 GET やフォーム送信に必須の値を取る場合は、`!ITEM_ID=$.item.id` のように先頭に `!` を付けます（失敗時の動作は設定 `required_extract_failure_action` で変更可能）。全件抽出（ForEach Controller 用）を行う場合は、`ITEM_ID[-1]=/detail\?id=([0-9]+)` のように `[-1]`（または `[*]`）を付けます。
+- **変数加算**に `NEXT_ID=ITEM_ID+1`（加算後の変数=加算する変数+数値）と書くと、抽出した値に数値を加算し、次の行から `${NEXT_ID}` で使えます。0 埋めの値（例: `00099`）は、加算後も桁数を保ちます（`00100`）。
+- **リクエスト前待機(ms)**は、そのリクエストを送る直前の待ち時間です（非同期ポーリングの待機間隔や直前ディレイなど。例: `1000`・`500-1500`）。**思考時間(ms)**は、その画面操作の後にユーザーが画面を見て次の操作をするまでの時間です（空欄 = 設定 `think_time_ms` + ばらつき）。
+- **デバッグサンプラー**列に `Y`（または `後` / `前` / `前後` / `DISABLE`）を記入すると、そのリクエストの直後・直前に変数確認用の Debug Sampler を追加します（URL 空欄の行に `Y` 等、または種別=`デバッグ` で単独行として挿入することもできます）。
+- 1 つのセルに複数の値を書く場合は、セル内改行（Alt + Enter）で区切ります。
+- No が `#` で始まる行は読み飛ばします（4 行目の記入のヒントや、非同期 DOM → 後続 GET のサンプル行 `#非同期1`～`#非同期3` もコメント扱いですが、`#` を外すとそのまま使えます）。
+
+### 差し込み要素の区分と差し込み
+| 指定 | 意味 |
+|---|---|
+| 区分 = 必須 | 画面テストの動作に必要な要素です。JMX の要素名が `[必須]` で始まり、差し込みを OFF / DISABLE にすると、generate が影響を警告します |
+| 区分 = 任意 | 必要に応じて使う要素です。JMX の要素名が `[任意]` で始まり、JMeter の GUI で削除しても他の要素に影響しません |
+| 差し込み = ON | 生成して有効にします |
+| 差し込み = OFF | 生成しません（JMX に入れません） |
+| 差し込み = DISABLE | 無効の状態で生成します（JMeter の GUI で右クリック → 有効（Enable）にすると使えます） |
+
+詳しい使い方: `docs\JMeter_Scrn_Usage_Guide.xlsx`（`jmeter_scrn_tool.bat manual` で出力）
+手動でコントローラを追加する手順: `docs\JMeter_Manual_Controller_Guide.xlsx`（`jmeter_scrn_tool.bat controller-guide` で出力）
+
+'@
+
+$script:ManualMd = @'
+# JMeter 画面テスト 利用方法
+
+> 対象: Apache JMeter 5.6.3 ／ Windows 11（Windows PowerShell 5.1）／ ツール: jmeter_scrn_tool v@@VERSION@@（@@DATE@@ 出力）
+
+本書は、Web アプリケーションの画面での操作（画面の表示・ボタンの押下・入力項目の送信）を Excel（scrn_definition.xlsx）または CSV に記入して、JMeter の画面テスト用のテスト計画ファイル（JMX）を自動生成し、JMeter の GUI で実行・監視・停止して、結果を Excel レポートにするまでの手順をまとめたものです。
+
+## 1.概要
+<!-- summary: ツールでできること・ファイル構成・作業の流れ・画面操作とリクエストの考え方 -->
+
+### このツールでできること
+- 画面での操作を 1 行 = 1 リクエストで記入した Excel（scrn_definition.xlsx）または CSV から、JMeter 5.6.3 の GUI で実行する画面テストの JMX を生成します。
+- 画面ID・画面名・操作が同じ行を 1 つの「画面操作」（JMeter の Transaction Controller）にまとめ、画面の応答時間（リダイレクト・画像 / CSS / JavaScript の取得・Ajax を含む）を計測します。
+- 画面テストに必要な要素（セッションを保つクッキー管理・CSRF トークンや ViewState の自動引継ぎ・セッション切れの検出・ログインの制御・思考時間・埋め込みリソースの取得・キャッシュ・画面の検証・結果の出力など）を、scrn_definition.xlsx の「差し込み要素」シートで、区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を指定して付け外しできます。
+- 生成した JMX は JMeter の GUI で開き、ツールバーの「開始」ボタンで実行します。実行中は GUI の集計レポート・統計レポート・応答時間グラフ・結果ツリーで監視し、ループ回数が無限（-1）の場合は GUI の「停止」「シャットダウン」ボタンで止めます。
+- JMX と一緒に、GUI で開くためのバッチ（JMX名_gui.bat）と、その JMX の GUI での実行手順（JMX名_gui_guide.txt）を出力します。
+- 実行の結果（result.jtl・error_detail.xml・scrn_result.log・run_info.txt・jmeter.log の写し）は、開始ボタンを押すたびに「results\JMX名_日時」のフォルダにまとめて出力されます。
+- 結果から、画面テストの Excel レポート（総合判定・問題点と推奨対応・画面別統計・リクエスト別統計・埋め込みリソース・時系列・エラー分析など）を作成できます（jmeter_report.bat。「12.結果確認」参照）。
+- 本書と Excel の入力テンプレートは、まったく同じ内容の Base64 文字列（xlsx名_base64.txt）でも出力します。Base64 から xlsx に戻すスクリプト（jmeter_base64_decode.bat）を同梱しています（「16.Base64からの復元」参照）。
+- スクリプトはすべて Windows 11 の Windows PowerShell 5.1 で動作します（PowerShell 7 でも動作します）。Excel・追加モジュールは不要です。
+
+### ファイル構成
+<!-- cols: 40,78 -->
+| パス | 内容 |
+|---|---|
+| jmeter_scrn_tool.ps1 | 画面テスト用 JMX の生成ツール（Windows PowerShell 5.1 / PowerShell 7） |
+| jmeter_scrn_tool.bat | jmeter_scrn_tool.ps1 の起動ファイル（実行ポリシーを一時的に回避して .ps1 を起動） |
+| jmeter_report.ps1 / jmeter_report.bat | 実行結果から画面テストの Excel レポートを作成するスクリプト / 起動ファイル |
+| jmeter_csv_editor.ps1 / jmeter_csv_editor.bat | テストデータの CSV（data\users.csv など）を、JMeter が読める形かを確かめながら編集するツール / 起動ファイル |
+| jmeter_base64_decode.ps1 / jmeter_base64_decode.bat | xlsx名_base64.txt（Base64 文字列）から xlsx を復元するスクリプト / 起動ファイル |
+| input/scrn_definition.xlsx | 入力テンプレート（Excel）：「画面一覧」「ロジックコントローラ」「設定」「差し込み要素」「記入方法」シート |
+| input/scrn_definition_controllers.csv | 入力テンプレート（CSV）：ロジックコントローラ定義 |
+| input/scrn_definition.csv | 入力テンプレート（CSV）：画面一覧 |
+| input/scrn_definition_settings.csv | 入力テンプレート（CSV）：設定 |
+| input/scrn_definition_elements.csv | 入力テンプレート（CSV）：差し込み要素 |
+| input/async_dom.csv | 非同期 DOM 更新と後続 GET の記入例（CSV。scrn_definition.xlsx にもコメント行 `#非同期1`～`#非同期3` として収録） |
+| output/scrn_test.jmx | 生成された JMX（サンプル） |
+| output/scrn_test_gui.bat | JMeter の GUI で scrn_test.jmx を開くバッチ（サンプル） |
+| output/scrn_test_gui_guide.txt | scrn_test.jmx の GUI での実行手順（サンプル） |
+| output/data/users.csv | テストデータ（ログインユーザー）のサンプル |
+| output/warmup/ | JMeter の前に接続先の名前解決・接続を確かめるウォームアップのスクリプトと対象の一覧 |
+| output/results/JMX名_日時/ | 実行の結果（開始ボタンを押すたびに作られます） |
+| warmup/ | ウォームアップのスクリプトの元のファイルと説明（README.md） |
+| docs/JMeter_Scrn_Usage_Guide.xlsx | 本書（jmeter_scrn_tool.bat manual で出力） |
+| docs/JMeter_Manual_Controller_Guide.xlsx | 自動生成 JMX に手動で独自コントローラを追加する詳細手順書（manual / controller-guide で出力） |
+| docs/JMeter_Report_Metrics_Guide.xlsx | Excel レポートの各数値項目の説明書（jmeter_report.bat -Guide で出力） |
+| xlsx名_base64.txt | 同じフォルダにある xlsx とまったく同じ内容の Base64 文字列（改行なしの 1 行） |
+
+### 作業の流れ
+1. Java 17 と JMeter 5.6.3 をインストールします（「2.環境構築」）。
+2. 入力テンプレートを作成します（`jmeter_scrn_tool.bat init`）。
+3. 「画面一覧」シートに画面での操作を記入し、「設定」シートで接続先・スレッド数などを、「差し込み要素」シートで使う要素を指定します（「3.画面定義の作成」～「6.差し込み要素」）。
+4. JMX を生成します（`jmeter_scrn_tool.bat generate -i input\scrn_definition.xlsx`。「7.JMX生成」）。
+5. テストデータ（data\users.csv）を実際のユーザーに書き換えます（「11.テストデータ」）。
+6. JMeter の GUI で JMX を開き、1 スレッド・1 ループで動作を確かめてから、本番の条件で「開始」ボタンを押します（「8.GUIでの実行」）。
+7. 実行中は GUI のリスナーで監視し、「停止」または「シャットダウン」ボタンで止めます。
+8. 結果フォルダから Excel レポートを作成します（`jmeter_report.bat -i <結果フォルダ>`。「12.結果確認」）。
+
+### 画面操作とリクエストの考え方
+画面での 1 回の操作は、複数の HTTP リクエストになることがあります。例えば「ログインボタン押下」は、ログインの送信（POST）→ メニュー画面へのリダイレクト（GET）→ 画面の画像・CSS・JavaScript の取得 → メニュー画面が表示時に呼ぶ Ajax、と続きます。このツールでは次の 3 つの単位で結果を記録します。
+
+<!-- cols: 18,34,66 -->
+| 単位 | JMeter での名前（ラベル） | 内容 |
+|---|---|---|
+| 画面操作 | S02_SC01_ログイン_ログインボタン押下 | 画面一覧の 画面ID・画面名・操作 が同じ連続した行のまとまり（Transaction Controller）。応答時間は中のリクエストの合計で、利用者が操作してから画面が表示されるまでの待ち時間の目安です。番号 S01・S02 … は画面操作の順番です |
+| リクエスト | S02-1_ログイン認証 | 画面一覧の 1 行（1 つの HTTP リクエスト）。リダイレクトの各段と埋め込みリソースの取得の時間を含みます |
+| サブリクエスト | S02-1_ログイン認証-0、-1 … | リクエストの中で取得したリダイレクト先・埋め込みリソース。結果ファイル（result.jtl）にだけ記録され、Excel レポートの「埋め込みリソース」シートで集計します |
+
+思考時間（利用者が画面を見て次の操作をするまでの時間）は、画面操作の後に待ちます。応答時間には含みません。
+
+## 2.環境構築
+<!-- summary: Java 17・JMeter 5.6.3 のインストールと、ツールの配置・動作確認（Windows 11） -->
+
+### 必要なソフトウェア
+<!-- cols: 30,22,66 -->
+| ソフトウェア | バージョン | 用途・入手先 |
+|---|---|---|
+| Windows 11 | - | Windows PowerShell 5.1（標準で入っています）でツールを実行します |
+| Java（JDK / JRE） | 17 以上 | JMeter の実行に使います。Eclipse Temurin（https://adoptium.net/）・Oracle JDK など |
+| Apache JMeter | 5.6.3 | https://jmeter.apache.org/download_jmeter.cgi の Binaries（apache-jmeter-5.6.3.zip） |
+| Microsoft Excel | 任意 | scrn_definition.xlsx・Excel レポートの閲覧と編集（無い場合は CSV で記入できます） |
+
+### Java と JMeter のインストール
+1. Java 17 をインストールします（インストーラで「JAVA_HOME を設定」「PATH に追加」を選ぶと簡単です）。
+2. apache-jmeter-5.6.3.zip を展開し、例えば `C:\apache-jmeter-5.6.3` に置きます（フォルダ名に日本語・空白を含まない場所を推奨します）。
+3. 環境変数 JMETER_HOME に JMeter のフォルダを設定します（設定しない場合は、「設定」シートの jmeter_home、PATH、よく使うフォルダの順に探します）。
+4. PowerShell を開き直し、次のコマンドで確かめます。
+
+```
+# 環境変数 JMETER_HOME を設定する（ユーザー環境変数。PowerShell を開き直すと有効）
+[Environment]::SetEnvironmentVariable('JMETER_HOME', 'C:\apache-jmeter-5.6.3', 'User')
+
+# 開き直した PowerShell で確認する
+java -version
+& "$env:JMETER_HOME\bin\jmeter.bat" -v
+```
+
+### ツールの配置と動作確認
+1. このフォルダ（jmeter_scrn_tool.bat などがあるフォルダ）を、日本語・空白を含まない場所（例: `C:\work\JMeter_Scrn_Generate`）に置きます。
+2. PowerShell またはコマンドプロンプトでこのフォルダに移動し、次のコマンドでバージョンと使い方が表示されることを確かめます。
+
+```
+cd C:\work\JMeter_Scrn_Generate
+.\jmeter_scrn_tool.bat version
+.\jmeter_scrn_tool.bat help
+```
+
+- .bat は、実行ポリシーをそのプロセスの間だけ回避（-ExecutionPolicy Bypass）して .ps1 を起動します。.ps1 の実行が禁止されている環境でも、.bat から実行できます。
+- インターネットからダウンロードした zip を展開した場合は、展開する前に zip のプロパティで「許可する」（ブロックの解除）にしておくと、警告が表示されません。
+
+## 3.画面定義の作成
+<!-- summary: テンプレートの作成、画面一覧・設定・差し込み要素の記入の手順と記入例 -->
+
+### 手順1：テンプレートを作成する
+```
+.\jmeter_scrn_tool.bat init
+```
+input フォルダに次のファイルができます（既にある場合は上書きしません。作り直す場合は -Force）。
+- scrn_definition.xlsx（「画面一覧」「ロジックコントローラ」「設定」「差し込み要素」「記入方法」シート）と、まったく同じ内容の scrn_definition_base64.txt
+- scrn_definition.csv（画面一覧）・scrn_definition_controllers.csv（ロジックコントローラ）・scrn_definition_settings.csv（設定）・scrn_definition_elements.csv（差し込み要素）
+
+テンプレートには、ログイン → 検索 → 詳細 → ログアウトの記入例（7 行）が入っています。記入例を書き換えて使います。
+
+### 手順2：画面での操作を調べる
+画面一覧に書く URL・メソッド・送信データは、ブラウザの開発者ツールで調べます。
+1. ブラウザ（Chrome / Edge）で F12 を押して開発者ツールを開き、「ネットワーク」タブを選びます。「ログを保持」にチェックを入れます（画面の移動・リダイレクトでも記録が消えないように）。
+2. テストする画面の操作を、実際の利用者と同じ順に行います。
+3. 一覧の「ドキュメント」（Doc）の行が画面の表示・フォームの送信、「Fetch/XHR」の行が Ajax です。行を選び、「ヘッダー」タブで URL とメソッド、「ペイロード」タブでフォームの入力項目（送信データ）を確かめます。
+4. リダイレクト（302 など）の行は書く必要がありません（JMeter が自動で追います）。画像・CSS・JavaScript の行も書く必要がありません（差し込み要素 embedded_resources が HTML から取得します）。
+5. フォームの hidden 項目のうち、CSRF トークン・ViewState などの毎回変わる値は書かなくてかまいません（差し込み要素 token_carry が画面から取り出して自動で送ります）。
+
+### 手順3：画面一覧を記入する
+1 行 = 1 リクエストで、操作する順に上から記入します。主な列は次のとおりです（全部の列は「4.入力項目_画面一覧」）。
+- 画面ID・画面名・操作: 同じ値が続く行が 1 つの画面操作になります。
+- 処理区分: ログイン画面の表示とログインの送信は「ログイン」、ログアウトは「ログアウト」、それ以外は空欄（業務）にします。
+- 種別: 画面の表示・フォームの送信は「画面」（空欄）、画面の中から呼ばれる非同期通信は「Ajax」にします。
+- メソッド・URL・送信データ: 開発者ツールで調べた値を書きます。URL は「/」で始まるパスにすると、接続先を共通変数で切り替えられます。
+- 画面検証文字列: 正しい画面が表示されたことが分かる文字列（例: `<title>メニュー</title>`）を書きます。
+- 思考時間(ms): その画面操作の後に待つ時間です。空欄は設定 think_time_ms の値です。
+
+### 手順4：設定を記入する
+「設定」シートで、少なくとも次の項目を確かめます（空欄は既定値。全項目は「5.入力項目_設定」）。
+- base_url: 接続先（例: `https://app.example.com/myapp`）
+- threads・ramp_up・loops・duration: スレッド数・ランプアップ秒・ループ回数（-1 = 無限）・実行時間
+- login_mode: each（毎回ログイン）/ once（初回のみログイン）
+- think_time_ms・think_time_random_ms: 思考時間とばらつき
+- jmeter_home・heap: JMeter のフォルダ・ヒープ（GUI の起動に使います）
+
+### 手順5：差し込み要素を選ぶ
+「差し込み要素」シートで、要素ごとに区分（必須 / 任意）と差し込み（ON / OFF / DISABLE）を指定します。既定のままで、一般的な画面テストに必要な要素が入ります（「6.差し込み要素」）。
+
+### CSV で記入する場合
+- 画面一覧（scrn_definition.csv）・ロジックコントローラ（scrn_definition_controllers.csv）・設定（scrn_definition_settings.csv）・差し込み要素（scrn_definition_elements.csv）を、Excel またはテキストエディタで編集します（UTF-8。1 行目は列名）。
+- generate の -i に画面一覧の CSV を指定すると、同じフォルダの「入力ファイル名_controllers.csv」「入力ファイル名_settings.csv」「入力ファイル名_elements.csv」を読み込みます（-c・-s・-e で別のファイルも指定できます）。
+- 1 つのセルに複数の値を書く場合は、セルを " で囲んで改行します。
+
+### 記入例
+<!-- cols: 8,10,16,10,8,8,18,40 -->
+| No | 画面ID | 操作 | 処理区分 | 種別 | メソッド | URL | 送信データ・検証など |
+|---|---|---|---|---|---|---|---|
+| 1 | SC01 | 初期表示 | ログイン | 画面 | GET | /login | 画面検証文字列 `<title>ログイン</title>` |
+| 2 | SC01 | ログインボタン押下 | ログイン | 画面 | POST | /login | userId=${USER_ID}<br>password=${PASSWORD}<br>画面検証文字列 `<title>メニュー</title>` |
+| 3 | SC01 | ログインボタン押下 | ログイン | Ajax | GET | /api/notice | JSON抽出 NOTICE_COUNT=$.count（No.2 と同じ画面操作） |
+| 4 | SC02 | 初期表示 |  | 画面 | GET | /search | 画面検証文字列 `<title>検索</title>` |
+| 5 | SC02 | 検索ボタン押下 |  | 画面 | POST | /search | keyword=りんご<br>正規表現抽出 ITEM_ID=/detail\?id=([0-9]+) |
+| 6 | SC03 | 初期表示 |  | 画面 | GET | /detail?id=${ITEM_ID} | 前の画面で取り出した ITEM_ID を使う |
+| 7 | SC04 | ログアウト | ログアウト | 画面 | GET | /logout | 思考時間 0 |
+
+この例から、6 つの画面操作（S01～S06）と 7 つのリクエストを持つ JMX ができます。
+
+## 4.入力項目_画面一覧
+<!-- summary: 「画面一覧」シート（画面一覧 CSV）の列と記入のルール -->
+
+### 画面一覧の列
+<!-- @COLUMNS_TABLE@ -->
+
+### 記入のルール
+- 上の行から順に実行します。No が `#` で始まる行は読み飛ばします（テンプレートの 4 行目の記入のヒントも読み込みません）。
+- 有効を N にした行は、無効の状態で JMX に入ります（GUI で右クリック → 有効にすると使えます）。
+- 画面ID・画面名・操作がすべて空欄の行は、それぞれ 1 行で 1 つの画面操作になります（名前はリクエスト名）。
+- 1 つのセルに複数の値を書く場合は、セル内改行（Alt + Enter）で区切ります。
+- URL・クエリパラメータ・送信データ・ヘッダには `${変数名}` を書けます（「13.変数と関数」）。
+- エラー検出文字列はカンマ区切りです。文字としてのカンマは `\,` と書きます。
+- 送信データ（form）・クエリパラメータは「&」でも区切ります。値に「&」を含む場合は `%26` と書きます（%XX の形の値はそのまま送ります）。
+
+### 送信形式と送信データ
+<!-- cols: 14,40,64 -->
+| 送信形式 | 送信データの書き方 | 送信の内容 |
+|---|---|---|
+| auto（空欄） | 「名前=値」の行なら form、`{` や `[` で始まれば json として扱います | 内容から判定 |
+| form | 名前=値 を改行区切り（例: userId=${USER_ID}） | application/x-www-form-urlencoded（画面のフォームの送信） |
+| multipart | 名前=値 を改行区切り。ファイルは 名前=@ファイルのパス（JMX のフォルダからの相対パスまたは絶対パス。末尾に ;type=MIME タイプ を付けると種類を指定。省略時は拡張子から判定） | multipart/form-data（ファイルを添付するフォーム） |
+| json | JSON の本文 | application/json（Ajax） |
+| xml | XML の本文 | application/xml |
+| raw | 本文をそのまま | Content-Type はヘッダ列で指定 |
+
+### 画面から値を取り出して次の画面で使う
+検索結果の ID など、前の画面の応答にある値を次の画面で使う場合は、取り出す列に「変数名=式」を書き、次の行で `${変数名}` を使います。見つからない場合、変数の値は NOT_FOUND になります。必須の値には !ITEM_ID=$.item.id のように先頭に ! を付けます。非同期で DOM を書き換える画面の例と失敗時の動作は「18.非同期DOMと後続GET」を参照してください。
+<!-- cols: 16,44,58 -->
+| 列 | 書き方の例 | 意味 |
+|---|---|---|
+| 正規表現抽出 | ITEM_ID=/detail\?id=([0-9]+) | 応答の中で正規表現に一致した部分の ( ) の中 |
+| CSS抽出 | SEARCH_ID=input[name=searchId]@value | CSS セレクタに一致した要素の属性（@属性）。@ が無ければ要素の文字列 |
+| CSS抽出 | ITEM_NAME=#itemName | id が itemName の要素の文字列 |
+| JSON抽出 | NOTICE_COUNT=$.count | Ajax の応答 JSON の値（JSONPath） |
+
+### 取り出した値に加算して次の画面で使う
+「取り出した番号の次の番号で画面を開く」ような場合は、変数加算の列に「加算後の変数=加算する変数+数値」を書き、次の行で `${加算後の変数}` を使います。同じ行の抽出の後に計算するため、抽出と同じ行に書けます。
+<!-- cols: 34,30,54 -->
+| 書き方の例 | 値の例 | 説明 |
+|---|---|---|
+| NEXT_ID=ITEM_ID+1 | 101 → 102 | ${ITEM_ID} に 1 を加算して ${NEXT_ID} に設定します（${ITEM_ID} は変わりません） |
+| NEXT_NO=ORDER_NO+1 | 00099 → 00100 | 0 埋めの値は、加算後も同じ桁数で 0 埋めします。桁が足りない場合は桁を増やします（999 → 1000） |
+| NEXT_NO=ORDER_NO+001 | 7 → 008 | 数値を 0 埋めで書くと、その桁数にそろえます（値と数値の両方が 0 埋めの場合は、長いほうの桁数） |
+| PREV_ID=ITEM_ID-1 | 101 → 100 | 引く場合は「-数値」と書きます |
+| PAGE=PAGE+1 | 1 → 2 → 3 | 同じ変数を指定すると、この行を実行するたびに加算します（最初の値は、前の行の抽出やテストデータなどで設定しておきます） |
+
+- 複数の加算はセル内改行（Alt + Enter）で区切ります。上から順に計算するため、前の行の結果を次の行で使えます。
+- 使えるのは整数です。抽出、テストデータ、連番など、どの変数にも加算できます。全件抽出（`ITEM_ID[-1]=…`）の値は `ITEM_ID_1` のように番号を付けて指定します。
+- 値が整数でない場合（抽出できず NOT_FOUND の場合など）、加算後の変数も NOT_FOUND になり、jmeter.log に `[変数加算]` の警告を書きます。この警告は Excel レポートのログ分析シートで確認できます。
+- 後処理スクリプトは変数加算の後に実行するため、加算後の値を使えます。
+
+### 画面の検証
+<!-- cols: 18,100 -->
+| 列 | 検証の内容 |
+|---|---|
+| 期待ステータス | リダイレクトの後の最終の応答の HTTP ステータス（例: 200）。空欄は検証しません（JMeter は 400 以上を失敗にします） |
+| 画面検証文字列 | 応答にすべて含まれていれば成功（正しい画面が表示された）。ログイン画面に戻された応答・エラー画面を失敗として記録するために、できるだけ全部の画面の行に書きます |
+| エラー検出文字列 | どれかが含まれていれば失敗（HTTP 200 で返るエラー画面・入力エラー）。全画面に共通の文字列は、設定 error_texts（差し込み要素 error_page_check）に書きます |
+| 応答時間上限(ms) | 埋め込みリソースを含む応答時間がこの時間を超えたら失敗 |
+
+共通エラー文字列には、正常な画面の HTML に通常は含まれない文言だけを指定してください。
+ログイン失敗などの業務上のエラー文言を共通にすると、再表示後に同じ文言を含む応答も失敗になるため、画面一覧の該当行の「エラー検出文字列」に書いてください。
+
+## 5.入力項目_設定
+<!-- summary: 「設定」シート（設定 CSV）の全項目と既定値 -->
+
+「設定」シートの値は、空欄にすると既定値になります。共通変数（THREADS など）になる項目は、生成した後でも JMeter の GUI の「[必須] 共通変数」で変更でき、gui コマンドの -Prop・JMeter の -J でも変更できます。
+
+<!-- @SETTINGS_TABLE@ -->
+
+## 6.差し込み要素
+<!-- summary: セッション・トークン・検証・思考時間などの要素の区分（必須 / 任意）と差し込み（ON / OFF / DISABLE） -->
+
+### 区分と差し込み
+画面テストに必要な要素は、「差し込み要素」シートで 1 行ずつ付け外しします。
+<!-- cols: 22,96 -->
+| 指定 | 意味 |
+|---|---|
+| 区分 = 必須 | 画面テストの動作に必要な要素です。JMX の要素名が [必須] で始まります。差し込みを OFF / DISABLE にすると、generate が影響を警告します（生成は行います） |
+| 区分 = 任意 | 必要に応じて使う要素です。JMX の要素名が [任意] で始まり、JMeter の GUI で削除しても他の要素に影響しません |
+| 差し込み = ON | 生成して有効にします |
+| 差し込み = OFF | 生成しません（JMX に入れません） |
+| 差し込み = DISABLE | 無効の状態で生成します（JMeter の GUI で右クリック →「有効」（Enable）にすると使えます。Ctrl+T で有効 / 無効を切り替え） |
+
+- 区分は、その要素を自分たちの試験で必須とするかの指定です。既定の区分を変えると、JMX の要素名の [必須] / [任意] と、OFF にしたときの警告が変わります。
+- 「差し込み要素」シートが無い入力（古い CSV など）や、シートに無い要素は、既定の区分・差し込みになります。
+- 「画面操作の計測（transaction）」「ログイン制御（login_control）」「埋め込みリソースの取得（embedded_resources）」「ロジックコントローラ（logic_controller）」は、ON / OFF だけを指定できます。
+
+### 差し込み要素の一覧
+<!-- @ELEMENTS_TABLE@ -->
+
+### 目的別の設定例
+<!-- cols: 30,88 -->
+| 目的 | 差し込み要素・設定 |
+|---|---|
+| 画面の動作確認（1 人で 1 回） | GUI の共通変数で THREADS=1・LOOPS=1・THINK_TIME_RATE=0（既定の view_tree_errors_only=false のまま、結果ツリーで正常・エラーをすべて確認） |
+| 実際の利用者に近い負荷 | 既定のまま（思考時間・埋め込みリソース・キャッシュ・クッキー管理を ON）。threads と think_time_ms で業務量を合わせる |
+| サーバの処理だけを測る | embedded_resources を OFF（HTML・Ajax だけを取得）、cache_manager は ON のまま |
+| ログインの無い画面 | 処理区分「ログイン」の行を書かない（login_control・session_check はログインの行が無ければ何もしません） |
+| 1 時間あたりの操作件数を一定にする | throughput_timer を ON（設定 throughput_per_min） |
+| Basic 認証がかかった環境 | auth_manager を ON（設定 auth_url・auth_user・auth_password） |
+| 外部のサイトのリソースを取得しない | 設定 embedded_include を空欄（接続先と同じホストのみ）、または embedded_exclude に除外する URL の正規表現 |
+| 画面の値を確かめながら作る | 画面一覧の「デバッグサンプラー」列に Y（または前 / 後 / 前後）を指定、または差し込み要素 debug_sampler を ON（既定の結果ツリーは全件表示） |
+
+### 必須の要素を外すとき
+区分が必須の要素の差し込みを OFF / DISABLE にすると、generate が次のように警告します（例: クッキー管理）。生成は行うため、意図して外す場合は警告を確かめたうえで使ってください。
+```
+[WARN] 差し込み要素 cookie_manager（クッキー管理（セッション維持））は区分が必須ですが、OFF のため生成しません。影響: セッション ID を送らないため、ログイン後の画面がすべてログイン画面に戻されます
+```
+
+## 7.JMX生成
+<!-- summary: generate コマンド、生成されるファイル、JMX の要素の構成と名前のルール -->
+
+### 生成のコマンド
+```
+# Excel から生成（出力先は output）
+.\jmeter_scrn_tool.bat generate -i input\scrn_definition.xlsx
+
+# CSV から生成し、JMX のファイル名を指定する
+.\jmeter_scrn_tool.bat generate -i input\scrn_definition.csv -n order_scrn.jmx
+
+# 出力先を指定し、テストデータのサンプル・ウォームアップも作り直す
+.\jmeter_scrn_tool.bat generate -i input\scrn_definition.xlsx -o C:\work\scrn -f
+```
+- 同じ名前の JMX がある場合は、元の JMX を「JMX名.jmx.日時.bak」に残してから書き換えます。
+- 生成の最後に、画面操作の数・リクエストの数・差し込んだ要素の数と、GUI での実行の手順を表示します。
+- 記入の誤り（URL が無い・メソッドが不正・抽出の書き方の誤りなど）は、行の番号とともにエラー・警告として表示します。
+
+### 生成されるファイル
+<!-- cols: 34,84 -->
+| ファイル | 内容 |
+|---|---|
+| JMX名.jmx | 画面テストのテスト計画。JMeter の GUI で開きます |
+| JMX名_gui.bat | ダブルクリックで JMeter の GUI を起動し、この JMX を開くバッチ。JMeter のログは results\jmeter_gui.log に出力します |
+| JMX名_gui_guide.txt | この JMX の内容（スレッド数・画面操作の一覧・差し込み要素）と、GUI での実行・監視・停止・結果の確認の手順 |
+| data\users.csv | テストデータ（ログインユーザー）のサンプル。既にある場合は上書きしません（-f で作り直し） |
+| warmup\ | ウォームアップのスクリプト（warmup.bat・warmup.ps1）と、この JMX の接続先の一覧（JMX名_targets.txt） |
+
+### 生成される JMX の構成
+```
+テストプラン
+├ [必須] 共通変数（ユーザー定義変数）          … PROTOCOL・HOST・PORT・THREADS・RAMP_UP・LOOPS・THINK_TIME_RATE など
+├ [必須] HTTPリクエスト初期値                  … 文字コード・タイムアウト
+├ [必須] ブラウザ共通ヘッダ                    … User-Agent・Accept・Accept-Language・Accept-Encoding
+├ [必須] クッキー管理・セッション維持
+├ [任意] キャッシュ管理
+├ [任意] 事前処理（setUp スレッドグループ）
+│   └ [任意] テスト開始処理                    … run_info.txt に実行条件を記録
+├ [必須] 画面操作（スレッドグループ）
+│   ├ [任意] テストデータ読込（CSV Data Set Config）
+│   ├ [必須] トークン取得・トークン送信（CSRF / ViewState）
+│   ├ [必須] セッション切れ検出
+│   ├ [任意] 共通エラー画面検出
+│   ├ S01_SC01_ログイン_初期表示（トランザクションコントローラ）
+│   │   └ S01-1_ログイン画面（HTTP リクエスト）＋ 検証・抽出
+│   ├ [任意] S01 思考時間（Flow Control Action ＋ 一様乱数タイマ）
+│   ├ S02_SC01_ログイン_ログインボタン押下
+│   │   ├ S02-1_ログイン認証
+│   │   └ S02-2_お知らせ件数（Ajax）
+│   └ …（画面操作ごとに繰り返し）
+├ [任意] 事後処理（tearDown スレッドグループ）
+│   └ [任意] テスト終了処理                    … 件数の記録・jmeter.log の写し
+├ [必須] 集計レポート・監視用（Summary Report）
+├ [任意] 統計レポート・監視用（Aggregate Report）
+├ [任意] 応答時間グラフ・監視用（Response Time Graph）
+├ [任意] 結果ツリー・すべて（View Results Tree）
+├ [必須] 結果ファイル出力 result.jtl
+├ [任意] エラー詳細出力 error_detail.xml
+├ [任意] 結果ログ出力 scrn_result.log
+└ [任意] 定期サマリー（jmeter.log）
+```
+ログイン方式が once（初回のみログイン）の場合は、処理区分「ログイン」の画面操作を If Controller（未ログインのときだけ実行）で囲み、ログアウトの画面操作は無効で生成します。
+
+### 要素の名前のルール
+- [必須] / [任意] は差し込み要素の区分です。[任意] の要素は、GUI で右クリック →「削除」（Remove）で取り除いても、他の要素に影響しません。
+- 画面操作は「S + 番号_画面ID_画面名_操作」、リクエストは「S + 画面操作の番号-順番_リクエスト名」です。Excel レポートはこの名前で画面操作とリクエストを分けて集計するため、GUI で名前を変える場合は先頭の「S01_」「S01-1_」の形を残してください。
+- 各要素のコメント欄（GUI の右側の「コメント」）に、その要素の役割と、削除・無効化したときの影響を書いています。
+
+## 8.GUIでの実行
+<!-- summary: JMeter の GUI で JMX を開き、開始ボタンで実行し、リスナーで監視して、停止ボタンで止める手順 -->
+
+### JMeter の GUI で JMX を開く
+次のどれかで開きます。
+1. output フォルダの「JMX名_gui.bat」をダブルクリックします（推奨。ヒープ・JMeter のログの出力先を設定して起動します）。
+2. ツールの gui コマンドで起動します。
+```
+.\jmeter_scrn_tool.bat gui -t output\scrn_test.jmx
+.\jmeter_scrn_tool.bat gui -t output\scrn_test.jmx -Prop THREADS=1,LOOPS=1,THINK_TIME_RATE=0
+```
+3. JMeter の bin\jmeter.bat を起動し、メニュー［ファイル］→［開く］（Ctrl+O）で JMX を選びます。
+
+JMeter の GUI は、Windows の表示言語が日本語の場合は日本語の表示になります（一部は英語のままです）。本書では「日本語の表示（英語の表示）」の形で書きます。
+
+### 実行前の確認
+1. 左のツリーの「[必須] 共通変数」を選び、接続先（PROTOCOL・HOST・PORT）・THREADS・RAMP_UP・LOOPS・THINK_TIME_RATE を確かめます。値は `${__P(THREADS,5)}` の形（-J の指定が無ければ 5）です。変える場合は、値の欄を数値・ホスト名に書き換えます（例: `${__P(THREADS,5)}` → `10`）。
+2. 初めて動かすときは、THREADS=1・LOOPS=1・THINK_TIME_RATE=0 にして 1 回だけ通し、結果ツリーで全部の画面が成功することを確かめます（既定の view_tree_errors_only=false で正常・エラーをすべて表示します）。
+3. GUI で値を書き換えた JMX を保存する場合は、メニュー［ファイル］→［テスト計画を保存］（Ctrl+S）です。保存しなければ、次に開いたときは生成したときの値に戻ります。
+
+### 開始
+1. メニュー［実行］→［全て消去］（Clear All。Ctrl+E）で、前回の表示を消します。
+2. ツールバーの「開始」ボタン（Start。緑の右向き矢印。Ctrl+R）を押します。
+3. 右上の数字（例: 5/5）が、動いているスレッド数 / 全スレッド数です。ランプアップの秒数をかけて増えていきます。
+
+- 「開始(タイマを無視)」（Start no pauses）は思考時間を飛ばして実行します。動作確認のときだけ使います。
+- 開始ボタンを押すたびに、結果フォルダ（results\JMX名_日時）が新しく作られます。
+
+### 実行中の監視
+<!-- cols: 34,84 -->
+| リスナー（左のツリー） | 見るところ |
+|---|---|
+| [必須] 集計レポート・監視用（Summary Report） | 監視の中心です。S01_～ が画面操作、S01-1_～ がリクエストの行です。# Samples = 件数、Average = 平均応答時間（ms）、Min / Max = 最小 / 最大、Error % = エラー率、Throughput = 1 秒（/sec）または 1 分（/min）あたりの件数 |
+| [任意] 統計レポート・監視用（Aggregate Report） | Median = 中央値、90% Line・95% Line・99% Line = 全体の 90% などがこの値以下になる応答時間 |
+| [任意] 応答時間グラフ・監視用（Response Time Graph） | 「Graph settings」で間隔（Interval）を選び、「Display Graph」で画面操作ごとの応答時間の推移を表示します |
+| [任意] 結果ツリー・すべて（View Results Tree） | 正常・エラーを含むすべてのリクエストを選ぶと、「サンプラー結果」（ステータス・応答時間）、「リクエスト」（送信した URL・送信データ・ヘッダ）、「応答データ」（返った画面の HTML）を確かめられます。表示形式を「HTML」にすると画面の見た目で表示します |
+| ログビューア | 右上の黄色い三角（警告・エラーの件数）をクリックするか、メニュー［オプション］→［ログビューア］で表示します。[セッション切れ検出]・[ログイン失敗] の警告、30 秒ごとの定期サマリーが出ます |
+
+- エラー率が増え続ける・応答時間が伸び続ける場合は、停止して、結果ツリーの応答の画面とサーバのログで原因を確かめます。
+- 結果ツリーは、多くの結果を表示するとメモリを使います。長時間・多スレッドで負荷をかける場合は、設定 view_tree_errors_only=true にするか GUI で「エラーのみ」にチェックを入れます。
+- 結果フォルダの scrn_result.log は、実行中もメモ帳で開いて 1 件ずつ確かめられます。
+
+### 停止（ループ回数 -1 = 無限の場合）
+<!-- cols: 34,84 -->
+| ボタン | 動作 |
+|---|---|
+| 「停止」（Stop。赤い STOP 標識のアイコン。Ctrl+.） | 実行中のリクエストを中断して、すぐに止めます。中断したリクエストはエラーとして記録されることがあります |
+| 「シャットダウン」（Shutdown。停止ボタンの右隣。Ctrl+,） | 各スレッドが実行中のリクエストを最後まで実行してから止めます（推奨） |
+
+- 右上の数字が 0/5 になり、開始ボタンが押せる状態に戻ったら、停止の完了です。
+- 停止した後に「テスト終了処理」が件数を run_info.txt に書き、jmeter.log のこのテストの分を結果フォルダに写します。JMeter の GUI は、停止が完了してから閉じてください。
+- 実行時間（DURATION）を指定した場合、ループ回数が 1 以上の場合は、自動的に終了します。
+- シャットダウンを押しても止まらない（応答の無いリクエストを待ち続けている）場合は、停止ボタンを押します。
+
+### GUI の操作一覧
+<!-- cols: 40,22,56 -->
+| 操作（日本語の表示 / 英語の表示） | キー | 内容 |
+|---|---|---|
+| 開始 / Start | Ctrl+R | テストを開始します |
+| 開始(タイマを無視) / Start no pauses | Ctrl+Shift+N | 思考時間・タイマーを飛ばして開始します（動作確認用） |
+| 停止 / Stop | Ctrl+. | 実行中のリクエストを中断して止めます |
+| シャットダウン / Shutdown | Ctrl+, | 実行中のリクエストが終わってから止めます |
+| 全て消去 / Clear All | Ctrl+E | すべてのリスナーの表示を消します |
+| 消去 / Clear | Ctrl+Shift+E | 選んでいるリスナーの表示を消します |
+| 有効・無効の切り替え / Toggle | Ctrl+T | 選んでいる要素の有効・無効を切り替えます |
+| テスト計画を保存 / Save | Ctrl+S | JMX を保存します |
+| 開く / Open | Ctrl+O | JMX を開きます |
+| 検索 / Search | Ctrl+F | ツリーの要素を名前で探します |
+| 関数ヘルパー / Function Helper | Ctrl+Shift+F1 | ${__Random} などの関数の書き方を組み立てます |
+
+## 9.セッションとログイン
+<!-- summary: ログイン方式（毎回 / 初回のみ）、セッション切れの検出、ログインの判定、CSRF トークン・クッキー・Basic 認証 -->
+
+### ログイン方式
+<!-- cols: 22,48,48 -->
+| 設定 login_mode | 1 回の反復（ループ）の内容 | 向いている試験 |
+|---|---|---|
+| each（既定） | ログイン → 業務の画面 → ログアウト。反復ごとにクッキーを消して、新しいセッションで始めます | 利用者が入れ替わる業務（ログイン・ログアウトの負荷も含めて測る） |
+| once | 各スレッドで最初の 1 回だけログインし、以降は業務の画面だけを繰り返します。ログアウトの画面操作は無効で生成します | 利用者がログインしたまま長く使う業務。セッションを長く保てるかの確認 |
+
+- once では、セッション切れを検出すると、次の反復でログインからやり直します。
+- 処理区分「ログイン」の行が無い場合は、ログインの制御を行いません（ログインの無い画面のテスト）。
+
+### セッション切れの検出
+差し込み要素 session_check は、業務の画面の応答について、次のどちらかに当てはまるとセッション切れとして記録します。
+1. リダイレクトの後の最終の URL が、ログイン画面（設定 session_login_url。空欄 = 処理区分「ログイン」の最初の GET の行のパス）である。
+2. 応答に、セッション切れの文言（設定 session_expired_texts）のどれかが含まれている。
+
+検出した後の動作は設定 session_expired_action で選びます（既定 next_iteration = 失敗として記録し、その反復の残りの画面を飛ばして次の反復へ）。検出した回数は jmeter.log（[セッション切れ検出]）・run_info.txt に記録され、Excel レポートの問題点に表示されます。
+
+セッション切れが起きる主な原因:
+- セッションのタイムアウトが、思考時間・ループの間隔より短い。
+- 同じユーザーで同時にログインし、前のセッションが無効になった（テストデータのユーザー数がスレッド数より少ない）。
+- クッキーが送られていない（cookie_manager が OFF、ドメインの不一致）。
+- ロードバランサの振り分けで、別のサーバに送られた（スティッキーセッションが無効）。
+
+### ログインの成否の判定
+差し込み要素 login_control は、連続する「ログイン」区間の有効な HTTP リクエストがすべて検証に通ったときだけ成功とします。ログイン後の画面を返す行（記入例では POST）の画面検証文字列に、その画面にだけある文字列（例: `<title>メニュー</title>`）を書いてください。失敗したときの動作は設定 login_failure_action で選びます（既定 next_iteration = 業務の画面を飛ばして次の反復へ）。
+
+### CSRF トークン・ViewState の引継ぎ
+差し込み要素 token_carry は、画面の HTML の hidden 項目（`<input type="hidden">` または type の省略）と `<meta>` から、設定 token_names に書いた名前の値を取り出し、次のフォームの送信（POST など）に自動で付けます。
+- 既定の token_names は、Spring（_csrf）・Rails（authenticity_token）・Django（csrfmiddlewaretoken）・Laravel（_token）・ASP.NET（__RequestVerificationToken・__VIEWSTATE・__EVENTVALIDATION）・Struts・JSF（javax.faces.ViewState）の標準の名前です。業務で使う hidden 項目の名前を足すこともできます。
+- 送信データに同じ名前を書いた場合は、書いた値を優先します。
+- 同じ名前が複数ある場合は最後の値を使います。フォームごとに値が違う場合は、対象のフォームから CSS 抽出し、送信データに明示してください。
+- token_names の順で最初に見つかった CSRF トークンは変数 ${CSRF_TOKEN}、項目ごとの値は ${SCRN_TOKEN_項目名} でも使えます。
+- Ajax の POST などでトークンをヘッダで送る画面は、設定 token_header_name（例: X-CSRF-TOKEN）を指定します。
+
+### クッキー
+差し込み要素 cookie_manager は、応答の Set-Cookie（JSESSIONID などのセッション ID）を保存し、以降のリクエストで送ります。スレッドごとに別のクッキーを持つため、スレッド = 別々の利用者になります。
+- 反復ごとにクッキーを消すかは設定 cookie_clear_each_iteration（auto = each は消す・once は消さない）です。
+- 言語の設定など、最初から送るクッキーは設定 cookies に書きます。
+
+### Basic 認証
+ブラウザの認証ダイアログが出る環境（Basic 認証）は、差し込み要素 auth_manager を ON にし、設定 auth_url・auth_user・auth_password を指定します。フォームのログイン画面には使いません（画面一覧にログインの行を書きます）。
+
+## 10.思考時間と埋め込みリソース
+<!-- summary: 思考時間・埋め込みリソースの取得・キャッシュ・スループット制御で、実際の利用者に近い負荷にする -->
+
+### 思考時間
+- 画面操作の後に、画面一覧の「思考時間(ms)」の時間だけ待ちます（空欄 = 設定 think_time_ms ＋ 0～think_time_random_ms のばらつき、0 = 待たない、2000-5000 = 2～5 秒の一様乱数）。
+- 共通変数 THINK_TIME_RATE で、すべての思考時間に倍率を掛けられます（0 = 思考時間なし、50 = 半分、200 = 2 倍）。GUI の共通変数で変えると、生成し直さずに調整できます。
+- 思考時間は応答時間に含みません。1 スレッドの 1 回の画面操作は「応答時間 ＋ 思考時間」なので、スレッド数と思考時間で業務量（1 時間あたりの操作件数）が決まります。
+
+業務量の目安: 1 時間あたりの画面操作の件数 ≒ スレッド数 × 3,600 ÷（画面操作の平均応答時間〔秒〕＋ 平均思考時間〔秒〕）
+
+### 埋め込みリソース
+- 種別「画面」のリクエストは、応答の HTML から画像・CSS・JavaScript・フォントを取得し、画面の応答時間に含めます（差し込み要素 embedded_resources）。種別「Ajax」は取得しません。行ごとに変える場合は、画面一覧の「埋め込みリソース」列に Y / N を書きます。
+- 同時に取得する数は設定 embedded_parallel（ブラウザと同じ 6 程度）です。
+- 取得する範囲は設定 embedded_include（空欄 = 接続先と同じホストだけ）・embedded_exclude で絞れます。外部の CDN・解析タグ・広告を取得しないようにするには、embedded_include を空欄のままにします。
+- JavaScript が実行時に読み込むリソース・Ajax は取得しません。必要なものは画面一覧に Ajax の行として書きます。
+
+### キャッシュ
+差し込み要素 cache_manager は、一度取得した画像・CSS・JavaScript を、Cache-Control・Expires・ETag に従って再利用します（ブラウザと同じ）。ログイン方式 each では反復ごとにキャッシュを消すため、初めて来た利用者と同じ取得になります。
+
+### スループット制御
+差し込み要素 throughput_timer を ON にすると、全スレッドの HTTP リクエストの合計を、1 分あたり設定 throughput_per_min の件数以下に抑えます（既定は DISABLE = 無効で生成）。スレッド数を多めにして、送る件数を一定にしたい場合に使います。
+- 数えるのは HTTP リクエストだけです。思考時間・デバッグサンプラー・埋め込みリソースは件数に含めません。
+- 目標は上限です。応答が遅い・スレッドが足りない・思考時間が長い場合は、目標の件数に届きません。
+
+## 11.テストデータ
+<!-- summary: ログインユーザーなどのテストデータ（data\users.csv）の書き方と読み込み方 -->
+
+### data\users.csv
+差し込み要素 csv_data は、設定 csv_file（既定 data/users.csv。JMX のフォルダからの相対パス）を 1 反復につき 1 行読み込み、列を変数にします。
+```
+USER_ID,PASSWORD
+user001,Passw0rd
+user002,Passw0rd
+```
+- 1 行目は変数名です。画面一覧の送信データで `${USER_ID}` `${PASSWORD}` と参照します。
+- 列を足すと、その列名の変数が増えます（設定 csv_variables が空欄の場合、生成するときに 1 行目を読み取ります。生成した後で列を足した場合は、generate し直すか、GUI の「[任意] テストデータ読込」の変数名を書き換えます）。
+- 文字コードは UTF-8（設定 csv_encoding）です。Excel で保存する場合は「CSV UTF-8（コンマ区切り）」を選びます。
+
+### ユーザーの割り当て
+<!-- cols: 26,92 -->
+| 設定 | 動作 |
+|---|---|
+| csv_share_mode = all（既定） | 全スレッドで 1 行ずつ分け合います。同時に同じユーザーでログインしないよう、行数をスレッド数以上にします |
+| csv_recycle = true（既定） | 最後の行の次は先頭の行に戻ります（無限ループで使う場合は true） |
+| csv_stop_thread = true | 最後の行まで読んだらスレッドを止めます（各ユーザーで 1 回ずつ実行する場合。csv_recycle=false と一緒に使います） |
+
+ログイン方式 once では、各スレッドが最初の反復で読んだユーザーでログインし続けます（2 回目以降に読んだ行は、ログインし直すときに使われます）。
+
+### jmeter_csv_editor
+jmeter_csv_editor.bat でテストデータの CSV を開くと、文字コード・区切り文字・列の数など、JMeter が読める形かを確かめながら編集できます。
+```
+.\jmeter_csv_editor.bat output\data\users.csv
+```
+
+### 連番・乱数
+- 差し込み要素 counter を ON にすると、反復ごとに連番を変数（既定 ${SEQ}。書式 000000）に設定します。登録する番号の重複を避ける場合に使います。
+- 差し込み要素 random_variable を ON にすると、反復ごとに乱数を変数（既定 ${RANDOM_NO}）に設定します。
+- 画面から取り出した値に加算する場合は、画面一覧の変数加算の列を使います（「4.入力項目_画面一覧」）。
+
+## 12.結果確認
+<!-- summary: 結果フォルダのファイル、Excel レポート（jmeter_report）、HTML レポートの作り方 -->
+
+### 結果フォルダ
+開始ボタンを押すたびに、設定 result_dir（既定 ~/results。~ は JMX のフォルダ）の下に「JMX名_日時」のフォルダができ、次のファイルが出力されます。
+<!-- cols: 24,22,72 -->
+| ファイル | 出力する要素 | 内容 |
+|---|---|---|
+| result.jtl | [必須] 結果ファイル出力 | すべての画面操作・リクエスト・サブリクエストの結果（CSV）。Excel レポートの元データです |
+| error_detail.xml | [任意] エラー詳細出力 | 失敗したリクエストの送信内容・応答の全文。GUI の結果ツリーで「参照」から開くと、画面の HTML を確かめられます |
+| scrn_result.log | [任意] 結果ログ出力 | 1 件 1 行の結果（日時・種別・結果・ステータス・応答時間・ラベル・URL）。失敗したリクエストは本文の先頭も書きます（設定 log_response） |
+| run_info.txt | [任意] 開始・終了処理 | 実行の条件（スレッド数・ループ回数・ログイン方式・接続先など）と、終了時の件数（画面操作・リクエストの件数と失敗、セッション切れ、ログインの成否） |
+| jmeter.log | [任意] 開始・終了処理 | JMeter のログのうち、このテストの分の写し（UTF-8） |
+
+GUI 起動用のバッチで起動した場合、JMeter のログ全体は results\jmeter_gui.log に出力されます（複数回の実行分を含みます）。
+
+### Excel レポート（jmeter_report）
+```
+# 結果フォルダを指定する（レポートは結果フォルダに出力）
+.\jmeter_report.bat -i output\results\scrn_test_20261218_100000
+
+# 結果フォルダの親を指定すると、最も新しい結果を使う
+.\jmeter_report.bat -i output\results
+
+# 引数なし: 結果フォルダを選ぶダイアログ（レポートは reports フォルダ）
+.\jmeter_report.bat
+
+# 判定の基準を変える（画面操作の 95%tile が 2 秒以下・エラー率が 0.5% 以下）
+.\jmeter_report.bat -i output\results\scrn_test_20261218_100000 -Percentile 95 -ResponseTimeLimit 2000 -ErrorRateLimit 0.5
+```
+レポート（JMeter_Scrn_Report_RUN ID.xlsx）には次のシートがあります。各数値の意味は docs\JMeter_Report_Metrics_Guide.xlsx（jmeter_report.bat -Guide で出力）を参照してください。
+<!-- cols: 22,96 -->
+| シート | 内容 |
+|---|---|
+| サマリー | 総合判定（合格 / 要確認 / 不合格）、試験の概要、主要指標、判定基準と結果、ポイント、問題点・リスクと推奨対応 |
+| 画面別統計 | 画面操作ごとの件数・エラー率・応答時間（平均・90/95/99%tile・最大）と、画面操作の内訳（どのリクエストが時間を使っているか） |
+| リクエスト別統計 | リクエストごとの統計と、応答時間の内訳（接続・応答待ち・受信） |
+| 埋め込みリソース | 画像・CSS・JavaScript・リダイレクトの種類別・URL 別の集計 |
+| 時系列 | 一定間隔ごとの件数・応答時間・エラー・スレッド数のグラフ |
+| 周期・スパイク分析 | 遅いリクエストが 1 秒間に集中した時間（スパイク）と、その周期・原因の切り分け |
+| 応答時間分布 | パーセンタイル・度数分布・Apdex |
+| エラー分析 | エラーの分類（セッション切れ・エラー画面の検出・画面検証エラー・HTTP エラーなど）と、エラーの詳細（応答の画面） |
+| ログ分析 | jmeter.log の WARN / ERROR と定期サマリー |
+| 試験情報 | 実行情報（run_info.txt）・入力ファイル・データの照合・判定基準 |
+
+### HTML レポート
+JMeter の HTML レポート（ダッシュボード）は、結果フォルダで次のコマンドを実行して作ります。
+```
+cd output\results\scrn_test_20261218_100000
+& "$env:JMETER_HOME\bin\jmeter.bat" -g result.jtl -o report
+```
+report\index.html をブラウザで開きます。HTML レポートは画面操作・リクエスト・サブリクエストを同じ一覧に表示します。
+
+## 13.変数と関数
+<!-- summary: 生成される変数、画面一覧で使える関数、抽出・Groovy の書き方 -->
+
+### 生成される変数
+<!-- cols: 26,92 -->
+| 変数 | 内容 |
+|---|---|
+| ${PROTOCOL} ${HOST} ${PORT} | 接続先（設定 base_url から作る共通変数。-JHOST=… などで変更） |
+| ${THREADS} ${RAMP_UP} ${LOOPS} ${DURATION} | スレッド数・ランプアップ秒・ループ回数・実行時間 |
+| ${THINK_TIME_RATE} | 思考時間の倍率（%） |
+| ${RESULT_DIR} ${RUN_ID} | 結果フォルダの親と、今回の実行の ID（JMX名_日時） |
+| ${CSRF_TOKEN} | トークン自動引継ぎが取り出した CSRF トークン |
+| ${SCRN_TOKEN_項目名} | トークン自動引継ぎが取り出した hidden 項目の値（例: ${SCRN_TOKEN___VIEWSTATE}） |
+| ${USER_ID} ${PASSWORD} など | テストデータ（data\users.csv）の列 |
+| 抽出の変数（例: ${ITEM_ID}） | 画面一覧の正規表現抽出・CSS抽出・JSON抽出で設定した変数 |
+| 加算後の変数（例: ${NEXT_ID}） | 画面一覧の変数加算で設定した変数 |
+| ${SEQ} ${RANDOM_NO} | 連番・乱数（差し込み要素 counter・random_variable が ON の場合） |
+| 設定 user_variables の変数 | 「名前=値」で追加した変数 |
+
+### よく使う関数
+<!-- cols: 40,78 -->
+| 関数 | 結果の例・用途 |
+|---|---|
+| ${__Random(1,100)} | 1～100 の乱数 |
+| ${__RandomString(8,abcdef0123456789)} | 指定した文字からなる 8 文字の文字列 |
+| ${__UUID()} | 一意な ID |
+| ${__time(yyyyMMdd,)} | 今日の日付（例: 20261218） |
+| ${__timeShift(yyyy-MM-dd,,P1D,,)} | 明日の日付（例: 2026-12-19） |
+| ${__threadNum} | スレッドの番号（1 から） |
+| ${__counter(FALSE,)} | 全スレッドで通しの連番 |
+| ${__P(名前,既定値)} | JMeter のプロパティ（-J名前=値）の値 |
+| ${__urlencode(${KEYWORD})} | URL のパスなどで明示的にエンコードしたい場合。通常の GET パラメータは自動でエンコードするため重ねて使いません |
+
+### Groovy（前処理スクリプト・後処理スクリプト）
+画面一覧の前処理スクリプト・後処理スクリプトには Groovy を書きます。よく使う書き方:
+```
+// 変数の読み書き
+def id = vars.get('ITEM_ID')
+vars.put('ITEM_ID2', id + '-01')
+
+// 後処理: 応答の本文・ステータス
+def body = prev.getResponseDataAsString()
+def code = prev.getResponseCode()
+
+// 後処理: 条件によって失敗にする
+if (!body.contains('完了')) { prev.setSuccessful(false); prev.setResponseMessage('完了の文言がありません') }
+
+// jmeter.log に書く（GUI のログビューアで確認）
+log.info('ITEM_ID=' + id)
+```
+- スクリプトの中で `${変数}` と書くと、実行前に値に置き換わり、キャッシュが効かなくなります。変数は vars.get('名前') で読みます。
+
+## 14.トラブル対応
+<!-- summary: よくあるエラーと対処方法 -->
+
+<!-- cols: 34,40,44 -->
+| 症状 | 主な原因 | 対処 |
+|---|---|---|
+| JMX名_gui.bat で「JMeter not found」 | JMeter の場所が分からない | 環境変数 JMETER_HOME を設定するか、設定 jmeter_home に JMeter のフォルダを書いて generate し直します |
+| GUI が起動しない・すぐ閉じる | Java が無い・古い、ヒープが大きすぎる | `java -version` で 17 以上か確かめます。設定 heap を小さく（例: 1g）します |
+| ログイン後の画面がすべてログイン画面になる | クッキーが送られていない、CSRF トークンが送られていない | cookie_manager・token_carry が ON か確かめます。結果ツリーで Set-Cookie と送信データを確かめます |
+| ログインの POST が 403 / 419 | CSRF トークンの名前が token_names に無い | ログイン画面の HTML の hidden 項目の名前を token_names に足します |
+| セッション切れが多い | タイムアウト・同時ログイン・ユーザーの不足 | 「9.セッションとログイン」のセッション切れの原因を確かめます |
+| GUI の集計レポートではログインの画面操作が 0.00% なのに、Excel レポートでは失敗になる | JMeter は、途中で次の反復へ移った画面操作の成否を、最後のリクエストの成否だけで記録する | Excel レポートと scrn_result.log は、途中のリクエストの失敗も画面操作の失敗に数えます。GUI では、リクエストの行（S02-1_～ など）の Error % も確かめます |
+| 画面検証エラーが出る | 画面の文言の変更・テストデータの不足・抽出の失敗 | 結果ツリーの応答データで実際の画面を確かめ、画面検証文字列・抽出を直します |
+| 変数が ${ITEM_ID} のまま送られる・NOT_FOUND | 抽出の式が一致しない、前の画面が失敗した | 画面一覧の「デバッグサンプラー」列（Y 等）または差し込み要素 debug_sampler を有効にして変数を確かめ、抽出の式を直します |
+| 更新後のリンクが抽出できない | JavaScript が受信後に DOM を書き換えている | 「18.非同期DOMと後続GET」の手順で Ajax 応答や入力値から GET を組み立てます |
+| 文字化けした値が送られる | 画面の文字コードと設定 content_encoding が違う | Shift_JIS の画面は content_encoding を Windows-31J にします |
+| 埋め込みリソースで 404 | 存在しないリソース、外部のサイトのリソース | embedded_exclude で除外するか、embedded_include を空欄にします |
+| 応答時間がブラウザより長い・短い | 埋め込みリソースの取得・キャッシュの違い、JavaScript の実行時間を含まない | embedded_parallel・cache_manager を実際の利用に合わせます。JMeter は画面の描画・JavaScript の実行を測りません |
+| GUI が重い・OutOfMemoryError | 結果ツリーにすべて表示している、スレッドが多い | view_tree_errors_only=true、heap を増やします。不要な監視用のリスナーを無効（Ctrl+T）にします |
+| 停止しても終わらない | 応答の無いリクエストを待っている | 「停止」ボタンを押します。設定 response_timeout を短くします |
+| 結果フォルダに run_info.txt・jmeter.log が無い | 停止の完了前に JMeter を閉じた、setup_teardown が OFF | 右上の数字が 0 になってから閉じます |
+| generate で「有効な画面の定義が 1 行もありません」 | 列名が違う、No が # で始まっている | 1 行目の列名がテンプレートと同じか確かめます |
+| .ps1 を直接実行するとエラー | 実行ポリシーで禁止されている | .bat から実行します |
+
+## 15.コマンド一覧
+<!-- summary: jmeter_scrn_tool・jmeter_report・jmeter_base64_decode と JMeter のコマンドラインオプション -->
+
+### jmeter_scrn_tool
+<!-- cols: 54,64 -->
+| コマンド | 内容 |
+|---|---|
+| jmeter_scrn_tool.bat init [-OutDir フォルダ] [-Force] | 入力テンプレート（xlsx・Base64・CSV 4 つ）を作成します（既定: input） |
+| jmeter_scrn_tool.bat generate -i 入力ファイル [-s 設定] [-e 差し込み要素] [-c コントローラ] [-o フォルダ] [-n JMX名] [-f] | 画面定義から JMX・GUI 起動用のバッチ・手順書・テストデータのサンプル・ウォームアップを生成します（既定: output） |
+| jmeter_scrn_tool.bat gui [-t JMX] [-s 設定] [-JMeterHome フォルダ] [-Heap サイズ] [-Prop 名前=値,...] [-DryRun] | JMeter の GUI を起動して JMX を開きます（-t 省略時は output の最も新しい JMX） |
+| jmeter_scrn_tool.bat manual [-OutDir フォルダ] | 本書（JMeter_Scrn_Usage_Guide.xlsx）と手動コントローラ追加手順書（JMeter_Manual_Controller_Guide.xlsx）、および各 Base64 文字列を出力します（既定: docs） |
+| jmeter_scrn_tool.bat controller-guide [-OutDir フォルダ] | 自動生成 JMX への独自コントローラ手動追加手順書（JMeter_Manual_Controller_Guide.xlsx）と Base64 文字列を出力します（既定: docs） |
+| jmeter_scrn_tool.bat help / version | 使い方・バージョンを表示します |
+
+### jmeter_report
+<!-- cols: 54,64 -->
+| コマンド | 内容 |
+|---|---|
+| jmeter_report.bat | 結果フォルダを選ぶダイアログを表示します |
+| jmeter_report.bat -i 結果フォルダ [-o 出力先] | 結果フォルダから Excel レポートを作成します |
+| -Percentile 50/90/95/99・-ResponseTimeLimit ms・-ErrorRateLimit % | 判定の基準（既定: 90%tile が 3,000 ms 以下・エラー率が 1% 以下） |
+| -ApdexSatisfied ms・-ApdexTolerated ms・-Interval 秒・-Title 名前・-SlowThreshold ms | Apdex のしきい値・時系列の間隔・テストプラン名・「遅いリクエスト」とみなす応答時間 |
+| -Base64 | レポートと同じ内容の Base64 文字列も出力します |
+| jmeter_report.bat -Guide | レポートの指標の説明書と、その Base64 文字列を出力します |
+
+### jmeter_base64_decode
+<!-- cols: 54,64 -->
+| コマンド | 内容 |
+|---|---|
+| jmeter_base64_decode.bat | docs・input フォルダの xlsx名_base64.txt のうち、xlsx がまだ無いものを復元します |
+| jmeter_base64_decode.bat ファイル名_base64.txt [-OutFile 出力ファイル] | 指定した Base64 のファイルを復元します |
+| jmeter_base64_decode.bat フォルダ [-Recurse] | フォルダの中のすべての xlsx名_base64.txt を復元します |
+| jmeter_base64_decode.bat -Clipboard -OutFile 出力ファイル | クリップボードの Base64 文字列から復元します |
+| -Force | 同じ名前のファイルがあっても上書きします（既定は上書きしません） |
+
+### JMeter の主なオプション
+<!-- cols: 40,78 -->
+| オプション | 内容 |
+|---|---|
+| -t JMX | 開く（実行する）JMX |
+| -J名前=値 | JMeter のプロパティ（共通変数の ${__P(名前,既定値)} に入ります。例: -JTHREADS=10） |
+| -j ログファイル | JMeter のログの出力先 |
+| -n -t JMX -l 結果.jtl | GUI を使わずに実行します（CLI。本ツールは GUI での実行を基本にしています） |
+| -g 結果.jtl -o フォルダ | JTL から HTML レポートを作成します |
+| -v | バージョンを表示します |
+
+## 16.Base64からの復元
+<!-- summary: xlsx名_base64.txt から xlsx を復元するスクリプト（Windows PowerShell 5.1）と、スクリプトを使わない方法 -->
+
+### Base64 のファイルについて
+本書・入力テンプレート・レポートの説明書は、同じフォルダに「xlsx名_base64.txt」を出力しています。xlsx とまったく同じ内容を Base64 の文字列（改行なしの 1 行）にしたもので、xlsx（バイナリ）を扱えない場所（GitHub の画面・テキストだけを送れる環境）でも、コピーした文字列から元の xlsx に戻せます。
+
+### 復元スクリプト（jmeter_base64_decode）
+jmeter_base64_decode.ps1 は Windows 11 の Windows PowerShell 5.1 で動作します。jmeter_base64_decode.bat から起動すると、実行ポリシーの設定に関係なく実行できます。
+```
+# docs・input の xlsx名_base64.txt から、まだ無い xlsx を復元する
+.\jmeter_base64_decode.bat
+
+# ファイルを指定して復元する（docs\JMeter_Scrn_Usage_Guide.xlsx ができる）
+.\jmeter_base64_decode.bat docs\JMeter_Scrn_Usage_Guide_base64.txt
+
+# クリップボード（GitHub の Copy raw file でコピーした文字列）から復元する
+.\jmeter_base64_decode.bat -Clipboard -OutFile JMeter_Scrn_Usage_Guide.xlsx
+```
+- 出力するファイル名は、Base64 のファイル名から「_base64.txt」を除き、内容から判定した拡張子（xlsx など）を付けたものです。
+- 復元した後に、xlsx として正しい形か（ZIP の構造と [Content_Types].xml）を確かめ、サイズと SHA-256 を表示します。
+- 同じ名前のファイルがある場合は上書きしません（-Force で上書き）。
+- スクリプトの文字はすべて ASCII で書いているため、メモ帳などで UTF-8（BOM なし）で保存し直しても、Windows PowerShell 5.1 で文字化けせずに動作します。
+
+### スクリプトを使わない方法
+```
+# PowerShell（クリップボードから）
+[IO.File]::WriteAllBytes("$PWD\JMeter_Scrn_Usage_Guide.xlsx", [Convert]::FromBase64String((Get-Clipboard -Raw).Trim()))
+
+# PowerShell（貼り付けて保存したファイルから）
+[IO.File]::WriteAllBytes("$PWD\JMeter_Scrn_Usage_Guide.xlsx", [Convert]::FromBase64String((Get-Content .\JMeter_Scrn_Usage_Guide_base64.txt -Raw).Trim()))
+
+# コマンドプロンプト
+certutil -decode JMeter_Scrn_Usage_Guide_base64.txt JMeter_Scrn_Usage_Guide.xlsx
+```
+
+
+## 17.ロジックコントローラ
+<!-- summary: 画面定義（scrn_definition.xlsx / CSV）で Loop・If・While・ForEach 等のロジックコントローラを設定する方法 -->
+
+### できること
+「ロジックコントローラ」シート（CSV 版は `入力ファイル名_controllers.csv`）と「画面一覧」シートの「コントローラ」列を使うことで、JMeter 5.6.3 の主要なロジックコントローラをすべて定義ファイルから自動生成できます。
+
+- **画面操作単位（既定）**: 複数の画面操作（例: 検索 → 検索実行 → 詳細表示）とその思考時間をまとめてループ・条件分岐・割合実行で囲めます。
+- **リクエスト単位**: `適用単位 = リクエスト` とすると、1 つの画面操作（Transaction Controller）の内側で特定の HTTP リクエスト（Ajax ポーリング等）だけをループ・条件分岐で囲めます。
+- **入れ子（ネスト）対応**: 「親コントローラID」または `LC01 > LC02` の連結指定により、Loop の中に If、If の中に ForEach といった多段の入れ子を自由に構成できます。
+- **共通変数・コマンドライン連携（`prop=変数名`）**: `オプション` 列に `prop=SEARCH_LOOPS` と書くと、共通変数に `SEARCH_LOOPS = ${__P(SEARCH_LOOPS,3)}` を自動追加し、JMeter GUI や `-JSEARCH_LOOPS=10` で回数を動的に変更できます。
+- **簡易（インライン）指定**: 「ロジックコントローラ」シートに書かなくても、画面一覧の「コントローラ」列に `loop:3` や `once` を直接書いて利用できます。
+- **全件抽出（`変数名[-1]=式`）との連携**: 正規表現抽出・CSS抽出・JSON抽出で `ITEM_ID[-1]=...`（または `ITEM_ID[*]=...`）と全件抽出し、ForEach Controller で全件を順に処理できます。
+- **一括無効化**: 差し込み要素 `logic_controller` を `OFF` にすると、定義を消さずに全コントローラを外した 1 回通し確認用 JMX を生成できます。
+
+> 自動生成後の JMX に、JMeter GUI や XML 編集で**独自に手動でコントローラを追加する詳しい手順**は、別冊の **docs\JMeter_Manual_Controller_Guide.xlsx**（`jmeter_scrn_tool.bat controller-guide` で出力。Base64 版: `docs\JMeter_Manual_Controller_Guide_base64.txt`）を参照してください。
+
+### 「ロジックコントローラ」シートの列
+<!-- @CONTROLLER_COLUMNS_TABLE@ -->
+
+### 対応するロジックコントローラ一覧（全 16 種）
+<!-- cols: 16,22,26,30,44 -->
+| 種別キー | 日本語別名 | JMeter 要素 | 設定値の書き方 | 主なオプション（`オプション` 列） |
+|---|---|---|---|---|
+| `loop` | ループ / 繰り返し | Loop Controller | 回数（正の整数 / `-1`=無限 / `${VAR}`） | `prop=変数名`（共通変数に `${__P(変数名,回数)}` を自動登録）<br>`interval_ms=待機ms`（各反復の前に待機） |
+| `if` | 条件 / 条件分岐 | If Controller | 条件式（例: `${__jexl3("${ITEM_ID}" != "NOT_FOUND")}`） | `use_expression=true`（既定 `true`）<br>`evaluate_all=false`（既定 `false`） |
+| `while` | 条件繰り返し | While Controller | 継続条件（空欄=失敗まで / `LAST` / `${__jexl3(...)}`） | `interval_ms=待機ms`（各反復の前に待機する定数タイマーを自動追加） |
+| `poll` | ポーリング / 非同期ポーリング / 完了待ち | While Controller（初期化・待機・完了/エラー/上限判定を自動生成） | `状態変数=完了値`（例: `STATUS=DONE` / `STATUS=DONE,OK`）または `状態変数!=待機値`（例: `STATUS!=PENDING`） | `interval_ms=1000`（既定: 設定 `async_poll_interval_ms`）<br>`max=10`（既定: 設定 `async_poll_max_count`）<br>`fail_values=ERROR,FAILED` / `fail_on_timeout=true`<br>`fail_action=next_iteration\|continue\|stop_thread` / `skip_first_wait=true` |
+| `foreach` | 全件繰り返し / 各要素 | ForEach Controller | `入力変数->出力変数`（例: `ITEM_ID->CUR_ITEM_ID`） | `start=0`（省略可）/ `end=5`（省略可）<br>`separator=true`（`_` 区切り。既定 `true`）<br>`interval_ms=待機ms`（各反復の前に待機） |
+| `once` | 一度だけ / 初回のみ | Once Only Controller | （空欄） | （なし） |
+| `simple` | シンプル / グループ | Simple Controller | （空欄） | （なし） |
+| `throughput` | スループット / 割合 | Throughput Controller | 割合（例: `30%`）または回数（例: `5`） | `style=percent\|total` / `per_thread=false`<br>`prop=変数名` |
+| `switch` | スイッチ / 切替 | Switch Controller | 選択値（`0`, `1`, 子要素名, `${VAR}`） | `prop=変数名` |
+| `random` | ランダム | Random Controller | （空欄） | `ignore_sub_controllers=false`（既定 `false`） |
+| `random_order` | ランダム順序 / 順不同 | Random Order Controller | （空欄） | （なし） |
+| `interleave` | インターリーブ / 交互 | Interleave Controller | （空欄） | `ignore_sub_controllers=false`<br>`across_threads=false` |
+| `runtime` | ランタイム / 時間指定 | Runtime Controller | 実行時間（秒。例: `60` / `${VAR}`） | `prop=変数名` |
+| `critical` | クリティカルセクション / 排他 | Critical Section Controller | ロック名（既定 `global_lock`） | （なし） |
+| `transaction` | トランザクション | Transaction Controller | （空欄） | `parent=false` / `include_timers=false` |
+| `include` | インクルード / 外部読込 | Include Controller | 外部 JMX ファイルのパス（例: `fragments/common.jmx`） | （なし。画面一覧で URL 空欄の単独行に指定可） |
+
+### 画面一覧の「コントローラ」列の書き方
+<!-- cols: 38,80 -->
+| 書き方 | 意味・生成結果 |
+|---|---|
+| `LC01` | 「ロジックコントローラ」シートの `LC01` で囲みます。`LC01` に親コントローラIDがあれば親ごと自動で入れ子にします |
+| `LC01 > LC02`（またはセル内改行） | 外側から `LC01` → 内側に `LC02` の順に入れ子で囲みます |
+| `loop:3` / `loop:3\|検索ループ` | シート定義なしで Loop Controller（3 回）を生成します。同じ指定の連続する行は 1 つのループにまとまります |
+| `if:${__jexl3("${ITEM_ID}" != "NOT_FOUND")}` | シート定義なしで If Controller を生成します（`useExpression=true`） |
+| `foreach:ITEM_ID->CUR_ITEM_ID` | シート定義なしで ForEach Controller を生成します |
+| `throughput:30%` / `runtime:60` / `once` | シート定義なしで Throughput / Runtime / Once Only Controller を生成します |
+| `req:loop:5` / `[req]while:${__jexl3(...)};interval_ms=1000` | リクエスト単位（Transaction Controller の内側）でインラインコントローラを適用します。末尾に `;キー=値` でオプション（`interval_ms=` 等）も付けられます |
+| `req:poll:STATUS=DONE;interval_ms=1000;max=10;fail_values=ERROR` | 非同期完了待ちポーリングをリクエスト単位で自動生成します（カウンタ初期化・待機タイマー・最大回数超過 / エラー状態検出を自動配置） |
+
+### Random / Switch / Interleave 配下の思考時間の自動保護
+`random` / `random_order` / `interleave` / `switch` の直下に画面操作（Transaction Controller + 思考時間）を置くと、思考時間だけが独立した分岐として選ばれ、画面が実行されない回ができます。本ツールでは、これら 4 種のコントローラ直下に思考時間付きの画面操作が置かれた場合、自動的に画面操作ラベル名の **Simple Controller で「画面操作＋思考時間」を 1 つの分岐にまとめて生成**します。
+
+### 記入時の注意点
+- 処理区分（`ログイン` / `業務` / `ログアウト`）をまたいで同じコントローラIDを指定すると、処理区分ごとに分割して生成されます（警告を表示します）。シナリオ全体を繰り返す場合は「設定」シートの `loops` を使ってください。
+- 差し込み要素 `transaction` が `ON` の状態で、画面操作単位の `transaction` コントローラを重ねると、親と子の両方が `result.jtl` に記録され `jmeter_report` の画面操作件数が二重に集計されます（グループ化が目的なら `simple` を使用してください）。
+- `While Controller` を使う場合は、条件が永遠に真にならないよう必ず終了条件や回数上限を設けてください。
+
+'@
+
+$script:ControllerGuideMd = @'
+# JMeter 自動生成 JMX への独自コントローラ手動追加手順書
+
+本書は、`jmeter_scrn_tool`（v@@VERSION@@）で自動生成した画面テスト用 JMX ファイル（例: `output\scrn_test.jmx`）に対して、**JMeter 5.6.3 の GUI または XML 直接編集で独自にロジックコントローラを手動で追加・設定するための手順書**です（作成日: @@DATE@@）。
+
+JMeter のツリーを初めて編集する方でも作業できるよう、バックアップ手順・GUI のクリック単位の操作・全 16 種のコントローラ設定カタログ・実践レシピ・自動生成要素（CSRF トークン／セッション切れ検出／思考時間／Excel レポート）との共存ルール・XML を直接編集するためのテンプレート・トラブル対処をまとめています。
+
+> **はじめに確認**: ループ（Loop）・条件分岐（If / Switch）・条件反復（While）・全件反復（ForEach）・一度だけ実行（Once Only）・割合制御（Throughput）・ランダム／交互実行・ランタイム・排他制御（Critical Section）・シンプル／トランザクション／インクルードといった標準コントローラは、**`scrn_definition.xlsx` の「ロジックコントローラ」シートと「画面一覧」の「コントローラ」列（definition定義）でも自動生成可能**です。まず「1.全体像と使い分け」で、definition定義と手動追加のどちらが適しているかを確認してください。
+
+## 1.全体像と使い分け
+<!-- summary: definition定義と手動追加の使い分け、自動生成JMXのツリー構造、手動編集の決まり -->
+
+### definition定義でできること vs 手動追加が必要なケース
+`jmeter_scrn_tool` で再生成（`generate`）を行うと、JMX ファイルは最新の定義から作り直されます（元の JMX は `.bak` に退避されます）。そのため、**definition定義で表現できるものは定義ファイルに書き、定義ファイルでは表現しにくい高度なカスタマイズや一時的な検証だけを手動追加で行う**のが運用の基本です。
+
+<!-- cols: 30,44,44 -->
+| やりたいこと | 推奨方法 | 理由・補足 |
+|---|---|---|
+| 検索～詳細を N 回ループする、抽出成功時のみ次画面へ進む、30% のユーザーだけ別画面を開く、Ajax ポーリング、全件 ForEach、排他制御 | **definition定義**（「ロジックコントローラ」シート + 「画面一覧」の「コントローラ」列） | `generate` を何度やり直しても設定が消えず、Excel/CSV で構成レビュー・バージョン管理ができる |
+| 共通操作を **Test Fragment + Module Controller** で複数箇所から呼び出す | **手動追加**（JMeter GUI） | Test Fragment の配置とツリーパスの参照指定が GUI 操作に向いている |
+| JMeter Plugins の独自コントローラ（Weighted Switch Controller・Parallel Controller・bzm 等）を追加する | **手動追加**（JMeter GUI） | 標準 JMeter 以外のプラグイン要素は GUI で追加・設定する |
+| 既存の JMX に対して試験直前に 1 回だけ試行錯誤（仮のループや分岐、一時的な無効化）を行う | **手動追加**（JMeter GUI） | GUI 上で即座に試行し、確定したら definition定義へ逆反映する（「10.definition反映とBase64復元」） |
+| Loop Controller の中に専用の **CSV Data Set Config** や **Counter** を個別配置し、ループ単位で別 CSV を読み進める | **手動追加**（JMeter GUI） | ループ内専用のローカル CSV やタイマー調整は GUI でのツリー配置が分かりやすい |
+
+### 自動生成 JMX（scrn_test.jmx）の全体ツリー構造と安全な配置場所
+手動でコントローラを追加する前に、**自動生成された JMX のどこに何が入っているか**を正確に把握してください。コントローラを追加・配置する場所は、原則として **`[必須] 画面操作 (Thread Group)` の配下**です。
+
+```
+テストプラン（画面テスト）
+├ [必須] 共通変数 (User Defined Variables)        ← ★変数追加OK（ループ回数等の -J 変数）
+├ [必須] HTTPリクエスト初期値                      ← ×移動・削除しない
+├ [必須] ブラウザ共通ヘッダ                        ← ×移動・削除しない
+├ [必須] クッキー管理・セッション維持              ← ×移動・削除しない
+├ [任意] キャッシュ管理
+├ [任意] 事前処理 (setUp Thread Group)             ← ×業務コントローラを入れない
+│   └ [任意] テスト開始処理 (JSR223 Sampler)
+│
+├ [必須] 画面操作 (Thread Group)                   ← ★★★ 手動コントローラを追加する場所 ★★★
+│   ├ [任意] テストデータ読込 (CSV Data Set Config)  ← スレッドグループ直下（反復ごと1行）
+│   ├ [必須] トークン取得・CSRF/ViewState             ← スレッドグループ直下（配下全リクエストに適用）
+│   ├ [必須] トークン送信・CSRF/ViewState             ← スレッドグループ直下（配下全リクエストに適用）
+│   ├ [必須] セッション切れ検出 (JSR223 Assertion)    ← スレッドグループ直下（業務リクエストに適用）
+│   ├ [任意] 共通エラー画面検出 (Response Assertion)  ← スレッドグループ直下（全リクエストに適用）
+│   │
+│   ├ ───【ログイン区間】───────────────────────────
+│   │  (login_mode=once の場合は「If Controller」で囲まれている)
+│   │  ├ S01_SC01_ログイン_初期表示 (Transaction Controller)
+│   │  │   └ S01-1_ログイン画面 (HTTP Request) + 検証 + ログイン結果の判定
+│   │  ├ [任意] S01 思考時間 (Flow Control Action + Uniform Random Timer)
+│   │  ├ S02_SC01_ログイン_ログインボタン押下 (Transaction Controller)
+│   │  │   ├ S02-1_ログイン認証 (HTTP Request) + 検証 + ログイン結果の判定
+│   │  │   └ S02-2_お知らせ件数 (HTTP Request) + JSON抽出 + ログイン結果の判定
+│   │  └ [任意] S02 思考時間 (Flow Control Action + Uniform Random Timer)
+│   │
+│   ├ ───【業務区間】★★★ 最も安全にコントローラを追加できる領域 ★★★
+│   │  ├ S03_SC02_検索_初期表示 (Transaction Controller)
+│   │  ├ [任意] S03 思考時間
+│   │  ├ S04_SC02_検索_検索ボタン押下 (Transaction Controller)
+│   │  ├ [任意] S04 思考時間
+│   │  ├ S05_SC03_詳細_初期表示 (Transaction Controller)
+│   │  └ [任意] S05 思考時間
+│   │
+│   ├ ───【ログアウト区間】─────────────────────────
+│   │  (login_mode=once の場合は無効状態の Simple Controller で囲まれている)
+│   │  └ S06_SC04_ログアウト_ログアウト (Transaction Controller)
+│   │
+│   └ [任意] 変数確認 (Debug Sampler / 既定は無効)   ← 検証時だけ Ctrl+T で有効化
+│
+├ [任意] 事後処理 (tearDown Thread Group)          ← ×業務コントローラを入れない
+├ [必須] 集計レポート・監視用 (Summary Report)     ← ×移動しない
+├ [任意] 統計レポート / 応答時間グラフ / 結果ツリー
+└ [必須] 結果ファイル出力 result.jtl / エラー詳細 / 結果ログ / 定期サマリー
+```
+
+### 手動で編集するときの 5 つの決まり
+1. **必ず別名コピー（バックアップ）を作ってから編集する**: `scrn_test.jmx` を直接上書きせず、`scrn_test_custom.jmx` のようにコピーするか、元の JMX を退避してください。`generate` を再実行すると同名 JMX は上書きされます（自動退避 `.bak` は作られます）。
+2. **`[必須]` 要素を削除・移動しない**: 共通変数・クッキー管理・トークン取得/送信・セッション切れ検出・集計レポート・結果ファイル出力はスレッドグループ直下／テストプラン直下にあることで全配下へ正しく作用します。
+3. **画面操作（`S0X_...`）とその直後の思考時間（`[任意] S0X 思考時間`）はセットで扱う**: Transaction Controller だけをコントローラ内に移動して思考時間を取り残すと、実行されない画面の思考時間だけ待ったり、ループ内で待ち時間が消えたりします。
+4. **ラベル命名規則（`S01_` / `S01-1_`）を壊さない**: `jmeter_report.bat` は Transaction Controller の応答メッセージとラベル先頭番号（`S01_`、`S01-1_`）を使って画面別統計とリクエスト内訳を紐付けます。手動でリクエストや Transaction Controller を増やす場合も `S07_SC05_画面名_操作` / `S07-1_リクエスト名` の命名規則に合わせてください。
+5. **編集後は必ず「1 スレッド・1 ループ・思考時間 0%・結果ツリー全表示」で動作確認する**: いきなり多スレッド・無限ループで動かさず、意図した回数・順序・条件分岐どおりにリクエストが飛んでいるかを結果ツリーと集計レポートで検証してから本番条件に戻します。
+
+## 2.事前準備とバックアップ
+<!-- summary: バックアップ作成、JMeter GUI の起動、日本語/英語メニュー対照表、検証モード切替手順 -->
+
+### 手順 1：JMX ファイルのバックアップと作業用コピー作成
+編集を始める前に、自動生成された JMX を保護するためコピーを作成します。
+
+```
+# 例：PowerShell で日付付きバックアップを作成し、手動編集用ファイルを用意する
+Copy-Item output\scrn_test.jmx output\scrn_test_orig_20261221.jmx
+Copy-Item output\scrn_test.jmx output\scrn_test_manual.jmx
+```
+- `output\scrn_test.jmx` を直接編集した場合でも、後から `generate` を実行すると `scrn_test.jmx.yyyyMMdd_HHmmss.bak` に退避されますが、**最初から別名（例: `scrn_test_manual.jmx`）にしておくと `generate` による意図しない上書きを完全に防げます**。
+- 別名にした JMX は、同じ `output` フォルダに置いてください（`data\users.csv` や `~/results` などの相対パスは JMX のあるフォルダ基準で解決されるためです）。
+
+### 手順 2：JMeter 5.6.3 の GUI で JMX を開く
+次のいずれかの方法で JMeter GUI を起動します。
+
+1. **生成済みバッチから開く（推奨）**: `output\scrn_test_gui.bat` をダブルクリックします。別名ファイルを開く場合は、コマンドプロンプト／PowerShell から `.\jmeter_scrn_tool.bat gui -t output\scrn_test_manual.jmx` を実行します。
+2. **JMeter 起動後に開く**: JMeter GUI の上部メニューから **［ファイル］→［開く］**（英語: **File → Open**、ショートカット `Ctrl+O`）で対象の `.jmx` を選択します。
+
+### 手順 3：GUI の言語（日本語 / 英語）とメニュー対照表
+JMeter の表示言語は **［オプション］→［言語を選択］**（**Options → Choose Language**）で切り替えられます。環境によって日本語／英語が異なるため、本書では両方併記します。
+
+<!-- cols: 26,34,58 -->
+| 日本語メニュー | 英語メニュー | 用途・ショートカット |
+|---|---|---|
+| 追加 → ロジックコントローラ | Add → Logic Controller | 選択した要素の**末尾の子要素として**コントローラを新規追加 |
+| 親に挿入 → ロジックコントローラ | Insert Parent → Logic Controller | 選択した 1 つまたは複数の要素を**まとめて包み込む親として**コントローラを挿入（最もよく使う操作） |
+| 有効 / 無効 | Enable / Disable | 要素の実行 ON / OFF を切替（`Ctrl+T` でトグル）。コントローラを無効にすると配下すべてが無効になる |
+| 切り取り / コピー / 貼り付け | Cut / Copy / Paste | 要素の移動・複製（`Ctrl+X` / `Ctrl+C` / `Ctrl+V`）。**貼り付けは選択要素の子要素末尾に入る** |
+| 複製 | Duplicate | 選択した要素（配下含む）をすぐ下に丸ごと複製（`Ctrl+Shift+C`） |
+| 削除 | Remove | 選択した要素（配下含む）を削除（`Delete`） |
+| 保存 / 名前を付けて保存 | Save / Save Test Plan as | JMX の保存（`Ctrl+S` / `Ctrl+Shift+S`） |
+| 実行 → 全て消去 | Run → Clear All | すべてのリスナーの表示結果をクリア（`Ctrl+E`） |
+| オプション → ログビューア | Options → Log Viewer | 画面下部に `jmeter.log` をリアルタイム表示（エラーや Groovy の例外をすぐに確かめられる） |
+
+### 手順 4：安全な検証モードに切り替えておく
+コントローラを追加・編集する間は、テスト実行で即座に挙動を確認できるよう次の 4 点を一時的に設定します（本番前に元へ戻します）。
+
+1. 左ツリーの **`[必須] 共通変数 (User Defined Variables)`** をクリックし、次の 3 つの値を一時変更します。
+   - `THREADS`: `1`（元は `${__P(THREADS,5)}` 等。値をメモしてから変更、または起動時 `-Prop THREADS=1,LOOPS=1,THINK_TIME_RATE=0` を使うと、JMX を変えずに済む）
+   - `LOOPS`: `1`（無限ループ `-1` のままテストすると止まらないため必ず `1` にする）
+   - `THINK_TIME_RATE`: `0`（待ち時間を 0 にして検証を高速化）
+2. 左ツリーの **`[任意] 結果ツリー・すべて (View Results Tree)`** で、正常・エラーを問わず実行順序と回数を全件確認できる状態になっていることを確かめます（`view_tree_errors_only=true` で生成した場合は「エラーのみ (Errors)」のチェックを一時的に外します）。
+3. 変数の値を確認したい場合は、画面一覧の「デバッグサンプラー」列（`Y` / `前` / `後` / `前後`）で生成するか、スレッドグループ末尾の **`[任意] 変数確認 (Debug Sampler)`** を右クリック → **［有効］（Enable / `Ctrl+T`）**にする。
+4. 右上の黄色い三角アイコン（またはメニュー **［オプション］→［ログビューア］**）を開き、エラーログが見える状態にしておく。
+
+## 3.GUI基本操作_追加と移動
+<!-- summary: JMeter GUI でコントローラを追加・親に挿入・ドラッグ&ドロップ移動・ネストする詳細手順 -->
+
+JMeter GUI で自動生成された要素にコントローラを追加するには、**3 つの基本操作パターン**があります。ミスが最も少なく安全な「手順 B（親に挿入）」を最初に覚えることをお勧めします。
+
+### 【推奨】手順 B：既存の画面操作を「親に挿入（Insert Parent）」で囲む
+すでにある画面操作（例: `S03 検索初期表示`・`S04 検索実行`・`S05 商品詳細` とそれぞれの思考時間）をそのまま Loop Controller や If Controller で囲みたいときの**最も安全で確実な手順**です。
+
+1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を展開（左端の `>` をクリック）し、囲みたい画面操作が見える状態にします。
+2. 囲みたい要素をすべて**複数選択**します。
+   - 連続する要素を選ぶ場合: 先頭の要素（例: `S03_SC02_検索_初期表示`）をクリックし、**`Shift` キーを押しながら**末尾の要素（例: `[任意] S05 思考時間`）をクリックします。
+   - 飛び飛びではなく連続範囲を選ぶのが原則です。**画面操作の直後にある `[任意] S0X 思考時間` も忘れずに選択範囲に含めてください**。
+3. 選択範囲の上で**右クリック**します。
+4. メニューから **［親に挿入］→［ロジックコントローラ］→ 追加したいコントローラ（例: ［ループコントローラ］）**（英語: **Insert Parent → Logic Controller → Loop Controller**）をクリックします。
+5. 選択したすべての要素が、順番を保ったまま新しいコントローラの配下（1 段インデントされた状態）へまとめて移動します。
+6. 新しく作られたコントローラをクリックし、右ペインで**「名前」**（例: `検索～詳細 3回ループ (Loop Controller)`）と**「コメント」**、および各設定項目（例: ループ回数 `3`）を入力します。
+7. **`Ctrl+S`** で保存します。
+
+```
+【操作前（Shift+クリックで 6 要素を選択）】        【操作後（親に挿入 → ループコントローラ）】
+[必須] 画面操作 (Thread Group)                     [必須] 画面操作 (Thread Group)
+├ S01_SC01_ログイン_初期表示                       ├ S01_SC01_ログイン_初期表示
+├ [任意] S01 思考時間                              ├ [任意] S01 思考時間
+├ S02_SC01_ログイン_ログインボタン押下             ├ S02_SC01_ログイン_ログインボタン押下
+├ [任意] S02 思考時間                              ├ [任意] S02 思考時間
+├ ■ S03_SC02_検索_初期表示         ← 選択開始      ├ ▼ 検索～詳細 3回ループ (Loop Controller)  ★新設
+├ ■ [任意] S03 思考時間            ← 選択          │   ├ S03_SC02_検索_初期表示
+├ ■ S04_SC02_検索_検索ボタン押下   ← 選択          │   ├ [任意] S03 思考時間
+├ ■ [任意] S04 思考時間            ← 選択          │   ├ S04_SC02_検索_検索ボタン押下
+├ ■ S05_SC03_詳細_初期表示         ← 選択          │   ├ [任意] S04 思考時間
+├ ■ [任意] S05 思考時間            ← 選択終了      │   ├ S05_SC03_詳細_初期表示
+└ S06_SC04_ログアウト_ログアウト                   │   └ [任意] S05 思考時間
+                                                   └ S06_SC04_ログアウト_ログアウト
+```
+
+> **注意**: 複数選択した状態で「親に挿入」ができるのは、**同じ親の直下にある兄弟要素同士**です。階層が異なる要素（例: Transaction Controller とその中の HTTP Request）を混ぜて選択すると「親に挿入」が意図どおりに動かないため、必ず同じ階層の要素だけを選択してください。
+
+### 手順 A：空のコントローラを新規追加し、既存要素をドラッグ＆ドロップで中に入れる
+まずコントローラを好きな位置に作って設定してから、要素を 1 つずつ（または複数選択して）中へ移動する手順です。
+
+1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を右クリックします。
+2. **［追加］→［ロジックコントローラ］→ 追加したいコントローラ**（英語: **Add → Logic Controller → ...**）をクリックします。
+   - 新しいコントローラは、スレッドグループの**一番下（Debug Sampler のさらに下）**に追加されます。
+3. 新しいコントローラを**ドラッグして希望の位置（例: `S02 思考時間` の下）へ移動**します。
+   - **ドラッグ＆ドロップでは、落とす位置によって結果が 3 通りに変わります**（間違えると階層が崩れます）:
+
+<!-- cols: 24,30,64 -->
+| ドラッグ先の見た目 | マウスカーソルの当て方 | ドロップした結果 |
+|---|---|---|
+| **要素の上端に横線** | ターゲット要素の**少し上側**にカーソルを合わせる | ターゲット要素の**直前（同じ階層の兄）**に挿入される |
+| **要素の下端に横線** | ターゲット要素の**少し下側**にカーソルを合わせる | ターゲット要素の**直後（同じ階層の弟）**に挿入される |
+| **要素全体が枠／色でハイライト** | ターゲット要素の**中央（文字の上）**にカーソルを合わせる | ターゲット要素の**配下（子要素の末尾）**に入る |
+
+4. 続いて、コントローラの中に入れたい要素（`S03_...` や `[任意] S03 思考時間`）をドラッグし、新しいコントローラの**文字の中央（ハイライト状態）**でドロップします。
+5. 最後にツリーの**インデント（字下げ）と縦線**を目視確認し、新しいコントローラを折りたたんだ（左の `v` をクリックして `>` にした）ときに、中に入れたかった要素がすべて一緒に隠れ、関係ない要素（ログアウト等）が残っていることを必ず確認します。
+
+> **ドラッグ＆ドロップを使わない方法**: 移動したい要素を **`Ctrl+X`（切り取り）** し、移動先コントローラをクリックしてから **`Ctrl+V`（貼り付け）** をすると、そのコントローラの子要素の末尾に確実に入ります。
+
+### 手順 C：入れ子（ネスト）の作り方・階層を戻す方法・Undo の注意点
+- **コントローラの中に別のコントローラを入れ子にする**:
+  - 親コントローラ配下にある特定の画面操作（例: `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［If コントローラ］** を選びます。
+  - または、親コントローラを右クリック → **［追加］→［ロジックコントローラ］** で子コントローラを追加します。
+- **コントローラから要素を外へ出す**:
+  - 外に出したい要素をドラッグし、親コントローラ自身の**少し下側（下端に横線が出る位置）**または**少し上側（上端に横線が出る位置）**でドロップします。
+- **間違えて `S03` の中に `S04` を入れてしまった / 戻したいとき**:
+  - JMeter 5.6.3 には **`Ctrl+Z`（元に戻す / Undo）** がありますが、設定によって無効な場合や一部操作が戻らない場合があります。
+  - **最も確実な復旧方法**: 慌てて上書き保存（`Ctrl+S`）をせず、メニュー **［ファイル］→［開く］** で保存前の JMX を開き直すか、手順 1 で作ったバックアップから復元してください。
+
+### 思考時間（Flow Control Action）の配置ルール
+自動生成 JMX では、各画面操作の後ろに `[任意] S0X 思考時間 (Flow Control Action)` が兄弟要素として並んでいます。コントローラ種別によって最適な配置が異なります。
+
+<!-- cols: 26,34,58 -->
+| コントローラ種別 | 思考時間の正しい配置 | 誤った配置で起きる問題 |
+|---|---|---|
+| **Loop / While / ForEach / Runtime / If / Once Only** | 各画面操作の直後にそのまま一緒に中へ入れる（`S03` → `S03思考` → `S04` → `S04思考`） | 思考時間を外に残すとループ内の操作が待ち時間なしで続けて実行され、負荷が大きくなりすぎる。逆に If で飛ばした画面の思考時間が外に残ると、画面を実行していないのに待ち時間だけ発生する |
+| **Random / Random Order / Interleave / Switch** | **必ず 1 画面操作＋その思考時間を 1 個の `Simple Controller` で包んでから**配下に置く | 思考時間を直接兄弟として置くと、Random / Switch / Interleave が**思考時間だけを実行して HTTP リクエストを送らない**ことがある |
+| **Throughput / Critical Section** | 画面操作と一緒に中へ入れる（ただし Critical Section ではロック保持時間を最小化するため、最後の思考時間はロックの外に出すのが望ましい） | Critical Section の中に長い思考時間を入れると、思考中も他スレッドをブロックしスループットが激減する |
+
+## 4.コントローラ別設定カタログ
+<!-- summary: JMeter 5.6.3 の全 16 種ロジックコントローラの画面項目・入力例・使いどころの一覧 -->
+
+JMeter 5.6.3 標準のロジックコントローラ全 16 種のリファレンスです。GUI のメニュー名（日本語／英語）、設定項目、推奨値、注意点をすべてまとめています。
+
+### 全 16 種ロジックコントローラ早見表
+<!-- cols: 22,24,18,54 -->
+| 日本語名 | 英語名（GUI） | XML タグ | 主な用途・動き |
+|---|---|---|---|
+| ループコントローラ | Loop Controller | `LoopController` | 配下の要素を指定回数（または `-1` で無限）繰り返す |
+| If コントローラ | If Controller | `IfController` | 条件式が `true` のときだけ配下を実行する |
+| While コントローラ | While Controller | `WhileController` | 条件が `false` になるまで配下を繰り返す（ポーリング・ページ送り等） |
+| ForEach コントローラ | ForEach Controller | `ForeachController` | `VAR_1`, `VAR_2`… の連続変数を 1 つずつ取り出して配下を繰り返す |
+| 一度だけ実行コントローラ | Once Only Controller | `OnceOnlyController` | 親ループ（スレッドグループ等）の **1 回目の反復だけ** 配下を実行する |
+| シンプルコントローラ | Simple Controller | `GenericController` | 制御は行わず、要素をフォルダのようにグループ化・一括有効/無効化する |
+| トランザクションコントローラ | Transaction Controller | `TransactionController` | 配下の全リクエストの合計応答時間を 1 つのトランザクションとして計測する |
+| スループットコントローラ | Throughput Controller | `ThroughputController` | 配下の実行割合（%）または総実行回数を制御する |
+| Switch コントローラ | Switch Controller | `SwitchController` | 番号（`0,1,…`）または子要素名に一致する **1 つだけ** を実行する |
+| ランダムコントローラ | Random Controller | `RandomController` | 配下の子要素から毎回 **ランダムに 1 つだけ** 選んで実行する |
+| ランダム順序コントローラ | Random Order Controller | `RandomOrderController` | 配下の **すべての** 子要素をランダムな順番で 1 回ずつ実行する |
+| インターリーブコントローラ | Interleave Controller | `InterleaveControl` | 親ループの反復ごとに配下の子要素を **先頭から 1 つずつ交互に** 実行する |
+| ランタイムコントローラ | Runtime Controller | `RunTime` | 指定した秒数のあいだ、配下を繰り返し実行する |
+| クリティカルセクションコントローラ | Critical Section Controller | `CriticalSectionController` | 同じロック名を持つ区間を同時に 1 スレッドだけ実行する（排他制御） |
+| モジュールコントローラ | Module Controller | `ModuleController` | テストプラン内の Test Fragment や他コントローラを呼び出して再利用する |
+| インクルードコントローラ | Include Controller | `IncludeController` | 外部の `.jmx`（Test Fragment）を読み込んで実行する |
+
+### 各コントローラの詳細設定項目と記入ルール
+<!-- cols: 22,28,22,46 -->
+| コントローラ | 設定項目（日本語 / 英語） | 推奨設定・入力例 | 詳細説明・間違えやすい点 |
+|---|---|---|---|
+| **Loop Controller** | ループ回数 (Loop Count)<br>無限 (Forever) | `3` または `${SEARCH_LOOPS}`<br>チェック OFF（無限時は ON） | 変数や `${__P(SEARCH_LOOPS,3)}` を書ける。`0` を入れると 1 回も実行されない。スレッドグループのループ回数と掛け算される点に注意（例: TG=2 × Loop=3 → 計 6 回） |
+| **If Controller** | 条件 (Condition)<br>変数式として解釈 (Interpret Condition as Variable Expression?)<br>全子要素で評価 (Evaluate for all children?) | `${__jexl3("${ITEM_ID}" != "NOT_FOUND")}`<br>**チェック ON（強く推奨）**<br>通常チェック OFF | **最重要**: JMeter 5.6.3 では「変数式として解釈」を ON にして `${__jexl3(...)}` または `${__groovy(...)}` を使う。OFF（旧 JavaScript 評価）は非常に遅く非推奨。文字列比較では `"${VAR}"` のように二重引用符で囲む |
+| **While Controller** | 条件 (Condition) | `${__jexl3("${STATUS}" != "DONE" && ${POLL_CNT} < 20)}` | 空欄 = 配下の直前サンプラーが失敗するまで継続 / `LAST` = 直前サンプラーが成功の間継続 / 式 = 結果が文字列 `false`（大文字小文字無視）になるまで継続。**必ず回数の上限を入れて、無限ループを防ぐ** |
+| **ForEach Controller** | 入力変数プレフィックス (Input variable prefix)<br>開始インデックス (Start index / exclusive)<br>終了インデックス (End index / inclusive)<br>出力変数名 (Output variable name)<br>「_」を付ける (Add "_" before number?) | `ITEM_ID`<br>空欄（0 扱い → `_1` から開始）<br>空欄（見つかるまで全件）<br>`CUR_ITEM_ID`<br>**チェック ON** | 開始インデックスは **exclusive（その次の番号から）**、終了インデックスは **inclusive（その番号まで）**。空欄なら `ITEM_ID_1`, `ITEM_ID_2`… が存在しなくなるまで回す。前の抽出要素の Match No. を **`-1`** にする |
+| **Once Only Controller** | 名前・コメントのみ | 設定項目なし | スレッドグループの 1 回目の反復のみ実行。**注意**: Loop Controller の中に置くと、その Loop Controller の各ループでは 1 回目だけ実行されるが、外側のスレッドグループが次の反復に入ると再度 1 回実行される |
+| **Simple Controller** | 名前・コメントのみ | 設定項目なし | 処理のまとまりをフォルダ整理する目的のほか、**Random / Switch / Interleave 配下で「画面操作＋思考時間」を 1 枝にまとめる**ためにも使う |
+| **Transaction Controller** | 親サンプルを生成 (Generate parent sample)<br>タイマー時間を含める (Include duration of timer...) | **チェック OFF**<br>**チェック OFF** | 既に自動生成された `S0X_...` を別の Transaction Controller で囲むと、`jmeter_report` で画面操作件数が二重計上されるため原則重ねない（詳細は「7.自動生成要素との共存と注意点」） |
+| **Throughput Controller** | 実行方式 (Based on)<br>スループット (Throughput)<br>ユーザーごと (Per User) | `Percent Executions`（割合）または `Total Executions`（総回数）<br>`30.0`（%時）または `5`（回数時）<br>通常 OFF（スレッド別なら ON） | `Percent Executions` で `30.0` にすると全体の約 30% の反復で実行される。**注意**: 複数個を並べても排他（合計 100% でどれか 1 つ）にはならず、それぞれ独立に判定される。排他比率にしたい場合は Random 変数＋If/Switch を使う |
+| **Switch Controller** | 切替値 (Switch Value) | `${MENU_NO}` または `0` / `画面A` | 数値なら 0 始まりのインデックス（`0`=1番目, `1`=2番目）、文字列なら**子要素の「名前」に完全一致**する要素を実行。どれにも一致しない場合は名前が `default` の子要素を実行（無ければ 0 番目ではなく何も実行しない。空欄は 0 番目） |
+| **Random Controller** | サブコントローラを無視 (Ignore sub-controller blocks) | 通常 **チェック OFF** | OFF の場合、子に置いた Simple Controller 内の全要素をまとめて 1 塊として実行する。ON にすると子コントローラを無視して中から 1 サンプラーだけ抜くため通常は OFF のままにする |
+| **Random Order Controller** | 名前・コメントのみ | 設定項目なし | 子要素すべてをランダム順に 1 回ずつ実行する。子に画面操作＋思考時間を置く場合は必ず Simple Controller で 1 塊に包む |
+| **Interleave Controller** | サブコントローラを無視 (Ignore sub-controller blocks)<br>スレッドをまたいで交互 (Interleave across threads) | 通常 **チェック OFF**<br>通常 **チェック OFF** | 親の反復 1 回目は 1 番目の子、2 回目は 2 番目の子…と順番に 1 つずつ実行する。「スレッドをまたいで交互」ON だと全スレッド共有の順番で交互に選ばれる |
+| **Runtime Controller** | 実行時間(秒) (Runtime (seconds)) | `60` または `${RUN_SEC}` | 指定秒数に達するまで配下を何度も繰り返す。途中で秒数に達しても実行中のリクエスト完了後に抜ける。`0` にすると 1 回も実行されない |
+| **Critical Section Controller** | ロック名 (Lock Name) | `global_lock`（用途別に `order_lock` 等） | 同じロック名の区間を JVM 内で 1 スレッドずつ直列実行する。ロック名を変数 `${LOCK_KEY}` にしてユーザー種別ごと・データ単位の排他も可能 |
+| **Module Controller** | 実行対象モジュール (Module To Run) | ツリーから Test Fragment や Simple Controller を選択 | テストプラン直下に「追加 → テストフラグメント → テストフラグメント (Test Fragment)」を作り、共通画面操作をそこへ入れておき、複数箇所から Module Controller で呼び出す |
+| **Include Controller** | ファイル名 (Filename) | `fragments/common_search.jmx` | 外部に保存した Test Fragment 用 JMX を読み込む。相対パスは JMX ファイルのあるフォルダ基準（または `includecontroller.prefix`） |
+
+## 5.実践レシピ_ループと反復
+<!-- summary: Loop・While・ForEach・Runtime コントローラを自動生成JMXへ手動追加する具体的ステップ手順 -->
+
+自動生成された `scrn_test.jmx`（ログイン → 検索画面 → 検索実行 → 商品詳細 → ログアウト）をベースにした、そのまま試せる 5 つのレシピです。
+
+### レシピ 1：業務画面（検索→詳細）だけを指定回数繰り返す（Loop Controller）
+**目的**: 1 回のログインで「検索画面 → 検索実行 → 商品詳細」を 3 回繰り返してからログアウトする。さらにループ回数を共通変数 `SEARCH_LOOPS` にして GUI／`-J` から変更できるようにする。
+
+#### ステップ 1：共通変数にループ回数を登録する（推奨）
+1. 左ツリーで **`[必須] 共通変数 (User Defined Variables)`** をクリックします。
+2. 下部の **［追加］（Add）** ボタンを押し、新しい行に次を入力します。
+   - 名前 (Name): `SEARCH_LOOPS`
+   - 値 (Value): `${__P(SEARCH_LOOPS,3)}`
+   - 説明 (Description): `検索～詳細のループ回数（-JSEARCH_LOOPS=値 で変更可）`
+   - （固定でよければこのステップは省略し、ステップ 2 のループ回数欄に直接 `3` と書いても構いません。）
+
+#### ステップ 2：対象の画面操作を Loop Controller で囲む
+1. 左ツリーで **`[必須] 画面操作 (Thread Group)`** を展開します。
+2. `S03_SC02_検索_初期表示` をクリックし、**`Shift` キーを押しながら** `[任意] S05 思考時間` をクリックして次の 6 要素をまとめて選択します。
+   - `S03_SC02_検索_初期表示`
+   - `[任意] S03 思考時間`
+   - `S04_SC02_検索_検索ボタン押下`
+   - `[任意] S04 思考時間`
+   - `S05_SC03_詳細_初期表示`
+   - `[任意] S05 思考時間`
+3. 選択範囲を右クリック → **［親に挿入］→［ロジックコントローラ］→［ループコントローラ］**（**Insert Parent → Logic Controller → Loop Controller**）をクリックします。
+4. 挿入された `ループコントローラ` をクリックし、右ペインを設定します。
+   - **名前**: `[任意] 検索～詳細ループ (Loop Controller)`
+   - **コメント**: `検索初期表示～商品詳細を SEARCH_LOOPS 回繰り返す`
+   - **ループ回数**: `${SEARCH_LOOPS}`（変数を使わない場合は `3`。「無限」チェックは OFF）
+5. `Ctrl+S` で保存します。
+
+#### 完成ツリーと期待実行件数（THREADS=1, LOOPS=1, SEARCH_LOOPS=3）
+```
+[必須] 画面操作 (Thread Group)
+├ S01_SC01_ログイン_初期表示                  … 1 回
+├ [任意] S01 思考時間
+├ S02_SC01_ログイン_ログインボタン押下        … 1 回
+├ [任意] S02 思考時間
+├ ▼ [任意] 検索～詳細ループ (Loop Controller: ${SEARCH_LOOPS})
+│   ├ S03_SC02_検索_初期表示                  … 3 回 ★
+│   ├ [任意] S03 思考時間
+│   ├ S04_SC02_検索_検索ボタン押下            … 3 回 ★
+│   ├ [任意] S04 思考時間
+│   ├ S05_SC03_詳細_初期表示                  … 3 回 ★
+│   └ [任意] S05 思考時間
+└ S06_SC04_ログアウト_ログアウト              … 1 回
+```
+
+### レシピ 2：初回ログイン＋業務 5 回反復＋最後にログアウト（ログイン方式との使い分け）
+「ログイン 1 回 → 業務を 5 回 → ログアウト 1 回」を全スレッドで 1 セット（または何回も）回すには、次の 2 通りの作り方があります。
+
+<!-- cols: 26,46,46 -->
+| パターン | 作り方 | 向いている試験 |
+|---|---|---|
+| **パターン A（推奨）**<br>`login_mode = each` + 業務に Loop Controller（5 回） | ログイン（each）→ `[Loop Controller: 5回]`（業務画面）→ ログアウト。反復ごとにクッキーがクリアされ新しいセッションになる | 「ログイン→5回検索→ログアウト」を何度も繰り返す長時間の定常負荷試験（セッション枯渇も起きにくい） |
+| **パターン B**<br>`login_mode = once` + ログアウトは実行しない | `login_mode = once` なら、そもそも初回だけログインし業務画面だけを `LOOPS` 回繰り返す（Loop Controller 不要）。セッション切れ時も自動再ログインしてくれる | ログインしっぱなしで業務画面を繰り返す負荷試験 |
+
+### レシピ 3：完了ステータスになるまで Ajax ポーリングを繰り返す（While Controller ＋ 安全上限）
+**目的**: 集計ボタン押下（`S04`）の後、進捗確認 Ajax（`/api/job/status`）をレスポンス JSON の `$.status` が `"DONE"` になるまで 2 秒間隔で最大 20 回ポーリングする。
+
+1. 進捗確認 Ajax の HTTP リクエスト（例: `S04-2_進捗確認`）に **JSON Extractor** があること（または右クリック → 追加 → 後処理 → JSON抽出 で追加）を確認します。
+   - 作成する変数名 (Names of created variables): `JOB_STATUS`
+   - JSON Path 式 (JSON Path expressions): `$.status`
+   - デフォルト値 (Default Values): `PENDING`
+2. While の無限ループを防ぐため、ポーリングした回数を数える変数 `POLL_CNT` を用意します。
+   - **ループの前に 1 回だけ初期化する**: ループに入る前のリクエスト（例: 集計を開始する `S04-1`）の配下に「追加 → 後処理 → JSR223 PostProcessor」を追加し、次を書きます。
+     ```groovy
+     vars.put('JOB_STATUS', 'PENDING')
+     vars.put('POLL_CNT', '0')
+     ```
+   - **ポーリングのたびに 1 を足す**: 進捗確認 Ajax（`S04-2`）の配下に「追加 → 後処理 → JSR223 PostProcessor」を追加し、次を書きます。
+     ```groovy
+     vars.put('POLL_CNT', String.valueOf(((vars.get('POLL_CNT') ?: '0') as int) + 1))
+     ```
+   - 初期化を進捗確認 Ajax の前処理（PreProcessor）に書かないでください。ポーリングのたびに回数が 0 に戻り、上限が効かなくなります。
+3. 進捗確認 Ajax（とポーリング間隔用の `Flow Control Action` 一時停止 2000ms）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［While コントローラ］** を選びます。
+4. `While コントローラ` の **条件 (Condition)** に次を入力します。
+   ```
+   ${__jexl3("${JOB_STATUS}" != "DONE" && ${POLL_CNT} < 20)}
+   ```
+5. **配置位置の選択**:
+   - ポーリング完了までを 1 回の画面操作応答時間に含めたい場合: `S04_...`（Transaction Controller）の**内側**に `While コントローラ` を置きます。
+   - ポーリング自体を独立した操作として別計測したい場合: `S04` の**後ろ（外側）**に `While コントローラ` を置きます。
+
+> **重要（無限ループ対策）**: While Controller で `"${JOB_STATUS}" != "DONE"` だけを書くと、サーバがエラーを返したり画面構造が変わったりして `DONE` が返らないときに**スレッドが永久に抜けられなくなります**。必ず `&& ${POLL_CNT} < 20` のような回数の上限も条件に入れてください。
+
+### レシピ 4：検索結果の全件に対して詳細画面を順番に開く（抽出 Match No. `-1` ＋ ForEach Controller）
+**目的**: `S04-1_検索実行` の HTML に含まれるすべての商品リンク（`/detail?id=101`, `/detail?id=102`, ...）を抽出し、その全件に対して `S05_SC03_詳細_初期表示` を順番に実行する。
+
+1. `S04-1_検索実行` の配下にある **`正規表現抽出 ITEM_ID (Regular Expression Extractor)`** をクリックします。
+2. **一致番号 (Match No.)** を `1` から **`-1`** に変更します。
+   - これにより JMeter は `${ITEM_ID_1}=101`, `${ITEM_ID_2}=102`, ..., `${ITEM_ID_matchNr}=2` を自動作成します。
+3. 左ツリーで `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間` の 2 つを選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ForEach コントローラ］** を選びます。
+4. `ForEach コントローラ` の右ペインを設定します。
+   - **名前**: `[任意] 検索結果全件の詳細閲覧 (ForEach Controller)`
+   - **入力変数プレフィックス (Input variable prefix)**: `ITEM_ID`
+   - **開始インデックス (Start index for loop (exclusive))**: 空欄（`_1` から開始。2 件目からなら `1`）
+   - **終了インデックス (End index for loop (inclusive))**: 空欄（全件。最大 5 件までにする場合は `5`）
+   - **出力変数名 (Output variable name)**: `CUR_ITEM_ID`
+   - **数字の前に "_" を付ける (Add "_" before number?)**: **チェック ON**
+5. `S05-1_商品詳細` の HTTP リクエストをクリックし、パラメータ `id` の値を `${ITEM_ID}` から **`${CUR_ITEM_ID}`** に書き換えます。
+6. 検証: 検索結果が 2 件なら `S05-1_商品詳細` が `?id=101` と `?id=102` で **2 回** 実行されます。
+
+### レシピ 5：一定時間（例：60 秒間）だけ業務操作を反復する（Runtime Controller）
+**目的**: ログイン後、60 秒間ずっと検索～詳細を繰り返し、60 秒経過したらログアウトする。
+
+1. 業務の画面操作一式（`S03`～`[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ランタイムコントローラ］**（**Runtime Controller**）を選びます。
+2. **実行時間(秒) (Runtime (seconds))** に `60`（または共通変数 `${BIZ_RUNTIME_SEC}`）を入力します。
+3. 確認ポイント: Runtime Controller は配下を実行し終わったタイミングで経過秒数を判定して抜けるため、ちょうど 60.0 秒ではなく「60 秒を超えた直後の画面操作完了時」に次（ログアウト）へ進みます。
+
+## 6.実践レシピ_条件分岐と比率
+<!-- summary: If・Throughput・Random・Interleave・Switch・OnceOnly・CriticalSection・Module Controller の実践レシピ -->
+
+### レシピ 6：検索結果があるときだけ詳細画面へ進む（If Controller）
+**目的**: `S04-1_検索実行` で `ITEM_ID` が抽出できたとき（`NOT_FOUND` でないとき）だけ `S05_SC03_詳細_初期表示` を実行する。
+
+1. `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間` の 2 つを選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［If コントローラ］** を選びます。
+2. `If コントローラ` の右ペインを設定します。
+   - **名前**: `[任意] 商品IDありのときのみ詳細表示 (If Controller)`
+   - **条件 (Condition)**:
+     ```
+     ${__jexl3("${ITEM_ID}" != "NOT_FOUND" && "${ITEM_ID}" != "")}
+     ```
+     （Groovy で書く場合: `${__groovy(vars.get("ITEM_ID") != null && vars.get("ITEM_ID") != "NOT_FOUND")}`）
+   - **変数式として条件を解釈 (Interpret Condition as Variable Expression?)**: **必ずチェック ON**
+   - **全子要素に対して評価 (Evaluate for all children?)**: **チェック OFF**（分岐入口で 1 回だけ判定。途中で変数が変わり各子要素ごとに再判定したい場合のみ ON）
+
+> **If Controller でよく使う条件式チートシート（`Interpret Condition as Variable Expression?` = ON）**:
+> - 文字列一致: `${__jexl3("${ROLE}" == "ADMIN")}`
+> - 数値比較: `${__jexl3(${NOTICE_COUNT} > 0)}`（変数が未設定の場合がある場合は Groovy: `${__groovy(((vars.get("NOTICE_COUNT") ?: "0") as int) > 0)}`）
+> - 直前のリクエストが成功したか: `${JMeterThread.last_sample_ok}`（変数そのものが `true`/`false` なので、そのまま書ける）
+> - ランダム確率 30%: `${__groovy(java.util.concurrent.ThreadLocalRandom.current().nextInt(100) < 30)}`
+
+### レシピ 7：操作比率を再現する（Throughput Controller vs 排他確率分岐）
+業務シナリオでは「全ユーザーのうち 30% だけが CSV ダウンロード画面を開く」「検索 70% / 登録 20% / 削除 10%」といった比率制御がよく使われます。**独立比率**か**排他比率（合計 100% で必ず 1 つだけ実行）**かで作り方が異なります。
+
+#### パターン 7A：独立比率（例: 30% の反復だけオプション画面を追加実行する → Throughput Controller）
+1. 対象画面操作（例: `S05_SC03_詳細_初期表示` と `[任意] S05 思考時間`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［スループットコントローラ］** を選びます。
+2. 右ペインを設定します。
+   - **Based on**: `Percent Executions`（実行割合）
+   - **スループット (Throughput)**: `30.0`
+   - **ユーザーごと (Per User)**: 全スレッド合計で 30% なら **OFF**、各スレッドそれぞれ 30% なら **ON**。
+
+#### パターン 7B：排他比率（例: 検索 70% / 登録 20% / 出力 10% で必ずどれか 1 つを実行する）
+Throughput Controller を 3 つ（70%・20%・10%）並べても、**それぞれ独立に判定されるため「0 個実行」や「2 個同時実行」が起きます**。必ずどれか 1 つだけを実行する場合は、次の手順で作ります（比率は乱数で決まるため、件数が少ないうちは指定した比率からずれます）。
+1. 分岐の直前に **Random Variable**（追加 → 設定エレメント → ランダム変数）を置く:
+   - 変数名: `BRANCH_RND` / 最小値: `1` / 最大値: `100`
+2. 3 つの **If コントローラ** を並べる:
+   - 検索（70%）: `${__jexl3(${BRANCH_RND} <= 70)}`
+   - 登録（20%）: `${__jexl3(${BRANCH_RND} > 70 && ${BRANCH_RND} <= 90)}`
+   - 出力（10%）: `${__jexl3(${BRANCH_RND} > 90)}`
+
+### レシピ 8：複数画面からランダムに 1 つ選ぶ / 順不同 / 交互に実行（Random / Random Order / Interleave）
+**重要**: 画面操作（`S0X_...`）と思考時間（`[任意] S0X 思考時間`）は、**必ず 1 つの `Simple Controller` にまとめてから** `Random / Random Order / Interleave` の直下に置いてください。
+
+1. 分岐先となる各画面操作について、それぞれ `[画面操作 + その思考時間]` の 2 要素を選び、右クリック → **［親に挿入］→［ロジックコントローラ］→［シンプルコントローラ］** で 1 枝にまとめます。
+   - 例: `分岐A_検索`（中に `S03` と `S03思考`）、`分岐B_詳細`（中に `S05` と `S05思考`）
+2. 作成した複数の `Simple Controller`（`分岐A_検索`, `分岐B_詳細`）をまとめて選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［ランダムコントローラ］**（またはランダム順序／インターリーブ）を選びます。
+3. **`サブコントローラブロックを無視 (Ignore sub-controller blocks)` は必ずチェック OFF** のままにします。
+
+```
+▼ [任意] メニューランダム選択 (Random Controller / Ignore sub-controller = OFF)
+├ ▼ 分岐A_検索 (Simple Controller)          ← 1 番目の候補（全体で 1 塊）
+│   ├ S03_SC02_検索_初期表示 (Transaction Controller)
+│   └ [任意] S03 思考時間 (Flow Control Action)
+└ ▼ 分岐B_詳細 (Simple Controller)          ← 2 番目の候補（全体で 1 塊）
+    ├ S05_SC03_詳細_初期表示 (Transaction Controller)
+    └ [任意] S05 思考時間 (Flow Control Action)
+```
+
+### レシピ 9：CSV の値や変数に応じて実行ルートを切り替える（Switch Controller）
+**目的**: `data\users.csv` に `ROLE` 列（`ADMIN` / `USER` / `GUEST`）を追加し、ログインユーザーの権限ごとに違う業務画面を実行する。
+
+1. `data\users.csv` に `ROLE` 列を追加し、各ルート用の画面操作（＋思考時間）をそれぞれ **Simple Controller** で包みます。
+2. 各 Simple Controller の**「名前」**を CSV の値と**完全一致**させます（例: `ADMIN`, `USER`, `default`）。
+   - ※名前が `default` の子要素を用意しておくと、どの名前にも一致しない場合のフォールバックになります。
+3. それらの Simple Controller をまとめて選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［Switch コントローラ］** を選びます。
+4. `Switch コントローラ` の **切替値 (Switch Value)** に **`${ROLE}`** と入力します。
+
+### レシピ 10：マスタ更新など同時実行を避けたい区間を排他制御する（Critical Section Controller）
+1. 排他制御したい画面操作（例: `S05_SC03_マスタ更新_保存ボタン押下`）を選択し、右クリック → **［親に挿入］→［ロジックコントローラ］→［クリティカルセクションコントローラ］** を選びます。
+   - **ポイント**: 画面操作の直後にある**思考時間は Critical Section の外側に残してください**（思考時間中まで他スレッドを待たせないため）。
+2. **ロック名 (Lock Name)** に用途が分かる名前（例: `master_update_lock`）を入力します。異なるロック名同士は互いにブロックしません。
+
+### レシピ 11：共通画面操作を再利用する（Test Fragment ＋ Module Controller）
+「検索して詳細を見る」という一連の操作を、シナリオ内の複数箇所（例: 変更前確認と変更後確認）から重複なく呼び出したいときの定番構成です。
+
+1. 左ツリー最上位の **テストプラン** を右クリック → **［追加］→［テストフラグメント］→［テストフラグメント (Test Fragment)］** を追加します（Test Fragment 自体は単体では実行されません）。
+2. 共通化したい画面操作一式を Test Fragment の配下へ移動（またはコピー）します。見やすくするため中に Simple Controller（例: `共通_検索フロー`）を置いて整理します。
+3. 呼び出したい場所（スレッドグループ内の任意の位置）を右クリック → **［追加］→［ロジックコントローラ］→［モジュールコントローラ (Module Controller)］** を追加し、目的の位置へ移動します。
+4. `モジュールコントローラ` をクリックし、右ペインの「実行対象モジュール (Module To Run)」ツリーから **`共通_検索フロー`** を選択して保存します。
+
+## 7.自動生成要素との共存と注意点
+<!-- summary: CSRF自動引継ぎ・セッション切れ検出・ログイン制御・CSV読込・思考時間・jmeter_report との相互作用と注意点 -->
+
+`jmeter_scrn_tool` が自動生成した JMX には、画面テストを正しく動かすための仕組み（トークン自動引継ぎ・セッション切れ検出・ログイン判定・レポート集計）が組み込まれています。手動でコントローラを追加する際は、**以下の 6 つの相互作用を必ず理解したうえで配置してください**。
+
+### 1. スコープの法則（スレッドグループ直下の自動生成要素はどう作用するか）
+JMeter では、**PreProcessor / PostProcessor / Assertion / Timer / Config Element は「同じ親の配下にあるすべての子孫サンプラー」に自動的に適用**されます。
+
+<!-- cols: 30,22,66 -->
+| 自動生成要素（配置場所） | 手動追加コントローラ配下への影響 | 注意点 |
+|---|---|---|
+| `トークン取得` / `トークン送信`<br>（スレッドグループ直下） | **そのまま自動で効く** | コントローラで何段ネストしても、HTML 応答から CSRF / ViewState を取り出し、次の POST に自動で付け続けてくれる |
+| `セッション切れ検出`<br>（スレッドグループ直下） | **そのまま自動で効く** | 業務区間の全リクエストに適用される。**手動でログイン用サンプラーを追加した場合のみ**、パラメータ欄 4 項目目の「対象外ラベル先頭（例: `S01_,S02_`）」にその先頭文字を追加しないとログイン画面自体がセッション切れとして扱われる |
+| `共通エラー画面検出`<br>（スレッドグループ直下） | **そのまま自動で効く** | 手動追加コントローラ配下の全リクエストにも共通エラー文字列チェックが適用される |
+| `CSV Data Set Config`<br>（スレッドグループ直下） | **スレッドグループの 1 反復ごとに 1 行だけ進む** | スレッドグループ直下に置いた CSV は、内側に追加した Loop Controller が 5 回回っても**同じ行のまま（進まない）**。ループのたびに別データを読みたい場合は下の「4. CSV 読み込みタイミング」を参照 |
+
+### 2. CSRF トークン / ViewState 自動引継ぎ（`token_carry`）との兼ね合い
+`token_carry` は直前の HTML 応答から取り出した hidden 項目を `${SCRN_TOKEN_<名前>}` に上書き保持し、次の POST フォーム送信へ自動付与します。
+- **ループで安全に動かすコツ**: Loop Controller の中で POST フォーム送信（例: `POST /search`）を行う場合、**必ずそのフォームを表示する GET 画面（例: `GET /search`）もループの中に含める**か、POST の応答 HTML に最新の CSRF トークンが含まれていることを確認してください（ワンタイムトークン方式のアプリで GET をループ外に置くと、2 回目の POST が 403（CSRF エラー）になります）。
+- **If / Switch で画面を飛ばすときの注意**: 分岐によって前の画面とトークン体系が異なる画面へ飛ぶ場合は、対象フォームの GET を必ず経由させてから POST してください。
+
+### 3. ログイン制御（`login_control`）とログイン方式（`each` / `once`）の注意点
+- **`login_mode = once` の場合**: ログイン区間全体が `[必須] ログイン・未ログインのときだけ実行 (If Controller)` の中に入っています。業務用の Loop Controller 等は、**必ずこのログイン用 If Controller の外側（後ろ）**に置いてください（中に入れると、業務の画面が初回しか実行されません）。
+- **`[必須] S0X-Y ログイン結果の判定 (JSR223 Assertion)` のパラメータ**: ログイン区間の各リクエストに `first` / `middle` / `last` / `only` が設定されています。ログイン区間内のリクエスト順序を手動で入れ替えたり削除したりした場合は、**区間の最初を `first`、最後を `last`（1 件だけなら `only`）**に保ってください。
+- **セッション切れやログイン失敗が Loop Controller の中で起きた場合**: `session_expired_action = next_iteration`（既定）は `START_NEXT_ITERATION_OF_THREAD` を発行するため、内側の Loop Controller の残り回数も打ち切ってスレッドグループの次の反復へ進みます（`once` モードでは自動的に再ログインします）。
+
+### 4. CSV Data Set Config（テストデータ）をループごとに進めたい場合
+スレッドグループ直下の `[任意] テストデータ読込 (CSV Data Set Config)` は、ログインユーザー（`users.csv`）をスレッド反復ごとに 1 行読む設計です。
+- **やりたいこと**: ログインは同じユーザー（`users.csv`）のまま、業務の `Loop Controller`（例: 検索 5 回）の中で、**検索キーワードだけを毎回別の値にしたい**。
+- **正しい手順**:
+  1. 検索キーワード用の別 CSV（例: `output\data\keywords.csv`、1 行目 `KEYWORD`）を用意します。
+  2. `Loop Controller` の**直下（先頭）**を右クリック → **［追加］→［設定エレメント］→［CSV Data Set Config］** を追加します。
+  3. ファイル名に `data/keywords.csv`、変数名に `KEYWORD`、EOF でリサイクル = `True`、共有モード = `All threads` を設定します。
+  4. ループ内の `POST /search` の送信データに `keyword=${KEYWORD}` と書きます。
+  - **重要**: 既存の `users.csv` を Loop Controller の中へ移動しないでください（ログイン前に `${USER_ID}` が読めなくなります）。ループ用 CSV は**別ファイルとして Loop Controller 直下に新規追加**してください。
+
+### 5. Excel レポート（`jmeter_report.bat`）との整合性
+`jmeter_report.ps1` は `result.jtl` を読み込み、応答メッセージが `Number of samples in transaction : ...` である行を「画面操作（Transaction Controller）」、それ以外の親サンプルを「リクエスト」、末尾 `-0, -1...` を「サブリクエスト」として集計します。
+
+<!-- cols: 30,88 -->
+| 手動編集の内容 | `jmeter_report.bat` への影響と正しい対処 |
+|---|---|
+| Loop / If / While / ForEach / Simple / Once Only / Random / Switch / Throughput / Runtime / Critical Section を追加した | **影響ありません（そのまま正しく集計されます）。** これらのロジックコントローラは JTL にサンプル行を出力しないため、内側の画面操作（`S01_...`）とリクエスト（`S01-1_...`）が実行回数どおり正確に集計されます |
+| 既存の `S03_...` や `S04_...` を**別の Transaction Controller で囲んだ** | **件数が二重に集計されます。** 親の Transaction Controller も子の `S03_...`・`S04_...` も両方「画面操作」として集計され、サマリーの総件数・平均が水増しされます。グループ整理だけなら **Simple Controller** を使ってください。どうしても一連フローの合算応答時間を測りたい場合は、子の Transaction Controller を外すか、レポート読解時に親行を区別してください |
+| Transaction Controller の「親サンプルを生成 (Generate parent sample)」を ON にした | **ON にしないでください。** ON にすると子リクエストがサブリクエスト扱いになり、画面別内訳やリクエスト別統計が正しく出なくなります。必ず **OFF** のままにしてください |
+| Transaction Controller の「タイマー時間を含める (Include duration of timer...)」を ON にした | **ON にしないでください。** 思考時間やタイマー待ち時間が画面の応答時間に加算され、性能判定が誤ります。必ず **OFF** のままにしてください |
+| 手動で新しい Transaction Controller / HTTP Request を追加した | 名前を `S07_SC05_画面名_操作`、配下リクエストを `S07-1_リクエスト名` の形式にすると、Excel レポートの「画面別統計」の内訳表に自動で正しく紐付きます |
+
+### 6. `run_info.txt`・ウォームアップ（`warmup\`）への影響
+- 手動で**新しい接続先ホスト**（例: 外部 API サーバ）のリクエストを追加した場合は、`output\warmup\JMX名_targets.txt` にもそのホストを追記しておくと接続確認が漏れません。
+- 手動追加したコントローラの設定値（例: Loop 回数）自体は `run_info.txt` には自動記録されませんが、実行された画面操作・リクエストの実績件数（`tx_total`, `req_total`）は自動で正確に集計・記録されます。
+
+## 8.XML直接編集リファレンス
+<!-- summary: テキストエディタで .jmx（XML）を直接編集するための hashTree 規則と全コントローラ XML テンプレート -->
+
+VS Code やテキストエディタ、あるいはスクリプトで `.jmx` ファイルを直接編集する場合のリファレンスです。以下の XML はすべて **Apache JMeter 5.6.3 の `SaveService` で検証済みの正確な形式**です。
+
+### 【最重要ルール】JMX の `<要素>` と `<hashTree>` は必ず 1 対 1 のペア
+JMeter の `.jmx` は一般的な XML と少し違い、**子要素は親要素タグの「内側」ではなく、直後に続く兄弟の `<hashTree> ... </hashTree>` の中に書きます**。このペアが 1 箇所でも崩れると、JMeter はファイルを開けなくなります。
+
+```xml
+<!-- 正しい構造: LoopController の直後の <hashTree> の中に子要素（TransactionController 等）を入れる -->
+<LoopController guiclass="LoopControlPanel" testclass="LoopController" testname="検索ループ" enabled="true">
+  <stringProp name="TestPlan.comments">検索～詳細を3回繰り返す</stringProp>
+  <boolProp name="LoopController.continue_forever">true</boolProp>
+  <stringProp name="LoopController.loops">3</stringProp>
+</LoopController>
+<hashTree>
+  <!-- ここに、元の S03_... から [任意] S05 思考時間 までの「要素 + hashTree ペア」をそのまま移動する -->
+  <TransactionController guiclass="TransactionControllerGui" testclass="TransactionController" testname="S03_SC02_検索_初期表示" enabled="true">
+    ...
+  </TransactionController>
+  <hashTree>
+    ...
+  </hashTree>
+</hashTree>
+```
+
+> **絶対にやってはいけないミス**:
+> 1. `<LoopController> ... <TransactionController>...</TransactionController> </LoopController>` のようにタグの内側へ子要素を入れる（読み込みエラーになる）。
+> 2. 元の `<TransactionController>...</TransactionController>` だけを移動し、直後の `<hashTree>...</hashTree>` を移動し忘れる（親子関係が崩れる）。
+> 3. `<LoopController>` の直後に `<hashTree/>`（空閉じ）を書いてしまい、その外側に子要素を置く（コントローラが空になり、子要素がループ対象外になる）。
+
+### コピペ用 XML テンプレート集（JMeter 5.6.3 準拠）
+
+#### 1. ループコントローラ（Loop Controller）
+```xml
+<LoopController guiclass="LoopControlPanel" testclass="LoopController" testname="[任意] 検索ループ (Loop Controller)" enabled="true">
+  <boolProp name="LoopController.continue_forever">true</boolProp>
+  <stringProp name="LoopController.loops">3</stringProp> <!-- 無限は -1、変数は ${SEARCH_LOOPS} -->
+</LoopController>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+```
+
+> **重要（LoopController.continue_forever の落とし穴）**: スレッドグループ配下に手動配置する子要素の `LoopController` は、**必ず `LoopController.continue_forever` を `true`** にしてください（ThreadGroup 本体の `main_controller` は `false` ですが、子コントローラに `false` をコピーすると JMeter 5.6.3 では 1 周目終了時に `setDone(true)` となり、スレッドグループの 2 周目以降まったく実行されなくなります）。無限ループの切替は `LoopController.loops` を `-1` にすることで制御します。
+
+#### 2. If コントローラ（If Controller）
+```xml
+<IfController guiclass="IfControllerPanel" testclass="IfController" testname="[任意] 詳細あり判定 (If Controller)" enabled="true">
+  <stringProp name="IfController.condition">${__jexl3(&quot;${ITEM_ID}&quot; != &quot;NOT_FOUND&quot;)}</stringProp>
+  <boolProp name="IfController.evaluateAll">false</boolProp>
+  <boolProp name="IfController.useExpression">true</boolProp>
+</IfController>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+```
+
+#### 3. While コントローラ（While Controller）
+```xml
+<WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="[任意] 完了待ち (While Controller)" enabled="true">
+  <stringProp name="WhileController.condition">${__jexl3(&quot;${JOB_STATUS}&quot; != &quot;DONE&quot; &amp;&amp; ${POLL_CNT} &lt; 20)}</stringProp>
+</WhileController>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+```
+
+#### 4. ForEach コントローラ（ForEach Controller）
+```xml
+<ForeachController guiclass="ForeachControlPanel" testclass="ForeachController" testname="[任意] 全件詳細ループ (ForEach Controller)" enabled="true">
+  <stringProp name="ForeachController.inputVal">ITEM_ID</stringProp>
+  <stringProp name="ForeachController.returnVal">CUR_ITEM_ID</stringProp>
+  <boolProp name="ForeachController.useSeparator">true</boolProp>
+  <!-- 範囲制限したい場合のみ startIndex / endIndex を追加 -->
+  <!-- <stringProp name="ForeachController.startIndex">0</stringProp> -->
+  <!-- <stringProp name="ForeachController.endIndex">5</stringProp> -->
+</ForeachController>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+```
+
+#### 5. 一度だけ実行 / シンプル / ランダム順序（プロパティなし系）
+```xml
+<!-- 一度だけ実行コントローラ -->
+<OnceOnlyController guiclass="OnceOnlyControllerGui" testclass="OnceOnlyController" testname="[任意] 初回のみ (Once Only Controller)" enabled="true"/>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+
+<!-- シンプルコントローラ -->
+<GenericController guiclass="LogicControllerGui" testclass="GenericController" testname="業務グループA" enabled="true"/>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+
+<!-- ランダム順序コントローラ -->
+<RandomOrderController guiclass="RandomOrderControllerGui" testclass="RandomOrderController" testname="[任意] 順不同実行 (Random Order Controller)" enabled="true"/>
+<hashTree>
+  <!-- 子要素（Simple Controller で包んだ各画面操作）をここに配置 -->
+</hashTree>
+```
+
+#### 6. スループットコントローラ（Throughput Controller）
+```xml
+<!-- style: 1 = Percent Executions (割合%), 0 = Total Executions (総回数) -->
+<ThroughputController guiclass="ThroughputControllerGui" testclass="ThroughputController" testname="[任意] 30%実行 (Throughput Controller)" enabled="true">
+  <intProp name="ThroughputController.style">1</intProp>
+  <boolProp name="ThroughputController.perThread">false</boolProp>
+  <stringProp name="ThroughputController.maxThroughput">1</stringProp>
+  <stringProp name="ThroughputController.percentThroughput">30.0</stringProp>
+</ThroughputController>
+<hashTree>
+  <!-- 子要素をここに配置 -->
+</hashTree>
+```
+
+#### 7. Switch / Random / Interleave / Runtime / Critical Section / Include
+```xml
+<!-- Switch コントローラ -->
+<SwitchController guiclass="SwitchControllerGui" testclass="SwitchController" testname="[任意] 権限分岐 (Switch Controller)" enabled="true">
+  <stringProp name="SwitchController.value">${ROLE}</stringProp>
+</SwitchController>
+<hashTree/>
+
+<!-- Random コントローラ (InterleaveControl.style: 1=サブコントローラを維持[推奨], 0=無視) -->
+<RandomController guiclass="RandomControlGui" testclass="RandomController" testname="[任意] ランダム1件 (Random Controller)" enabled="true">
+  <intProp name="InterleaveControl.style">1</intProp>
+</RandomController>
+<hashTree/>
+
+<!-- Interleave コントローラ (注意: JMeter のプロパティ名は accrossThreads で c が 2 つ) -->
+<InterleaveControl guiclass="InterleaveControlGui" testclass="InterleaveControl" testname="[任意] 交互実行 (Interleave Controller)" enabled="true">
+  <intProp name="InterleaveControl.style">1</intProp>
+  <boolProp name="InterleaveControl.accrossThreads">false</boolProp>
+</InterleaveControl>
+<hashTree/>
+
+<!-- Runtime コントローラ -->
+<RunTime guiclass="RunTimeGui" testclass="RunTime" testname="[任意] 60秒反復 (Runtime Controller)" enabled="true">
+  <stringProp name="RunTime.seconds">60</stringProp>
+</RunTime>
+<hashTree/>
+
+<!-- Critical Section コントローラ -->
+<CriticalSectionController guiclass="CriticalSectionControllerGui" testclass="CriticalSectionController" testname="[任意] 排他区間 (Critical Section Controller)" enabled="true">
+  <stringProp name="CriticalSectionController.lockName">global_lock</stringProp>
+</CriticalSectionController>
+<hashTree/>
+
+<!-- Include コントローラ（子要素は持たず <hashTree/> で閉じる） -->
+<IncludeController guiclass="IncludeControllerGui" testclass="IncludeController" testname="[任意] 共通処理読込 (Include Controller)" enabled="true">
+  <stringProp name="IncludeController.includepath">fragments/common.jmx</stringProp>
+</IncludeController>
+<hashTree/>
+```
+
+### XML エスケープと保存時のチェック手順
+XML 内に条件式を書くときは、以下の 5 文字を必ずエスケープしてください（文字コードは **UTF-8・BOM なし**）。
+
+<!-- cols: 16,20,82 -->
+| 文字 | XML での書き方 | 使用例 |
+|---|---|---|
+| `&` | `&amp;` | `&&` は `&amp;&amp;` と書く |
+| `<` | `&lt;` | `< 20` は `&lt; 20` と書く |
+| `>` | `&gt;` | `> 0` は `&gt; 0` と書く |
+| `"` | `&quot;` | `"${ITEM_ID}"` は `&quot;${ITEM_ID}&quot;` と書く |
+| `'` | `&apos;` | Groovy の `'DONE'` は `&apos;DONE&apos;` と書く（テキストノード内はそのままでも可） |
+
+編集後、JMeter で開く前に PowerShell で XML 構文エラーがないかを確認できます。
+```powershell
+[xml](Get-Content -Raw -Encoding UTF8 output\scrn_test_manual.jmx) | Out-Null; Write-Host 'XML OK'
+```
+
+## 9.動作確認とトラブル対処
+<!-- summary: 手動追加後の段階的な検証チェックリストと、よくあるトラブル 15 選の原因・解決策 -->
+
+### 手動追加後の 5 ステップ検証チェックリスト
+<!-- cols: 10,26,82 -->
+| Step | 確認項目 | 具体的な手順・合格基準 |
+|---|---|---|
+| 1 | **ツリーの折りたたみ確認** | 追加したコントローラ左の `v` をクリックして閉じ、囲んだつもりの全要素（思考時間含む）が一緒に隠れ、外に残すべき要素（ログアウト等）が残っているか目視確認する |
+| 2 | **1 スレッド・1 ループ実行** | 共通変数 `THREADS=1`, `LOOPS=1`, `THINK_TIME_RATE=0`、結果ツリー全件表示確認（既定は全件表示）、Debug Sampler 有効化 → `Ctrl+E`（消去）→ `Ctrl+R`（開始） |
+| 3 | **結果ツリーで順序・変数を検証** | 結果ツリーを上から順に追い、ループ回数・If 分岐の有無・ForEach の各要素値・Debug Sampler の変数値（`ITEM_ID_1`, `CUR_ITEM_ID`, `CSRF_TOKEN` 等）が期待どおりか確認する |
+| 4 | **集計レポートで件数比を検証** | 集計レポートの `# Samples` を確認する（例: ログイン 1 件に対し 3 回ループ内の画面操作が 3 件になっているか、Error % が 0.00% か） |
+| 5 | **本番設定へ戻して保存** | `THREADS`・`LOOPS`・`THINK_TIME_RATE` を元の `${__P(...)}` へ戻し、不要な Debug Sampler を無効化（長時間・多スレッド負荷でメモリを抑える場合は結果ツリー「エラーのみ」チェック ON） → `Ctrl+S` で保存。必要なら `jmeter_report.bat` で Excel レポートの集計も確認する |
+
+### よくあるトラブル 15 選と対処法
+<!-- cols: 30,36,52 -->
+| 症状・トラブル | 主な原因 | 対処法 |
+|---|---|---|
+| **1. If Controller の中が 1 回も実行されない** | ①「変数式として解釈」が ON なのに条件に `a == b` のように生式を書いている（`${__jexl3(...)}` で包んでいない）<br>② 文字列比較で `"${VAR}"` の引用符が抜けている | 条件式を `${__jexl3("${VAR}" == "OK")}` または `${__groovy(vars.get("VAR") == "OK")}` に書き換え、Debug Sampler で変数値を確認する |
+| **2. While Controller が止まらない（無限ループ）** | 終了条件の変数が更新されていない、またはエラー応答で期待値（`DONE` 等）が返らない | ① 条件に必ず `&& ${POLL_CNT} < 20` のような回数上限を追加する<br>② テスト停止ボタン（`Ctrl+.`）で停止し、結果ツリーで応答本文と抽出結果を確認する |
+| **3. ForEach Controller が 1 回も回らない** | ① 前の抽出要素の Match No. が `1` のまま（`-1` になっていない）<br>② 入力変数プレフィックスに `${ITEM_ID}` と `${}` を書いてしまった<br>③ 開始インデックスに `1` と書いた（1 件目 `_1` が飛ばされる） | ① 抽出要素の Match No. を **`-1`** にする<br>② 入力変数プレフィックスは変数名だけ（`ITEM_ID`）書く<br>③ 開始インデックスは**空欄**（または `0`）にする |
+| **4. Loop Controller の 2 周目から 403 / CSRF エラーになる** | フォーム表示の `GET` がループの外にあり、使い捨て CSRF トークンが 2 周目で古くなっている | フォームを表示する `GET` 画面も Loop Controller の中に含めるか、POST 後の応答に最新トークンが含まれているか確認する |
+| **5. Loop Controller の中で CSV の値が毎回同じになる** | `CSV Data Set Config` がスレッドグループ直下にあるため、スレッドグループの反復単位でしか次の行へ進まない | ループ用の別 CSV を作り、**Loop Controller の直下**に新しい `CSV Data Set Config` を追加する（「7.自動生成要素との共存と注意点」参照） |
+| **6. Random / Switch / Interleave でリクエストが飛ばない回がある** | 直下に `[任意] S0X 思考時間 (Flow Control Action)` が Simple Controller で包まれずに置かれ、思考時間だけが分岐先として選ばれた | 各「画面操作＋思考時間」を **Simple Controller** で 1 つに包んでから Random / Switch / Interleave の直下に置く |
+| **7. Switch Controller が期待した子要素を実行しない** | ① インデックスを 1 始まりで指定した（JMeter は 0 始まり）<br>② 名前指定で子要素名と全角空白・記号が 1 文字違う | 0 始まり（`0, 1, 2...`）を確認する。名前指定なら子 Simple Controller の名前をコピー＆ペーストして完全一致させ、`default` 分岐も用意する |
+| **8. Throughput Controller を 70% と 30% で並べたのに両方動いたり両方動かなかったりする** | Throughput Controller は、それぞれが自分の割合だけを見て実行するかを決める（ほかのコントローラの結果とは連動しない） | 排他比率にしたい場合は「レシピ 7B（Random Variable 1～100 + If Controller）」に変更する |
+| **9. `login_mode = once` なのに業務が初回しか動かない** | 業務画面操作を誤って `[必須] ログイン・未ログインのときだけ実行 (If Controller)` の中に入れてしまった | 業務コントローラをログイン用 If Controller の**外側（下）**へ移動する |
+| **10. `jmeter_report` の画面操作件数が実態の 2 倍になる** | 既存の `S0X_...`（Transaction Controller）の外側を、さらに別の Transaction Controller で囲んだ | グループ化用コントローラを **Simple Controller** に差し替える（Transaction Controller を入れ子にしない） |
+| **11. `jmeter_report` で応答時間が思考時間込みで異常に長くなる** | 手動追加した Transaction Controller で「タイマー時間を含める (Include duration of timer...)」を ON にした | チェックを **OFF** にする（あわせて「親サンプルを生成」も OFF にする） |
+| **12. 手動追加したログイン系リクエストがセッション切れ扱いになる** | `[必須] セッション切れ検出` の対象外ラベル先頭一覧に、手動追加リクエストのラベル先頭が含まれていない | `セッション切れ検出` のパラメータ欄 4 項目目（例: `S01_,S02_`）に、対象外にしたいリクエストのラベル先頭をカンマ区切りで追記する |
+| **13. XML 直接編集後、JMeter で JMX を開くとエラーが出る** | `<要素>` と `<hashTree>` の 1 対 1 ペアが崩れた、または `&` / `<` / `"` の XML エスケープ漏れ | PowerShell の `[xml](Get-Content -Raw ...)` で構文エラー行を特定し、`<hashTree>` の閉じタグ対応とエスケープを修正する |
+| **14. コントローラを無効にしたのに配下が動く／逆に全部止まった** | 親コントローラを無効（`Ctrl+T`）にすると配下すべてが無効になる。逆に親を有効にしても子個別の無効は残る | 親と子の文字色（灰色＝無効、黒＝有効）を確認し、必要な要素を `Ctrl+T` で有効化する |
+| **15. `generate` を再実行したら手動編集が消えてしまった** | 同名の `output\scrn_test.jmx` に対して `generate` を実行して上書きされた | `output` フォルダ内に自動で作られた **`scrn_test.jmx.yyyyMMdd_HHmmss.bak`** の名前を `.jmx` で終わる名前に変えると、直前の手動編集版に戻せる。今後も使う設定は definition定義へ反映する |
+
+## 10.definition反映とBase64復元
+<!-- summary: 手動追加したコントローラを scrn_definition.xlsx へ逆反映する手順と、本手順書の Base64 復元方法 -->
+
+### 手動追加したコントローラを `scrn_definition.xlsx` へ逆反映する
+JMeter GUI で試行錯誤して構成が固まったら、可能な限り **`input\scrn_definition.xlsx`（definition定義）へ逆反映**しておきましょう。そうすることで、画面追加や URL 変更で `generate` を再実行しても、コントローラ構成が何度でも 1 コマンドで再現できます。
+
+<!-- cols: 26,40,52 -->
+| GUI で手動追加した構成 | `ロジックコントローラ` シートへの転記内容 | `画面一覧` の `コントローラ` 列 |
+|---|---|---|
+| Loop Controller（3 回、変数 `SEARCH_LOOPS`） | ID=`LC01`, 種別=`loop`, 設定値=`3`, オプション=`prop=SEARCH_LOOPS`, 適用単位=`画面操作` | 対象行すべてに `LC01` |
+| Loop 内の If Controller（商品IDあり） | ID=`LC02`, 親ID=`LC01`, 種別=`if`, 設定値=`${__jexl3("${ITEM_ID}" != "NOT_FOUND")}`, オプション=`use_expression=true;evaluate_all=false` | 対象行に `LC02`（親 `LC01` は自動ネスト） |
+| ForEach Controller（全件詳細） | ID=`LC03`, 種別=`foreach`, 設定値=`ITEM_ID->CUR_ITEM_ID`, オプション=`separator=true` | 前の抽出列に `ITEM_ID[-1]=...`、対象行に `LC03` |
+| Throughput Controller（30%） | ID=`LC04`, 種別=`throughput`, 設定値=`30%`, オプション=`per_thread=false` | 対象行に `LC04` |
+| Transaction 内の While ポーリング | ID=`LC05`, 種別=`while`, 設定値=`${__jexl3("${JOB_STATUS}" != "DONE" && ${POLL_CNT} < 20)}`, 適用単位=`リクエスト` | ポーリング Ajax 行に `LC05` |
+| Random / Switch / Interleave | ID=`LC06`, 種別=`random`（または `switch` / `interleave`）※思考時間付き画面操作の Simple Controller 囲みも自動生成されます | 対象の各画面操作行に `LC06` |
+
+### 本手順書（Excel）の再出力と Base64 からの復元方法
+本手順書（`docs\JMeter_Manual_Controller_Guide.xlsx`）は、まったく同じ内容の 1 行 Base64 テキストファイル（`docs\JMeter_Manual_Controller_Guide_base64.txt`）とセットで出力されます。バイナリファイルを送れない環境や GitHub の画面上からでも、以下のコマンドでバイト単位で完全に同じ `.xlsx` を復元できます。
+
+```
+# 1. 本手順書（Excel + Base64）を再生成する
+.\jmeter_scrn_tool.bat controller-guide
+# （.\jmeter_scrn_tool.bat manual でも利用方法と本手順書の両方を出力します）
+
+# 2. 同梱スクリプトで Base64 ファイルから Excel を復元する
+.\jmeter_base64_decode.bat docs\JMeter_Manual_Controller_Guide_base64.txt
+
+# 3. 既存ファイルを上書きして復元する場合
+.\jmeter_base64_decode.bat docs\JMeter_Manual_Controller_Guide_base64.txt -Force
+
+# 4. クリップボード（GitHub の Copy raw file 等）から復元する場合
+.\jmeter_base64_decode.bat -Clipboard -OutFile JMeter_Manual_Controller_Guide.xlsx
+```
+
+スクリプトを使わずに PowerShell やコマンドプロンプトだけで復元する方法は次のとおりです。
+```
+# PowerShell（保存した Base64 ファイルから復元）
+[IO.File]::WriteAllBytes("$PWD\JMeter_Manual_Controller_Guide.xlsx", [Convert]::FromBase64String((Get-Content .\docs\JMeter_Manual_Controller_Guide_base64.txt -Raw).Trim()))
+
+# コマンドプロンプト（certutil）
+certutil -decode docs\JMeter_Manual_Controller_Guide_base64.txt docs\JMeter_Manual_Controller_Guide.xlsx
+```
+
+'@
+
+$script:FastSource = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+
+public sealed class ScrnJmxEl {
+    public string tag;
+    public List<string[]> attrs;
+    public List<ScrnJmxEl> kids;
+    public string text;
+    public ScrnJmxEl(string tag, List<string[]> attrs, List<ScrnJmxEl> kids, string text) {
+        this.tag = tag;
+        this.attrs = attrs;
+        this.kids = kids;
+        this.text = text;
+    }
+}
+
+public sealed class ScrnJmxNode {
+    public ScrnJmxEl elem;
+    public List<ScrnJmxNode> kids;
+    public ScrnJmxNode(ScrnJmxEl elem, List<ScrnJmxNode> kids) {
+        this.elem = elem;
+        this.kids = kids;
+    }
+}
+
+public sealed class ScrnSst {
+    private readonly Dictionary<string, int> _map = new Dictionary<string, int>(StringComparer.Ordinal);
+    private readonly List<object[]> _items = new List<object[]>();
+    public int Refs;
+
+    public int Add(object value, int font) {
+        Refs++;
+        string key;
+        string sv = value as string;
+        if (sv != null) {
+            key = "S\x01" + sv;
+        } else {
+            var sb = new StringBuilder();
+            sb.Append("R\x01").Append(font.ToString(CultureInfo.InvariantCulture)).Append('\x01');
+            var runs = (IList)value;
+            for (int i = 0; i < runs.Count; i++) {
+                if (i > 0) sb.Append('\x02');
+                var run = (IList)runs[i];
+                sb.Append(Convert.ToBoolean(run[1]) ? '1' : '0');
+                sb.Append(Convert.ToString(run[0]) ?? "");
+            }
+            key = sb.ToString();
+        }
+        int idx;
+        if (_map.TryGetValue(key, out idx)) return idx;
+        idx = _items.Count;
+        _map[key] = idx;
+        _items.Add(new object[] { value, font });
+        return idx;
+    }
+
+    public string BuildXml(string[] rprNormal, string[] rprBold) {
+        var o = new StringBuilder(_items.Count * 48 + 256);
+        o.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"");
+        o.Append(Refs.ToString(CultureInfo.InvariantCulture)).Append("\" uniqueCount=\"").Append(_items.Count.ToString(CultureInfo.InvariantCulture)).Append("\">");
+        for (int i = 0; i < _items.Count; i++) {
+            object val = _items[i][0];
+            string sv = val as string;
+            if (sv != null) {
+                o.Append("<si>");
+                ScrnToolFast.AppendTXml(o, sv, false);
+                o.Append("</si>");
+            } else {
+                int f = (int)_items[i][1];
+                o.Append("<si>");
+                var runs = (IList)val;
+                for (int k = 0; k < runs.Count; k++) {
+                    var run = (IList)runs[k];
+                    bool bold = Convert.ToBoolean(run[1]);
+                    o.Append("<r>").Append(bold ? rprBold[f] : rprNormal[f]);
+                    ScrnToolFast.AppendTXml(o, Convert.ToString(run[0]) ?? "", true);
+                    o.Append("</r>");
+                }
+                o.Append("</si>");
+            }
+        }
+        o.Append("</sst>");
+        return o.ToString();
+    }
+}
+
+public static class ScrnToolFast {
+    private static int[] _uDiff;
+    private static int _uWide = 20;
+    private static int _uDigit = 10;
+    private static readonly string[] _colCache = BuildColCache();
+    private static readonly string[] _indentCache = BuildIndentCache();
+
+    private static string[] BuildColCache() {
+        var a = new string[129];
+        for (int i = 1; i < a.Length; i++) a[i] = ComputeColLetter(i);
+        return a;
+    }
+
+    private static string[] BuildIndentCache() {
+        var a = new string[32];
+        for (int i = 0; i < a.Length; i++) a[i] = new string(' ', i * 2);
+        return a;
+    }
+
+    private static string ComputeColLetter(int c) {
+        var chars = new char[8];
+        int p = 8;
+        while (c > 0) {
+            int rem = (c - 1) % 26;
+            c = (c - 1) / 26;
+            chars[--p] = (char)(65 + rem);
+        }
+        return new string(chars, p, 8 - p);
+    }
+
+    public static string ColLetter(int c) {
+        if (c > 0 && c < _colCache.Length) return _colCache[c];
+        return ComputeColLetter(c);
+    }
+
+    public static int ColIndex(string cellRef) {
+        if (string.IsNullOrEmpty(cellRef)) return -1;
+        int n = 0;
+        for (int i = 0; i < cellRef.Length; i++) {
+            char ch = cellRef[i];
+            if (ch >= 'A' && ch <= 'Z') n = n * 26 + (ch - 64);
+            else if (ch >= 'a' && ch <= 'z') n = n * 26 + (ch - 96);
+            else break;
+        }
+        return n - 1;
+    }
+
+    public static void InitUnits(int upper, int digit, int lower, int punct, int latin, int hankaku, int kana, int wide) {
+        _uWide = wide;
+        _uDigit = digit;
+        var d = new int[65536];
+        int c;
+        for (c = 0; c < 0x1100; c++) d[c] = latin - wide;
+        for (c = 0; c < 0x80; c++) d[c] = punct - wide;
+        for (c = 0x41; c <= 0x5A; c++) d[c] = upper - wide;
+        for (c = 0x61; c <= 0x7A; c++) d[c] = lower - wide;
+        for (c = 0x30; c <= 0x39; c++) d[c] = digit - wide;
+        for (c = 0xFF61; c <= 0xFF9F; c++) d[c] = hankaku - wide;
+        for (c = 0x3040; c <= 0x30FF; c++) d[c] = kana - wide;
+        _uDiff = d;
+    }
+
+    public static int TextUnits(string s) {
+        if (string.IsNullOrEmpty(s)) return 0;
+        int[] diff = _uDiff;
+        int wide = _uWide;
+        int u = 0;
+        int n = s.Length;
+        for (int i = 0; i < n; i++) {
+            char ch = s[i];
+            if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < n) {
+                u += wide;
+                i++;
+            } else {
+                u += wide + diff[ch];
+            }
+        }
+        return u;
+    }
+
+    public static int WrapLines(string text, int width) {
+        if (string.IsNullOrEmpty(text)) return 1;
+        long usable = (long)Math.Max(_uDigit, width * 20 - 30) * 100L;
+        int[] diff = _uDiff;
+        int wide = _uWide;
+        long total = 0;
+        int n = text.Length;
+        int i = 0;
+        while (true) {
+            int lineU = 0;
+            while (i < n) {
+                char ch = text[i];
+                if (ch == '\r') {
+                    i++;
+                    if (i < n && text[i] == '\n') i++;
+                    break;
+                }
+                if (ch == '\n') {
+                    i++;
+                    break;
+                }
+                if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < n) {
+                    lineU += wide;
+                    i += 2;
+                } else {
+                    lineU += wide + diff[ch];
+                    i++;
+                }
+            }
+            long u = (long)lineU * 105L;
+            long k = (u + usable - 1L) / usable;
+            if (k < 1L) k = 1L;
+            total += k;
+            if (i >= n) {
+                if (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) total++;
+                break;
+            }
+        }
+        return (int)total;
+    }
+
+    public static string Clean(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        int n = s.Length;
+        int first = -1;
+        for (int i = 0; i < n; i++) {
+            char ch = s[i];
+            if (ch == '\r' || (ch < 0x20 && ch != '\t' && ch != '\n') || ch >= 0xFFFE) {
+                first = i;
+                break;
+            }
+        }
+        if (first < 0) return s;
+        var sb = new StringBuilder(n);
+        if (first > 0) sb.Append(s, 0, first);
+        for (int i = first; i < n; i++) {
+            char ch = s[i];
+            if (ch == '\r') {
+                sb.Append('\n');
+                if (i + 1 < n && s[i + 1] == '\n') i++;
+            } else if ((ch < 0x20 && ch != '\t' && ch != '\n') || ch >= 0xFFFE) {
+                continue;
+            } else {
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static void AppendXEsc(StringBuilder sb, string s) {
+        if (string.IsNullOrEmpty(s)) return;
+        int n = s.Length;
+        int start = 0;
+        for (int i = 0; i < n; i++) {
+            char ch = s[i];
+            string rep = null;
+            if (ch == '&') rep = "&amp;";
+            else if (ch == '<') rep = "&lt;";
+            else if (ch == '>') rep = "&gt;";
+            else if (ch == '"') rep = "&quot;";
+            else if (ch == '\'') rep = "&apos;";
+            else if (ch == '\r') {
+                if (i > start) sb.Append(s, start, i - start);
+                sb.Append('\n');
+                if (i + 1 < n && s[i + 1] == '\n') i++;
+                start = i + 1;
+                continue;
+            } else if ((ch < 0x20 && ch != '\t' && ch != '\n') || ch >= 0xFFFE) {
+                if (i > start) sb.Append(s, start, i - start);
+                start = i + 1;
+                continue;
+            }
+            if (rep != null) {
+                if (i > start) sb.Append(s, start, i - start);
+                sb.Append(rep);
+                start = i + 1;
+            }
+        }
+        if (start < n) sb.Append(s, start, n - start);
+    }
+
+    public static string XEsc(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        var sb = new StringBuilder(s.Length + 16);
+        AppendXEsc(sb, s);
+        return sb.ToString();
+    }
+
+    private static bool IsHex(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+    }
+
+    private static int HexVal(char c) {
+        if (c <= '9') return c - '0';
+        if (c <= 'F') return c - 'A' + 10;
+        return c - 'a' + 10;
+    }
+
+    public static string XlEsc(string s) {
+        if (string.IsNullOrEmpty(s) || s.IndexOf("_x", StringComparison.Ordinal) < 0) return s ?? "";
+        int n = s.Length;
+        var sb = new StringBuilder(n + 16);
+        int i = 0;
+        while (i < n) {
+            if (i + 6 < n && s[i] == '_' && s[i + 1] == 'x' && s[i + 6] == '_' &&
+                IsHex(s[i + 2]) && IsHex(s[i + 3]) && IsHex(s[i + 4]) && IsHex(s[i + 5])) {
+                sb.Append("_x005F_x");
+                i += 2;
+            } else {
+                sb.Append(s[i++]);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static string XlUnesc(string s) {
+        if (string.IsNullOrEmpty(s) || s.IndexOf("_x", StringComparison.Ordinal) < 0) return s ?? "";
+        int n = s.Length;
+        var raw = new StringBuilder(n);
+        int i = 0;
+        while (i < n) {
+            if (i + 6 < n && s[i] == '_' && s[i + 1] == 'x' && s[i + 6] == '_' &&
+                IsHex(s[i + 2]) && IsHex(s[i + 3]) && IsHex(s[i + 4]) && IsHex(s[i + 5])) {
+                int code = (HexVal(s[i + 2]) << 12) | (HexVal(s[i + 3]) << 8) | (HexVal(s[i + 4]) << 4) | HexVal(s[i + 5]);
+                raw.Append((char)code);
+                i += 7;
+            } else {
+                raw.Append(s[i++]);
+            }
+        }
+        string t = raw.ToString();
+        bool hasSur = false;
+        for (int k = 0; k < t.Length; k++) {
+            if (char.IsSurrogate(t[k])) { hasSur = true; break; }
+        }
+        if (!hasSur) return t;
+        var sb = new StringBuilder(t.Length);
+        for (int k = 0; k < t.Length; k++) {
+            char ch = t[k];
+            if (char.IsHighSurrogate(ch) && k + 1 < t.Length && char.IsLowSurrogate(t[k + 1])) {
+                sb.Append(ch).Append(t[++k]);
+            } else if (char.IsSurrogate(ch)) {
+                sb.Append('\uFFFD');
+            } else {
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static string NormalizeKey(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        string n = s.Normalize(NormalizationForm.FormKC);
+        var sb = new StringBuilder(n.Length);
+        for (int i = 0; i < n.Length; i++) {
+            char ch = n[i];
+            if (!char.IsWhiteSpace(ch)) sb.Append(char.ToLowerInvariant(ch));
+        }
+        return sb.ToString();
+    }
+
+    public static long JavaHash(string s) {
+        if (string.IsNullOrEmpty(s)) return 0L;
+        int h = 0;
+        unchecked {
+            for (int i = 0; i < s.Length; i++) h = 31 * h + s[i];
+        }
+        return (long)h;
+    }
+
+    internal static void AppendTXml(StringBuilder o, string s, bool force) {
+        string c = Clean(s);
+        bool sp = force;
+        if (!sp && c.Length > 0) {
+            char c0 = c[0], c1 = c[c.Length - 1];
+            if (c0 == ' ' || c0 == '\t' || c0 == '\n' || c1 == ' ' || c1 == '\t' || c1 == '\n') sp = true;
+        }
+        o.Append(sp ? "<t xml:space=\"preserve\">" : "<t>");
+        AppendXEsc(o, XlEsc(c));
+        o.Append("</t>");
+    }
+
+    private static string FmtH10(int h) {
+        int a = h / 10;
+        int b = h % 10;
+        if (b == 0) return a.ToString(CultureInfo.InvariantCulture);
+        return a.ToString(CultureInfo.InvariantCulture) + "." + b.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static bool IsValueEmpty(object val) {
+        if (val == null) return true;
+        string s = val as string;
+        if (s != null) return s.Length == 0;
+        var runs = (IList)val;
+        for (int i = 0; i < runs.Count; i++) {
+            var run = (IList)runs[i];
+            string t = Convert.ToString(run[0]);
+            if (!string.IsNullOrEmpty(t)) return false;
+        }
+        return true;
+    }
+
+    public static string BuildSheetXml(
+        SortedDictionary<long, object> cells,
+        SortedDictionary<int, int> h10,
+        SortedDictionary<int, int> widths,
+        IList merges,
+        IList validations,
+        IList links,
+        int freezeRows,
+        int freezeCols,
+        bool selected,
+        int paper,
+        int fitWidth,
+        IDictionary xfIndex,
+        IDictionary xfFont,
+        ScrnSst sst)
+    {
+        var byRow = new SortedDictionary<int, List<long>>();
+        int maxr = 1, maxc = 1;
+        foreach (long key in cells.Keys) {
+            int r = (int)(key / 20000L);
+            int c = (int)(key % 20000L);
+            if (r > maxr) maxr = r;
+            if (c > maxc) maxc = c;
+            List<long> list;
+            if (!byRow.TryGetValue(r, out list)) {
+                list = new List<long>();
+                byRow[r] = list;
+            }
+            list.Add(key);
+        }
+        var rowsSet = new SortedSet<int>(byRow.Keys);
+        foreach (int r in h10.Keys) rowsSet.Add(r);
+
+        var o = new StringBuilder(cells.Count * 40 + 1024);
+        o.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+        o.Append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+        o.Append("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
+        o.Append("<dimension ref=\"A1:").Append(ColLetter(maxc)).Append(maxr.ToString(CultureInfo.InvariantCulture)).Append("\"/>");
+        o.Append("<sheetViews><sheetView showGridLines=\"0\"");
+        if (selected) o.Append(" tabSelected=\"1\"");
+        o.Append(" workbookViewId=\"0\">");
+        if (freezeRows > 0 || freezeCols > 0) {
+            string tl = ColLetter(freezeCols + 1) + (freezeRows + 1).ToString(CultureInfo.InvariantCulture);
+            if (freezeRows > 0 && freezeCols > 0) {
+                o.Append("<pane xSplit=\"").Append(freezeCols).Append("\" ySplit=\"").Append(freezeRows).Append("\" topLeftCell=\"").Append(tl)
+                 .Append("\" activePane=\"bottomRight\" state=\"frozen\"/><selection pane=\"topRight\"/><selection pane=\"bottomLeft\"/><selection pane=\"bottomRight\" activeCell=\"")
+                 .Append(tl).Append("\" sqref=\"").Append(tl).Append("\"/>");
+            } else if (freezeRows > 0) {
+                o.Append("<pane ySplit=\"").Append(freezeRows).Append("\" topLeftCell=\"").Append(tl)
+                 .Append("\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"")
+                 .Append(tl).Append("\" sqref=\"").Append(tl).Append("\"/>");
+            } else {
+                o.Append("<pane xSplit=\"").Append(freezeCols).Append("\" topLeftCell=\"").Append(tl)
+                 .Append("\" activePane=\"topRight\" state=\"frozen\"/><selection pane=\"topRight\" activeCell=\"")
+                 .Append(tl).Append("\" sqref=\"").Append(tl).Append("\"/>");
+            }
+        }
+        o.Append("</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"14.4\"/>");
+        if (widths.Count > 0) {
+            o.Append("<cols>");
+            foreach (KeyValuePair<int, int> kv in widths) {
+                o.Append("<col min=\"").Append(kv.Key).Append("\" max=\"").Append(kv.Key).Append("\" width=\"").Append(kv.Value).Append("\" customWidth=\"1\"/>");
+            }
+            o.Append("</cols>");
+        }
+        o.Append("<sheetData>");
+        foreach (int r in rowsSet) {
+            string rStr = r.ToString(CultureInfo.InvariantCulture);
+            o.Append("<row r=\"").Append(rStr).Append('"');
+            int ht;
+            if (h10.TryGetValue(r, out ht)) o.Append(" ht=\"").Append(FmtH10(ht)).Append("\" customHeight=\"1\"");
+            List<long> keys;
+            if (!byRow.TryGetValue(r, out keys)) {
+                o.Append("/>");
+                continue;
+            }
+            o.Append('>');
+            for (int ki = 0; ki < keys.Count; ki++) {
+                long key = keys[ki];
+                int c = (int)(key % 20000L);
+                var entry = (IList)cells[key];
+                object val = entry[0];
+                string style = Convert.ToString(entry[1]);
+                int sIdx = Convert.ToInt32(xfIndex[style]);
+                o.Append("<c r=\"").Append(ColLetter(c)).Append(rStr).Append("\" s=\"").Append(sIdx);
+                if (IsValueEmpty(val)) {
+                    o.Append("\"/>");
+                } else {
+                    int idx = sst.Add(val, Convert.ToInt32(xfFont[style]));
+                    o.Append("\" t=\"s\"><v>").Append(idx).Append("</v></c>");
+                }
+            }
+            o.Append("</row>");
+        }
+        o.Append("</sheetData>");
+        if (merges.Count > 0) {
+            o.Append("<mergeCells count=\"").Append(merges.Count).Append("\">");
+            for (int i = 0; i < merges.Count; i++) {
+                var m = (IList)merges[i];
+                o.Append("<mergeCell ref=\"").Append(ColLetter(Convert.ToInt32(m[1]))).Append(Convert.ToInt32(m[0]))
+                 .Append(':').Append(ColLetter(Convert.ToInt32(m[3]))).Append(Convert.ToInt32(m[2])).Append("\"/>");
+            }
+            o.Append("</mergeCells>");
+        }
+        if (validations.Count > 0) {
+            o.Append("<dataValidations count=\"").Append(validations.Count).Append("\">");
+            for (int i = 0; i < validations.Count; i++) {
+                var v = (IList)validations[i];
+                o.Append("<dataValidation type=\"list\" errorStyle=\"warning\" allowBlank=\"1\" showErrorMessage=\"1\" sqref=\"")
+                 .Append(Convert.ToString(v[0])).Append("\"><formula1>");
+                AppendXEsc(o, "\"" + Convert.ToString(v[1]) + "\"");
+                o.Append("</formula1></dataValidation>");
+            }
+            o.Append("</dataValidations>");
+        }
+        if (links.Count > 0) {
+            o.Append("<hyperlinks>");
+            for (int i = 0; i < links.Count; i++) {
+                var l = (IList)links[i];
+                string disp = Convert.ToString(l[1]);
+                o.Append("<hyperlink ref=\"").Append(Convert.ToString(l[0])).Append("\" location=\"");
+                AppendXEsc(o, "'" + disp.Replace("'", "''") + "'!A1");
+                o.Append("\" display=\"");
+                AppendXEsc(o, disp);
+                o.Append("\"/>");
+            }
+            o.Append("</hyperlinks>");
+        }
+        o.Append("<pageMargins left=\"0.4\" right=\"0.4\" top=\"0.5\" bottom=\"0.5\" header=\"0.3\" footer=\"0.3\"/>");
+        o.Append("<pageSetup paperSize=\"").Append(paper).Append("\" orientation=\"landscape\" fitToWidth=\"").Append(fitWidth).Append("\" fitToHeight=\"0\"/>");
+        o.Append("<headerFooter><oddFooter>&amp;C&amp;P / &amp;N</oddFooter></headerFooter></worksheet>");
+        return o.ToString();
+    }
+
+    private static string GetIndent(int ind) {
+        if (ind >= 0 && ind < _indentCache.Length) return _indentCache[ind];
+        return new string(' ', ind * 2);
+    }
+
+    private static void SerElem(ScrnJmxEl e, int ind, StringBuilder sb) {
+        string pad = GetIndent(ind);
+        sb.Append(pad).Append('<').Append(e.tag);
+        if (e.attrs != null) {
+            for (int i = 0; i < e.attrs.Count; i++) {
+                string[] kv = e.attrs[i];
+                sb.Append(' ').Append(kv[0]).Append("=\"");
+                AppendXEsc(sb, kv[1]);
+                sb.Append('"');
+            }
+        }
+        if (e.kids != null && e.kids.Count > 0) {
+            sb.Append(">\n");
+            for (int i = 0; i < e.kids.Count; i++) SerElem(e.kids[i], ind + 1, sb);
+            sb.Append(pad).Append("</").Append(e.tag).Append(">\n");
+        } else if (e.text == null) {
+            sb.Append("/>\n");
+        } else {
+            sb.Append('>');
+            AppendXEsc(sb, e.text);
+            sb.Append("</").Append(e.tag).Append(">\n");
+        }
+    }
+
+    private static void SerNodes(List<ScrnJmxNode> nodes, int ind, StringBuilder sb) {
+        string pad = GetIndent(ind);
+        for (int i = 0; i < nodes.Count; i++) {
+            ScrnJmxNode nd = nodes[i];
+            SerElem(nd.elem, ind, sb);
+            if (nd.kids != null && nd.kids.Count > 0) {
+                sb.Append(pad).Append("<hashTree>\n");
+                SerNodes(nd.kids, ind + 1, sb);
+                sb.Append(pad).Append("</hashTree>\n");
+            } else {
+                sb.Append(pad).Append("<hashTree/>\n");
+            }
+        }
+    }
+
+    public static string SerializeJmx(ScrnJmxNode plan, string jmeterVersion) {
+        var sb = new StringBuilder(32768);
+        sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.Append("<jmeterTestPlan version=\"1.2\" properties=\"5.0\" jmeter=\"").Append(jmeterVersion).Append("\">\n");
+        sb.Append("  <hashTree>\n");
+        var root = new List<ScrnJmxNode>(1);
+        root.Add(plan);
+        SerNodes(root, 2, sb);
+        sb.Append("  </hashTree>\n</jmeterTestPlan>\n");
+        return sb.ToString();
+    }
+
+    private static XmlReaderSettings CreateXmlSettings() {
+        var s = new XmlReaderSettings();
+        s.DtdProcessing = DtdProcessing.Prohibit;
+        s.XmlResolver = null;
+        return s;
+    }
+
+    private static void ReadXlTextInto(XmlReader r, StringBuilder sb) {
+        if (r.IsEmptyElement) {
+            r.Read();
+            return;
+        }
+        int depth = r.Depth;
+        if (!r.Read()) return;
+        while (!(r.NodeType == XmlNodeType.EndElement && r.Depth == depth)) {
+            if (r.NodeType == XmlNodeType.Element) {
+                string ln = r.LocalName;
+                if (ln == "rPh") {
+                    r.Skip();
+                    continue;
+                }
+                if (ln == "t") {
+                    sb.Append(r.ReadElementContentAsString());
+                    continue;
+                }
+            }
+            if (!r.Read()) break;
+        }
+        r.Read();
+    }
+
+    private static string GetXlPart(string target) {
+        string p = target.StartsWith("/", StringComparison.Ordinal) ? target.TrimStart('/') : ("xl/" + target);
+        var parts = p.Split('/');
+        var outList = new List<string>(parts.Length);
+        for (int i = 0; i < parts.Length; i++) {
+            string seg = parts[i];
+            if (seg.Length == 0 || seg == ".") continue;
+            if (seg == "..") {
+                if (outList.Count > 0 && outList[outList.Count - 1] != "..") outList.RemoveAt(outList.Count - 1);
+                else outList.Add("..");
+                continue;
+            }
+            outList.Add(seg);
+        }
+        return outList.Count == 0 ? "." : string.Join("/", outList.ToArray());
+    }
+
+    private static List<string> ReadSharedStrings(ZipArchive zip, string displayPath) {
+        var list = new List<string>();
+        var entry = zip.GetEntry("xl/sharedStrings.xml");
+        if (entry == null) return list;
+        var sb = new StringBuilder();
+        using (var st = entry.Open())
+        using (var r = XmlReader.Create(st, CreateXmlSettings())) {
+            try {
+                while (r.Read()) {
+                    if (r.NodeType == XmlNodeType.Element && r.LocalName == "si") {
+                        sb.Length = 0;
+                        ReadXlTextInto(r, sb);
+                        list.Add(XlUnesc(sb.ToString()));
+                        // ReadXlTextInto advanced past </si>; check if current node is already next <si>
+                        while (r.NodeType == XmlNodeType.Element && r.LocalName == "si") {
+                            sb.Length = 0;
+                            ReadXlTextInto(r, sb);
+                            list.Add(XlUnesc(sb.ToString()));
+                        }
+                    }
+                }
+            } catch (XmlException ex) {
+                throw new InvalidOperationException("Excel ファイルの XML が正しくありません: " + displayPath + "（xl/sharedStrings.xml / " + ex.Message + "）");
+            }
+        }
+        return list;
+    }
+
+    private static List<object> ReadSheetRows(ZipArchiveEntry entry, string partName, string displayPath, List<string> shared, List<string> problems) {
+        var rows = new List<object>();
+        var colAt = new Dictionary<string, int>(StringComparer.Ordinal);
+        var cells = new Dictionary<int, string>();
+        var isb = new StringBuilder();
+        using (var st = entry.Open())
+        using (var r = XmlReader.Create(st, CreateXmlSettings())) {
+            try {
+                int lastRow = 0;
+                bool inSheetData = false;
+                int sheetDataDepth = -1;
+                while (r.Read()) {
+                    if (r.NodeType == XmlNodeType.EndElement && inSheetData && r.Depth == sheetDataDepth && r.LocalName == "sheetData") {
+                        inSheetData = false;
+                        continue;
+                    }
+                    if (r.NodeType != XmlNodeType.Element) continue;
+                    if (!inSheetData) {
+                        if (r.LocalName == "sheetData" && !r.IsEmptyElement) {
+                            inSheetData = true;
+                            sheetDataDepth = r.Depth;
+                        }
+                        continue;
+                    }
+                    if (r.LocalName != "row") continue;
+                    string rAttr = r.GetAttribute("r");
+                    int rnum;
+                    if (!string.IsNullOrEmpty(rAttr) && int.TryParse(rAttr, NumberStyles.None, CultureInfo.InvariantCulture, out rnum)) {
+                        // ok
+                    } else {
+                        rnum = lastRow + 1;
+                    }
+                    lastRow = rnum;
+                    if (r.IsEmptyElement) {
+                        rows.Add(new object[] { rnum, new string[0] });
+                        continue;
+                    }
+                    int rowDepth = r.Depth;
+                    cells.Clear();
+                    int nextc = 0;
+                    int maxc = -1;
+                    if (!r.Read()) break;
+                    while (!(r.NodeType == XmlNodeType.EndElement && r.Depth == rowDepth)) {
+                        if (r.NodeType == XmlNodeType.Element && r.LocalName == "c") {
+                            string cellRef = r.GetAttribute("r") ?? "";
+                            string t = r.GetAttribute("t") ?? "";
+                            int ci;
+                            if (cellRef.Length > 0) {
+                                int cut = cellRef.Length;
+                                while (cut > 0 && cellRef[cut - 1] >= '0' && cellRef[cut - 1] <= '9') cut--;
+                                string letters = cut == cellRef.Length ? cellRef : cellRef.Substring(0, cut);
+                                if (!colAt.TryGetValue(letters, out ci)) {
+                                    ci = ColIndex(letters);
+                                    colAt[letters] = ci;
+                                }
+                            } else {
+                                ci = nextc;
+                            }
+                            if (ci < 0) ci = nextc;
+                            nextc = ci + 1;
+                            if (cellRef.Length == 0) cellRef = ColLetter(ci + 1) + rnum.ToString(CultureInfo.InvariantCulture);
+
+                            string val = "";
+                            if (!r.IsEmptyElement) {
+                                int cDepth = r.Depth;
+                                bool hasv = false, hasf = false;
+                                string v = "";
+                                bool gotInline = false;
+                                if (r.Read()) {
+                                    while (!(r.NodeType == XmlNodeType.EndElement && r.Depth == cDepth)) {
+                                        if (r.NodeType == XmlNodeType.Element) {
+                                            string ln = r.LocalName;
+                                            if (t == "inlineStr" && ln == "is") {
+                                                isb.Length = 0;
+                                                ReadXlTextInto(r, isb);
+                                                gotInline = true;
+                                                continue;
+                                            } else if (ln == "v") {
+                                                hasv = true;
+                                                v = r.ReadElementContentAsString();
+                                                continue;
+                                            } else if (ln == "f") {
+                                                hasf = true;
+                                                r.Skip();
+                                                continue;
+                                            } else {
+                                                r.Skip();
+                                                continue;
+                                            }
+                                        }
+                                        if (!r.Read()) break;
+                                    }
+                                }
+                                if (t == "inlineStr") {
+                                    val = gotInline ? XlUnesc(isb.ToString()) : "";
+                                } else {
+                                    if (hasf && !hasv && problems != null) {
+                                        problems.Add("セル " + cellRef + " の数式に計算結果がありません（Excel で開いて保存し直してください）");
+                                    }
+                                    if (t == "s") {
+                                        int idx;
+                                        if (int.TryParse(v.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) && idx >= 0 && idx < shared.Count) {
+                                            val = shared[idx];
+                                        } else {
+                                            if (problems != null) problems.Add("セル " + cellRef + " の共有文字列の参照（" + v.Trim() + "）が正しくありません");
+                                            val = "";
+                                        }
+                                    } else if (t == "b") {
+                                        val = v.Trim() == "1" ? "TRUE" : "FALSE";
+                                    } else if (t == "e") {
+                                        if (problems != null) problems.Add("セル " + cellRef + " がエラー値（" + v.Trim() + "）です");
+                                        val = v;
+                                    } else if (t == "str") {
+                                        val = XlUnesc(v);
+                                    } else {
+                                        val = v;
+                                    }
+                                }
+                            }
+                            cells[ci] = val;
+                            if (ci > maxc) maxc = ci;
+                        }
+                        if (!r.Read()) break;
+                    }
+                    var arr = new string[maxc + 1];
+                    for (int k = 0; k <= maxc; k++) {
+                        string cv;
+                        arr[k] = cells.TryGetValue(k, out cv) ? cv : "";
+                    }
+                    rows.Add(new object[] { rnum, arr });
+                }
+            } catch (XmlException ex) {
+                throw new InvalidOperationException("Excel ファイルの XML が正しくありません: " + displayPath + "（" + partName + " / " + ex.Message + "）");
+            }
+        }
+        return rows;
+    }
+
+    public static List<object> ReadXlsx(string fullPath, string displayPath, string[] skipNormNames, string[] onlyNormNames) {
+        FileStream fs = null;
+        ZipArchive zip = null;
+        try {
+            fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            zip = new ZipArchive(fs, ZipArchiveMode.Read);
+        } catch (Exception) {
+            if (fs != null) fs.Dispose();
+            throw new InvalidOperationException("Excel ファイルを開けません（.xlsx 形式で保存してください）: " + displayPath);
+        }
+        try {
+            var wbEntry = zip.GetEntry("xl/workbook.xml");
+            var relsEntry = zip.GetEntry("xl/_rels/workbook.xml.rels");
+            if (wbEntry == null || relsEntry == null) {
+                throw new InvalidOperationException("Excel ファイルの形式が正しくありません: " + displayPath);
+            }
+            var relmap = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var st = relsEntry.Open())
+            using (var r = XmlReader.Create(st, CreateXmlSettings())) {
+                try {
+                    while (r.Read()) {
+                        if (r.NodeType == XmlNodeType.Element && r.LocalName == "Relationship") {
+                            string id = r.GetAttribute("Id");
+                            string target = r.GetAttribute("Target");
+                            if (!string.IsNullOrEmpty(id)) relmap[id] = target ?? "";
+                        }
+                    }
+                } catch (XmlException ex) {
+                    throw new InvalidOperationException("Excel ファイルの XML が正しくありません: " + displayPath + "（xl/_rels/workbook.xml.rels / " + ex.Message + "）");
+                }
+            }
+            var sheetDefs = new List<string[]>();
+            using (var st = wbEntry.Open())
+            using (var r = XmlReader.Create(st, CreateXmlSettings())) {
+                try {
+                    while (r.Read()) {
+                        if (r.NodeType == XmlNodeType.Element && r.LocalName == "sheet") {
+                            string name = r.GetAttribute("name") ?? "";
+                            string rid = "";
+                            if (r.MoveToFirstAttribute()) {
+                                do {
+                                    if (r.LocalName == "id" && !string.IsNullOrEmpty(r.NamespaceURI)) {
+                                        rid = r.Value;
+                                        break;
+                                    }
+                                } while (r.MoveToNextAttribute());
+                                r.MoveToElement();
+                            }
+                            string target;
+                            if (!string.IsNullOrEmpty(rid) && relmap.TryGetValue(rid, out target) && !string.IsNullOrEmpty(target)) {
+                                sheetDefs.Add(new string[] { name, GetXlPart(target) });
+                            }
+                        }
+                    }
+                } catch (XmlException ex) {
+                    throw new InvalidOperationException("Excel ファイルの XML が正しくありません: " + displayPath + "（xl/workbook.xml / " + ex.Message + "）");
+                }
+            }
+            HashSet<string> skipSet = null;
+            if (skipNormNames != null && skipNormNames.Length > 0) {
+                skipSet = new HashSet<string>(skipNormNames, StringComparer.Ordinal);
+            }
+            HashSet<string> onlySet = null;
+            if (onlyNormNames != null && onlyNormNames.Length > 0) {
+                onlySet = new HashSet<string>(onlyNormNames, StringComparer.Ordinal);
+            }
+            List<string> shared = null;
+            var result = new List<object>();
+            for (int i = 0; i < sheetDefs.Count; i++) {
+                string name = sheetDefs[i][0];
+                string part = sheetDefs[i][1];
+                string norm = NormalizeKey(name);
+                if (onlySet != null && !onlySet.Contains(norm)) continue;
+                if (skipSet != null && skipSet.Contains(norm)) continue;
+                if (shared == null) shared = ReadSharedStrings(zip, displayPath);
+                var entry = zip.GetEntry(part);
+                var problems = new List<string>();
+                List<object> rows;
+                if (entry != null) {
+                    rows = ReadSheetRows(entry, part, displayPath, shared, problems);
+                } else {
+                    rows = new List<object>();
+                    problems.Add("シートの XML（" + part + "）がありません");
+                }
+                result.Add(new object[] { name, rows, problems });
+            }
+            return result;
+        } finally {
+            zip.Dispose();
+            fs.Dispose();
+        }
+    }
+}
+'@
+
+function Initialize-Fast {
+    Add-Type -AssemblyName System.IO.Compression
+    if ('ScrnToolFast' -as [type]) { return }
+    $options = @{ TypeDefinition = $script:FastSource }
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $options.ReferencedAssemblies = @('System.Core', 'System.Xml', 'System.IO.Compression') }
+    $tmp = $null
+    try {
+        if ($env:LOCALAPPDATA) {
+            $dir = [System.IO.Path]::Combine($env:LOCALAPPDATA, 'JMeterScrnTool', 'cache')
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $hash = $sha.ComputeHash($script:Utf8NoBom.GetBytes($script:FastSource)) } finally { $sha.Dispose() }
+            $runtime = 'ScrnToolFast_' + [Environment]::Version + '_'
+            $dll = [System.IO.Path]::Combine($dir, $runtime + [BitConverter]::ToString($hash, 0, 8).Replace('-', '') + '.dll')
+            if (-not [System.IO.File]::Exists($dll)) {
+                [void][System.IO.Directory]::CreateDirectory($dir)
+                $tmp = [System.IO.Path]::Combine($dir, 'tmp_' + [Guid]::NewGuid().ToString('N') + '.dll')
+                Add-Type @options -OutputAssembly $tmp -OutputType Library
+                try { [System.IO.File]::Move($tmp, $dll) } catch { if (-not [System.IO.File]::Exists($dll)) { throw } }
+                foreach ($old in [System.IO.Directory]::GetFiles($dir, $runtime + '*.dll')) {
+                    if ($old -ne $dll) { try { [System.IO.File]::Delete($old) } catch { } }
+                }
+            }
+            [void][System.Reflection.Assembly]::LoadFrom($dll)
+        }
+    } catch {
+        # 下でメモリ内にコンパイルする
+    } finally {
+        if ($tmp -and [System.IO.File]::Exists($tmp)) { try { [System.IO.File]::Delete($tmp) } catch { } }
+    }
+    if (-not ('ScrnToolFast' -as [type])) { Add-Type @options }
+}
+
+function Initialize-Spec {
+    if ($script:SpecReady) { return }
+    Initialize-Fast
+    $script:Spec = $script:SpecJson | ConvertFrom-Json
+    $script:Tool = $script:Spec.tool
+    $script:Xl = $script:Spec.xlsx
+    $script:Tpl = $script:Spec.template
+    $script:U = $script:Xl.units
+    $script:UUpper = [int]$script:U.upper; $script:UDigit = [int]$script:U.digit; $script:ULower = [int]$script:U.lower
+    $script:UPunct = [int]$script:U.punct; $script:ULatin = [int]$script:U.latin; $script:UHankaku = [int]$script:U.hankaku
+    $script:UKana = [int]$script:U.kana; $script:UWide = [int]$script:U.wide
+    [ScrnToolFast]::InitUnits($script:UUpper, $script:UDigit, $script:ULower, $script:UPunct, $script:ULatin, $script:UHankaku, $script:UKana, $script:UWide)
+    $script:XfIndex = @{}
+    $script:XfFont = @{}
+    $xfi = 0
+    foreach ($x in $script:Spec.styles.xfs) { $script:XfIndex[[string]$x[0]] = $xfi; $script:XfFont[[string]$x[0]] = [int]$x[1]; $xfi++ }
+    $fn = [string]$script:Xl.font_name
+    $fList = @($script:Spec.styles.fonts)
+    $script:RPrNormal = New-Object string[] $fList.Count
+    $script:RPrBold = New-Object string[] $fList.Count
+    for ($fi = 0; $fi -lt $fList.Count; $fi++) {
+        $f = $fList[$fi]
+        $baseB = [bool](Get-Prop $f 'b' $false)
+        $tail = '<sz val="' + [string]$f.sz + '"/><color rgb="' + $f.color + '"/><rFont val="' + $fn + '"/><family val="3"/><charset val="128"/></rPr>'
+        $script:RPrNormal[$fi] = '<rPr>' + $(if ($baseB) { '<b/>' } else { '' }) + $tail
+        $script:RPrBold[$fi] = '<rPr><b/>' + $tail
+    }
+    $script:N = $script:Spec.names
+    $script:CM = $script:Spec.comments
+    $script:SC = $script:Spec.scripts
+    $script:Wup = $script:Spec.warmup
+    $script:SpecReady = $true
+}
+
 $script:NsMain = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 $script:NsRel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 $script:Ord = [System.StringComparison]::Ordinal
@@ -2713,15 +6271,12 @@ function Get-Prop($obj, [string]$name, $default) {
     if (Has-Prop $obj $name) { return $obj.PSObject.Properties[$name].Value }
     return $default
 }
-$script:BadXml = New-Object System.Text.RegularExpressions.Regex '[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]'
 # 改行コードを LF にそろえる（CRLF・CR → LF）
 function NormNl([string]$s) { return $s.Replace("`r`n", "`n").Replace("`r", "`n") }
 # 改行をそろえ、XML 1.0 に書けない制御文字を取り除く
-function Clean([string]$s) { return $script:BadXml.Replace($s.Replace("`r`n", "`n").Replace("`r", "`n"), '') }
+function Clean([string]$s) { return [ScrnToolFast]::Clean($s) }
 # XML の属性値・テキストに書けるようにエスケープする（& < > " '）
-function XEsc([string]$s) {
-    return [System.Security.SecurityElement]::Escape($script:BadXml.Replace($s.Replace("`r`n", "`n").Replace("`r", "`n"), ''))
-}
+function XEsc([string]$s) { return [ScrnToolFast]::XEsc($s) }
 # ひな形の @@キー@@ を値に置き換える（キーの昇順。sh 版と同じ順）
 function Fill([string]$t, $values) {
     $s = $t
@@ -2731,47 +6286,13 @@ function Fill([string]$t, $values) {
     return $s
 }
 # 見出し・設定値の比較用に正規化する（NFKC で全角 / 半角をそろえ、空白を除いて小文字にする）
-function NormalizeKey([string]$s) {
-    $n = $s.Normalize([System.Text.NormalizationForm]::FormKC)
-    return ([regex]::Replace($n, '\s+', '')).ToLowerInvariant()
-}
+function NormalizeKey([string]$s) { return [ScrnToolFast]::NormalizeKey($s) }
 # Java の String.hashCode() と同じ値（JMeter が検証文字列のプロパティ名に使う）
-function JavaHash([string]$s) {
-    [long]$h = 0
-    foreach ($ch in $s.ToCharArray()) { $h = (31 * $h + [int]$ch) % 4294967296 }
-    if ($h -ge 2147483648) { $h -= 4294967296 }
-    return $h
-}
-# 文字の幅の表（文字コード → 全角の幅との差。表に無い文字は全角の幅）。1 文字ずつ種類を判定するより速い
-$script:UDiff = [int[]]::new(65536)
-for ($c = 0; $c -lt 0x1100; $c++) { $script:UDiff[$c] = $script:ULatin - $script:UWide }
-for ($c = 0; $c -lt 0x80; $c++) { $script:UDiff[$c] = $script:UPunct - $script:UWide }
-for ($c = 0x41; $c -le 0x5A; $c++) { $script:UDiff[$c] = $script:UUpper - $script:UWide }
-for ($c = 0x61; $c -le 0x7A; $c++) { $script:UDiff[$c] = $script:ULower - $script:UWide }
-for ($c = 0x30; $c -le 0x39; $c++) { $script:UDiff[$c] = $script:UDigit - $script:UWide }
-for ($c = 0xFF61; $c -le 0xFF9F; $c++) { $script:UDiff[$c] = $script:UHankaku - $script:UWide }
-for ($c = 0x3040; $c -le 0x30FF; $c++) { $script:UDiff[$c] = $script:UKana - $script:UWide }
-$script:SurPair = New-Object System.Text.RegularExpressions.Regex '[\uD800-\uDBFF][\s\S]'
+function JavaHash([string]$s) { return [ScrnToolFast]::JavaHash($s) }
 # 文字列の幅（Excel の列幅の 1/20 単位。サロゲートペアは全角 1 文字として数える）
-function TextUnits([string]$s) {
-    $s = $script:SurPair.Replace($s, '漢')
-    $diff = $script:UDiff
-    $u = $s.Length * $script:UWide
-    foreach ($ch in $s.ToCharArray()) { $u += $diff[$ch] }
-    return $u
-}
+function TextUnits([string]$s) { return [ScrnToolFast]::TextUnits($s) }
 # 列幅 $width のセルで折り返したときの行数（行の高さの計算に使う。5% の余裕を見込む）
-function WrapLines([string]$text, [int]$width) {
-    $usable = [long]([Math]::Max($script:UDigit, $width * 20 - 30)) * 100
-    [long]$n = 0
-    foreach ($line in (NormNl $text).Split([char]10)) {
-        [long]$u = [long](TextUnits $line) * 105
-        $k = [long][Math]::Floor(($u + $usable - 1) / $usable)
-        if ($k -lt 1) { $k = 1 }
-        $n += $k
-    }
-    return [int]$n
-}
+function WrapLines([string]$text, [int]$width) { return [ScrnToolFast]::WrapLines($text, $width) }
 # 行数 → 行の高さ（0.1 ポイント単位。上限 max_h10）
 function RowH10([int]$lines, $pad = $null) {
     if ($null -eq $pad) { $pad = [int]$script:Xl.pad_h10 }
@@ -2830,13 +6351,12 @@ function Write-BytesFile([string]$path, [byte[]]$data) {
 }
 # 文字列 → UTF-8 のバイト列（$bom = $true は BOM 付き）
 function Get-TextBytes([string]$text, [bool]$bom = $false) {
-    $enc = New-Object System.Text.UTF8Encoding($false)
-    $body = $enc.GetBytes($text)
+    $body = $script:Utf8NoBom.GetBytes($text)
     if ($bom) {
-        $ms = New-Object System.IO.MemoryStream
-        $ms.Write([byte[]](0xEF, 0xBB, 0xBF), 0, 3)
-        $ms.Write($body, 0, $body.Length)
-        $body = $ms.ToArray()
+        $out = New-Object byte[] ($body.Length + 3)
+        $out[0] = 0xEF; $out[1] = 0xBB; $out[2] = 0xBF
+        [System.Buffer]::BlockCopy($body, 0, $out, 3, $body.Length)
+        return , $out
     }
     return , $body
 }
@@ -2927,97 +6447,10 @@ function To-Csv($rows) {
 }
 
 # ----------------------------------------------------------------------------- xlsx reader
-function Get-Children($node, [string]$name) {
-    $list = [System.Collections.Generic.List[object]]::new()
-    if ($null -eq $node) { return ,$list }
-    foreach ($c in $node.ChildNodes) {
-        if ($c.NodeType -eq [System.Xml.XmlNodeType]::Element -and $c.LocalName -ceq $name) { $list.Add($c) }
-    }
-    return ,$list
-}
-# Excel の文字列要素（si / is）の <t> を $sb に連結する（ふりがな rPh は除く）
-function Add-XlText($el, $sb) {
-    foreach ($c in $el.ChildNodes) {
-        if ($c.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
-        if ($c.LocalName -ceq 'rPh') { continue }
-        if ($c.LocalName -ceq 't') { [void]$sb.Append($c.InnerText) } else { Add-XlText $c $sb }
-    }
-}
-function Xl-Unescape([string]$s) {
-    # Excel の文字列の _xHHHH_（制御文字などのエスケープ。_x005F_ は _）を文字に戻す
-    if (-not $s.Contains('_x')) { return $s }
-    $s = [regex]::Replace($s, '_x([0-9A-Fa-f]{4})_', { param($m) [string][char][Convert]::ToInt32($m.Groups[1].Value, 16) })
-    # 対になっていないサロゲートは U+FFFD にする
-    $sb = New-Object System.Text.StringBuilder
-    for ($i = 0; $i -lt $s.Length; $i++) {
-        $ch = $s[$i]
-        if ([char]::IsHighSurrogate($ch) -and $i + 1 -lt $s.Length -and [char]::IsLowSurrogate($s[$i + 1])) { [void]$sb.Append($ch).Append($s[$i + 1]); $i++ }
-        elseif ([char]::IsSurrogate($ch)) { [void]$sb.Append([char]0xFFFD) }
-        else { [void]$sb.Append($ch) }
-    }
-    return $sb.ToString()
-}
-function Xl-Escape([string]$s) {
-    # 文字列の中の _xHHHH_ を Excel に文字として読ませるため、先頭の _ を _x005F_ にする
-    if (-not $s.Contains('_x')) { return $s }
-    return [regex]::Replace($s, '_x(?=[0-9A-Fa-f]{4}_)', '_x005F_x')
-}
-# Excel の文字列要素の文字列（_xHHHH_ を戻したもの）
-function Get-XlText($el) {
-    # ほとんどの文字列は <t> が 1 つだけ
-    $kids = $el.ChildNodes
-    if ($kids.Count -eq 1 -and $kids[0].LocalName -ceq 't') { return (Xl-Unescape $kids[0].InnerText) }
-    $sb = [System.Text.StringBuilder]::new()
-    Add-XlText $el $sb
-    return (Xl-Unescape $sb.ToString())
-}
+function Xl-Unescape([string]$s) { return [ScrnToolFast]::XlUnesc($s) }
+function Xl-Escape([string]$s) { return [ScrnToolFast]::XlEsc($s) }
 # セル番地（例: AB12）→ 列番号（0 始まり。列の文字が無ければ -1）
-function ColIndex([string]$ref) {
-    $n = 0
-    foreach ($ch in $ref.ToCharArray()) {
-        $c = [int]$ch
-        if ($c -ge 65 -and $c -le 90) { $n = $n * 26 + ($c - 64) }
-        elseif ($c -ge 97 -and $c -le 122) { $n = $n * 26 + ($c - 96) }
-        else { break }
-    }
-    return $n - 1
-}
-# ZIP 内の XML を読んでルート要素を返す（無ければ $null。DTD は読まない）
-function Load-ZipXml($zip, [string]$name, [string]$path = '') {
-    $entry = $zip.GetEntry($name)
-    if ($null -eq $entry) { return $null }
-    $stream = $entry.Open()
-    try {
-        $settings = New-Object System.Xml.XmlReaderSettings
-        $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
-        $settings.XmlResolver = $null
-        $reader = [System.Xml.XmlReader]::Create($stream, $settings)
-        $doc = New-Object System.Xml.XmlDocument
-        $doc.PreserveWhitespace = $true
-        try { $doc.Load($reader) } catch [System.Xml.XmlException] {
-            throw (New-ToolError ('Excel ファイルの XML が正しくありません: ' + $path + '（' + $name + ' / ' + $_.Exception.Message + '）'))
-        }
-        $reader.Close()
-        return ,$doc.DocumentElement
-    } finally {
-        $stream.Dispose()
-    }
-}
-function Get-XlPart([string]$target) {
-    # ブックのリレーションの Target（xl/ からの相対パス、または / から始まるパス）→ ZIP 内のパス
-    if ($target.StartsWith('/', $script:Ord)) { $p = $target.TrimStart('/') } else { $p = 'xl/' + $target }
-    $out = New-Object System.Collections.Generic.List[string]
-    foreach ($seg in $p.Split('/')) {
-        if ($seg -ceq '' -or $seg -ceq '.') { continue }
-        if ($seg -ceq '..') {
-            if ($out.Count -gt 0 -and $out[$out.Count - 1] -cne '..') { $out.RemoveAt($out.Count - 1) } else { $out.Add('..') }
-            continue
-        }
-        $out.Add($seg)
-    }
-    if ($out.Count -eq 0) { return '.' }
-    return ($out.ToArray() -join '/')
-}
+function ColIndex([string]$ref) { return [ScrnToolFast]::ColIndex($ref) }
 $script:XlsxProblems = @{}    # Read-Xlsx で読み取れなかったセル @{ "ファイルの絶対パス`nシート名" = 説明の一覧 }
 function Assert-XlsxSheet([string]$path, [string]$sheet) {
     # 使うシートに読み取れないセルがあればエラーにする（使わないシートの問題は無視する）
@@ -3031,142 +6464,41 @@ function Assert-XlsxSheet([string]$path, [string]$sheet) {
     for ($k = 0; $k -lt [Math]::Min(3, $problems.Count); $k++) { $shown.Add($problems[$k]) }
     throw (New-ToolError ('Excel の「' + $sheet + '」シートに読み取れないセルがあります: ' + ($shown.ToArray() -join '、') + $more + ' / ' + $path))
 }
-function Read-XlRows($root, $shared, $problems = $null) {
-    # $problems: 値を読み取れないセル（計算結果の無い数式・エラー値・不正な共有文字列の参照）の説明を追加するリスト
-    $rows = [System.Collections.Generic.List[object]]::new()
-    $colAt = @{}    # 列の文字 → 列番号
-    $digits = '0123456789'.ToCharArray()
-    foreach ($sd in (Get-Children $root 'sheetData')) {
-        $last = 0
-        foreach ($row in (Get-Children $sd 'row')) {
-            $r = $row.GetAttribute('r')
-            if ([regex]::IsMatch($r, '^[0-9]+$')) { $rnum = [int]$r } else { $rnum = $last + 1 }
-            $last = $rnum
-            $cells = @{}
-            $nextc = 0
-            $maxc = -1
-            foreach ($c in (Get-Children $row 'c')) {
-                $ref = $c.GetAttribute('r')
-                if ($ref) {
-                    $letters = $ref.TrimEnd($digits)
-                    $ci = $colAt[$letters]
-                    if ($null -eq $ci) { $ci = ColIndex $letters; $colAt[$letters] = $ci }
-                } else { $ci = $nextc }
-                if ($ci -lt 0) { $ci = $nextc }
-                $nextc = $ci + 1
-                $t = $c.GetAttribute('t')
-                $val = ''
-                if (-not $ref) { $ref = (ColLetter ($ci + 1)) + [string]$rnum }
-                if ($t -ceq 'inlineStr') {
-                    foreach ($x in (Get-Children $c 'is')) { $val = Get-XlText $x }
-                } elseif ($c.HasChildNodes) {    # 書式だけのセル（子要素なし）は空欄
-                    $v = ''
-                    $hasv = $false
-                    $hasf = $false
-                    foreach ($x in $c.ChildNodes) {
-                        if ($x.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
-                        if ($x.LocalName -ceq 'v') { $v = $x.InnerText; $hasv = $true } elseif ($x.LocalName -ceq 'f') { $hasf = $true }
-                    }
-                    if ($hasf -and -not $hasv -and $null -ne $problems) {
-                        $problems.Add('セル ' + $ref + ' の数式に計算結果がありません（Excel で開いて保存し直してください）')
-                    }
-                    if ($t -ceq 's') {
-                        $idx = 0
-                        if ([int]::TryParse($v.Trim(), [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) { $val = $shared[$idx] }
-                        else {
-                            if ($null -ne $problems) { $problems.Add('セル ' + $ref + ' の共有文字列の参照（' + $v.Trim() + '）が正しくありません') }
-                            $val = ''
-                        }
-                    } elseif ($t -ceq 'b') {
-                        if ($v.Trim() -ceq '1') { $val = 'TRUE' } else { $val = 'FALSE' }
-                    } elseif ($t -ceq 'e') {
-                        if ($null -ne $problems) { $problems.Add('セル ' + $ref + ' がエラー値（' + $v.Trim() + '）です') }
-                        $val = $v
-                    } elseif ($t -ceq 'str') {
-                        $val = Xl-Unescape $v
-                    } else {
-                        $val = $v
-                    }
-                }
-                $cells[$ci] = $val
-                if ($ci -gt $maxc) { $maxc = $ci }
-            }
-            $arr = New-Object string[] ($maxc + 1)
-            for ($k = 0; $k -le $maxc; $k++) { if ($cells.ContainsKey($k)) { $arr[$k] = [string]$cells[$k] } else { $arr[$k] = '' } }
-            $rows.Add(@($rnum, $arr))
-        }
-    }
-    return ,$rows
-}
-# xlsx（ZIP + XML）を読み、@(シート名, 行の一覧) の一覧を返す。読めないセルは $script:XlsxProblems に記録する
-function Read-Xlsx([string]$path) {
+# xlsx（ZIP + XML）をストリーミングで読み、@(シート名, 行の一覧) の一覧を返す。読めないセルは $script:XlsxProblems に記録する
+function Read-Xlsx([string]$path, [string[]]$skipSheets = $null, [string[]]$onlySheets = $null) {
     $full = FullPath $path
-    $fs = $null
-    $zip = $null
+    $skipNorm = $null
+    if ($null -ne $skipSheets -and $skipSheets.Length -gt 0) {
+        $skipNorm = New-Object string[] $skipSheets.Length
+        for ($i = 0; $i -lt $skipSheets.Length; $i++) { $skipNorm[$i] = NormalizeKey $skipSheets[$i] }
+    }
+    $onlyNorm = $null
+    if ($null -ne $onlySheets -and $onlySheets.Length -gt 0) {
+        $onlyNorm = New-Object string[] $onlySheets.Length
+        for ($i = 0; $i -lt $onlySheets.Length; $i++) { $onlyNorm[$i] = NormalizeKey $onlySheets[$i] }
+    }
     try {
-        $fs = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read)
+        $rawSheets = [ScrnToolFast]::ReadXlsx($full, $path, $skipNorm, $onlyNorm)
     } catch {
-        if ($null -ne $fs) { $fs.Dispose() }
-        throw (New-ToolError ('Excel ファイルを開けません（.xlsx 形式で保存してください）: ' + $path))
-    }
-    try {
-        $shared = New-Object System.Collections.Generic.List[string]
-        $sst = Load-ZipXml $zip 'xl/sharedStrings.xml' $path
-        foreach ($si in (Get-Children $sst 'si')) { $shared.Add((Get-XlText $si)) }
-        $wb = Load-ZipXml $zip 'xl/workbook.xml' $path
-        $rels = Load-ZipXml $zip 'xl/_rels/workbook.xml.rels' $path
-        if ($null -eq $wb -or $null -eq $rels) { throw (New-ToolError ('Excel ファイルの形式が正しくありません: ' + $path)) }
-        $relmap = New-Object 'System.Collections.Generic.Dictionary[string,string]'
-        foreach ($r in (Get-Children $rels 'Relationship')) { $relmap[$r.GetAttribute('Id')] = $r.GetAttribute('Target') }
-        $sheets = New-Object System.Collections.Generic.List[object]
-        foreach ($sheetsEl in (Get-Children $wb 'sheets')) {
-            foreach ($el in (Get-Children $sheetsEl 'sheet')) {
-                $rid = ''
-                foreach ($a in $el.Attributes) { if ($a.LocalName -ceq 'id' -and $a.NamespaceURI) { $rid = $a.Value } }
-                $target = ''
-                if ($relmap.ContainsKey($rid)) { $target = $relmap[$rid] }
-                if (-not $target) { continue }
-                $part = Get-XlPart $target
-                $root = Load-ZipXml $zip $part $path
-                $problems = New-Object System.Collections.Generic.List[string]
-                if ($null -ne $root) { $rows = Read-XlRows $root $shared $problems }
-                else { $rows = New-Object System.Collections.Generic.List[object]; $problems.Add('シートの XML（' + $part + '）がありません') }
-                $sheets.Add(@($el.GetAttribute('name'), $rows))
-                $script:XlsxProblems[$full + "`n" + $el.GetAttribute('name')] = $problems
-            }
+        if ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException -is [System.InvalidOperationException]) {
+            throw (New-ToolError $_.Exception.InnerException.Message)
         }
-        return ,$sheets
-    } finally {
-        $zip.Dispose()
-        $fs.Dispose()
+        throw
     }
+    $sheets = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $rawSheets) {
+        $sname = [string]$entry[0]
+        $sheets.Add(@($sname, $entry[1]))
+        $script:XlsxProblems[$full + "`n" + $sname] = $entry[2]
+    }
+    return ,$sheets
 }
 
 # ----------------------------------------------------------------------------- xlsx writer（Meiryo UI・モノトーン）
-$script:XfIndex = @{}
-$script:XfFont = @{}
-$xfi = 0
-foreach ($x in $script:Spec.styles.xfs) { $script:XfIndex[[string]$x[0]] = $xfi; $script:XfFont[[string]$x[0]] = [int]$x[1]; $xfi++ }
 # 列番号（1 始まり）→ 列の文字（1 → A、27 → AA）
-function ColLetter([int]$c) {
-    $s = ''
-    while ($c -gt 0) {
-        $rem = ($c - 1) % 26
-        $c = [int][Math]::Floor(($c - 1) / 26)
-        $s = [string][char](65 + $rem) + $s
-    }
-    return $s
-}
+function ColLetter([int]$c) { return [ScrnToolFast]::ColLetter($c) }
 # 行・列（1 始まり）→ セル番地（例: B3）
-function CRef([int]$r, [int]$c) { return (ColLetter $c) + [string]$r }
-# 行の高さ（0.1 ポイント単位の整数）→ XML に書く文字列（例: 144 → 14.4）
-function FmtH10([int]$h) {
-    $a = [int][Math]::Floor($h / 10)
-    $b = $h % 10
-    if ($b -eq 0) { return [string]$a }
-    return [string]$a + '.' + [string]$b
-}
+function CRef([int]$r, [int]$c) { return ([ScrnToolFast]::ColLetter($c) + [string]$r) }
 # セルの値（文字列、または @(文字列, 太字か) の並び）→ 書式なしの文字列
 function PlainOf($v) {
     if ($null -eq $v) { return '' }
@@ -3202,151 +6534,15 @@ function Put-Block($sh, [int]$r, [int]$c1, [int]$c2, $value, [string]$style) {
     for ($c = $c1 + 1; $c -le $c2; $c++) { Put-Cell $sh $r $c $null $style }
     if ($c2 -gt $c1) { $sh.Merges.Add(@($r, $c1, $r, $c2)) }
 }
-# 共有文字列の <t> 要素（前後に空白・改行がある場合は xml:space="preserve" を付ける）
-function T-Xml([string]$s, [bool]$force = $false) {
-    $s = Clean $s
-    $sp = ''
-    if ($force -or ($s.Length -gt 0 -and (" `t`n".IndexOf($s[0]) -ge 0 -or " `t`n".IndexOf($s[$s.Length - 1]) -ge 0))) { $sp = ' xml:space="preserve"' }
-    return '<t' + $sp + '>' + (XEsc (Xl-Escape $s)) + '</t>'
-}
-# 部分的に太字にする文字列（リッチテキスト）の書式 <rPr>
-function RPr-Xml([int]$fontIdx, [bool]$bold) {
-    $f = $script:Spec.styles.fonts[$fontIdx]
-    $b = $bold -or [bool](Get-Prop $f 'b' $false)
-    $bx = ''
-    if ($b) { $bx = '<b/>' }
-    return '<rPr>' + $bx + '<sz val="' + [string]$f.sz + '"/><color rgb="' + $f.color + '"/><rFont val="' + $script:Xl.font_name + '"/><family val="3"/><charset val="128"/></rPr>'
-}
-# ウィンドウ枠の固定（先頭の fr 行・fc 列）の <pane> と選択セル
-function Pane-Xml([int]$fr, [int]$fc) {
-    if ($fr -eq 0 -and $fc -eq 0) { return '' }
-    $tl = CRef ($fr + 1) ($fc + 1)
-    if ($fr -gt 0 -and $fc -gt 0) {
-        return '<pane xSplit="' + $fc + '" ySplit="' + $fr + '" topLeftCell="' + $tl + '" activePane="bottomRight" state="frozen"/>' +
-            '<selection pane="topRight"/><selection pane="bottomLeft"/>' +
-            '<selection pane="bottomRight" activeCell="' + $tl + '" sqref="' + $tl + '"/>'
-    }
-    if ($fr -gt 0) {
-        return '<pane ySplit="' + $fr + '" topLeftCell="' + $tl + '" activePane="bottomLeft" state="frozen"/>' +
-            '<selection pane="bottomLeft" activeCell="' + $tl + '" sqref="' + $tl + '"/>'
-    }
-    return '<pane xSplit="' + $fc + '" topLeftCell="' + $tl + '" activePane="topRight" state="frozen"/>' +
-        '<selection pane="topRight" activeCell="' + $tl + '" sqref="' + $tl + '"/>'
-}
 # シートの XML（列幅・行・結合・入力規則・シート内リンク・印刷設定）を作る
 function Sheet-Xml($sh, $sst) {
-    $rowsSet = New-Object 'System.Collections.Generic.SortedSet[int]'
-    $maxr = 1
-    $maxc = 1
-    foreach ($key in $sh.Cells.Keys) {
-        $r = [int][Math]::Floor($key / 20000)
-        $c = [int]($key % 20000)
-        [void]$rowsSet.Add($r)
-        if ($r -gt $maxr) { $maxr = $r }
-        if ($c -gt $maxc) { $maxc = $c }
-    }
-    foreach ($r in $sh.H10.Keys) { [void]$rowsSet.Add($r) }
-    $letters = [string[]]::new($maxc + 1)    # 列番号 → 列の文字
-    for ($c = 1; $c -le $maxc; $c++) { $letters[$c] = ColLetter $c }
-    $o = New-Object System.Text.StringBuilder
-    [void]$o.Append("<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`n")
-    [void]$o.Append('<worksheet xmlns="' + $script:NsMain + '" xmlns:r="' + $script:NsRel + '">')
-    [void]$o.Append('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
-    [void]$o.Append('<dimension ref="A1:' + (CRef $maxr $maxc) + '"/>')
-    $sel = ''
-    if ($sh.Selected) { $sel = ' tabSelected="1"' }
-    [void]$o.Append('<sheetViews><sheetView showGridLines="0"' + $sel + ' workbookViewId="0">' + (Pane-Xml $sh.FreezeRows $sh.FreezeCols) + '</sheetView></sheetViews>')
-    [void]$o.Append('<sheetFormatPr defaultRowHeight="14.4"/>')
-    if ($sh.Widths.Count -gt 0) {
-        [void]$o.Append('<cols>')
-        foreach ($c in $sh.Widths.Keys) { [void]$o.Append('<col min="' + $c + '" max="' + $c + '" width="' + $sh.Widths[$c] + '" customWidth="1"/>') }
-        [void]$o.Append('</cols>')
-    }
-    [void]$o.Append('<sheetData>')
-    $byRow = @{}
-    foreach ($key in $sh.Cells.Keys) {
-        $r = [int][Math]::Floor($key / 20000)
-        if (-not $byRow.ContainsKey($r)) { $byRow[$r] = [System.Collections.Generic.List[long]]::new() }
-        $byRow[$r].Add($key)
-    }
-    foreach ($r in $rowsSet) {
-        $attrs = ' r="' + $r + '"'
-        if ($sh.H10.ContainsKey($r)) { $attrs += ' ht="' + (FmtH10 $sh.H10[$r]) + '" customHeight="1"' }
-        if (-not $byRow.ContainsKey($r)) { [void]$o.Append('<row' + $attrs + '/>'); continue }
-        [void]$o.Append('<row' + $attrs + '>')
-        foreach ($key in $byRow[$r]) {
-            $c = [int]($key % 20000)
-            $entry = $sh.Cells[$key]
-            $value = $entry[0]
-            $style = [string]$entry[1]
-            $s = $script:XfIndex[$style]
-            if ($null -eq $value -or (PlainOf $value) -ceq '') {
-                [void]$o.Append('<c r="' + $letters[$c] + $r + '" s="' + $s + '"/>')
-            } else {
-                $idx = Get-SstIndex $sst $value $script:XfFont[$style]
-                [void]$o.Append('<c r="' + $letters[$c] + $r + '" s="' + $s + '" t="s"><v>' + $idx + '</v></c>')
-            }
-        }
-        [void]$o.Append('</row>')
-    }
-    [void]$o.Append('</sheetData>')
-    if ($sh.Merges.Count -gt 0) {
-        [void]$o.Append('<mergeCells count="' + $sh.Merges.Count + '">')
-        foreach ($m in $sh.Merges) { [void]$o.Append('<mergeCell ref="' + (CRef $m[0] $m[1]) + ':' + (CRef $m[2] $m[3]) + '"/>') }
-        [void]$o.Append('</mergeCells>')
-    }
-    if ($sh.Validations.Count -gt 0) {
-        [void]$o.Append('<dataValidations count="' + $sh.Validations.Count + '">')
-        foreach ($v in $sh.Validations) {
-            [void]$o.Append('<dataValidation type="list" errorStyle="warning" allowBlank="1" showErrorMessage="1" sqref="' + $v[0] + '">' +
-                '<formula1>' + (XEsc ('"' + $v[1] + '"')) + '</formula1></dataValidation>')
-        }
-        [void]$o.Append('</dataValidations>')
-    }
-    if ($sh.Links.Count -gt 0) {
-        [void]$o.Append('<hyperlinks>')
-        foreach ($l in $sh.Links) {
-            [void]$o.Append('<hyperlink ref="' + $l[0] + '" location="' + (XEsc ("'" + ([string]$l[1]).Replace("'", "''") + "'!A1")) + '" display="' + (XEsc $l[1]) + '"/>')
-        }
-        [void]$o.Append('</hyperlinks>')
-    }
-    [void]$o.Append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
-    [void]$o.Append('<pageSetup paperSize="' + $sh.Paper + '" orientation="landscape" fitToWidth="' + $sh.FitWidth + '" fitToHeight="0"/>')
-    [void]$o.Append('<headerFooter><oddFooter>&amp;C&amp;P / &amp;N</oddFooter></headerFooter>')
-    [void]$o.Append('</worksheet>')
-    return $o.ToString()
+    return [ScrnToolFast]::BuildSheetXml(
+        $sh.Cells, $sh.H10, $sh.Widths, $sh.Merges, $sh.Validations, $sh.Links,
+        [int]$sh.FreezeRows, [int]$sh.FreezeCols, [bool]$sh.Selected, [int]$sh.Paper, [int]$sh.FitWidth,
+        $script:XfIndex, $script:XfFont, $sst)
 }
 # 共有文字列（sst）の入れ物を作る
-function New-Sst {
-    return @{
-        Map = New-Object 'System.Collections.Generic.Dictionary[string,int]'
-        Items = New-Object System.Collections.Generic.List[object]
-        Refs = 0
-    }
-}
-# 共有文字列の番号（同じ値・同じ書式は同じ番号）
-function Get-SstIndex($sst, $value, [int]$font) {
-    $sst.Refs++
-    if ($value -is [string]) {
-        $key = 'S' + [char]1 + $value
-    } else {
-        $sb = New-Object System.Text.StringBuilder
-        [void]$sb.Append('R' + [char]1 + [string]$font + [char]1)
-        $first = $true
-        foreach ($run in $value) {
-            if (-not $first) { [void]$sb.Append([char]2) }
-            if ($run[1]) { [void]$sb.Append('1') } else { [void]$sb.Append('0') }
-            [void]$sb.Append([string]$run[0])
-            $first = $false
-        }
-        $key = $sb.ToString()
-    }
-    if ($sst.Map.ContainsKey($key)) { return $sst.Map[$key] }
-    $i = $sst.Items.Count
-    $sst.Map[$key] = $i
-    $sst.Items.Add(@($value, $font))
-    return $i
-}
+function New-Sst { return (New-Object ScrnSst) }
 # styles.xml（SPEC styles のフォント・塗り・罫線・セルの書式）を作る
 function Styles-Xml {
     $st = $script:Spec.styles
@@ -3413,20 +6609,7 @@ function Save-Book($sheets, [string]$path, [string]$title) {
     $sst = New-Sst
     $sheetParts = New-Object System.Collections.Generic.List[string]
     foreach ($sh in $sheets) { $sheetParts.Add((Sheet-Xml $sh $sst)) }
-    $o = New-Object System.Text.StringBuilder
-    [void]$o.Append("<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?>`n<sst xmlns=`"" + $script:NsMain + "`" count=`"" + $sst.Refs + "`" uniqueCount=`"" + $sst.Items.Count + "`">")
-    foreach ($item in $sst.Items) {
-        $value = $item[0]
-        if ($value -is [string]) {
-            [void]$o.Append('<si>' + (T-Xml $value) + '</si>')
-        } else {
-            [void]$o.Append('<si>')
-            foreach ($run in $value) { [void]$o.Append('<r>' + (RPr-Xml $item[1] ([bool]$run[1])) + (T-Xml ([string]$run[0]) $true) + '</r>') }
-            [void]$o.Append('</si>')
-        }
-    }
-    [void]$o.Append('</sst>')
-    $sstXml = $o.ToString()
+    $sstXml = $sst.BuildXml($script:RPrNormal, $script:RPrBold)
     $active = 0
     $n = 0
     foreach ($sh in $sheets) { if ($sh.Selected) { $active = $n }; $n++ }
@@ -3494,7 +6677,7 @@ function Save-Book($sheets, [string]$path, [string]$title) {
     try {
         $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
         try {
-            $enc = New-Object System.Text.UTF8Encoding($false)
+            $enc = $script:Utf8NoBom
             foreach ($p in $parts) {
                 $entry = $zip.CreateEntry([string]$p[0], [System.IO.Compression.CompressionLevel]::Optimal)
                 $s = $entry.Open()
@@ -4070,12 +7253,32 @@ function Test-PortRange([string]$port) {
     return ($n -ge 1 -and $n -le 65535)
 }
 # $s[$i] から始まる ${ … } の閉じかっこの位置（入れ子に対応。無ければ -1）
+# 引用符（" と '。\" と \' は文字）の中の括弧は、式の終わりではない
 function Close-Brace([string]$s, [int]$i) {
     $depth = 0
     $j = $i + 1
-    while ($j -lt $s.Length) {
-        if ($s[$j] -ceq '{') { $depth++ }
-        elseif ($s[$j] -ceq '}') { $depth--; if ($depth -eq 0) { return $j } }
+    $n = $s.Length
+    while ($j -lt $n) {
+        $ch = $s[$j]
+        if ($ch -ceq '"' -or $ch -ceq "'") {
+            $q = $ch
+            $j++
+            while ($j -lt $n) {
+                if ($s[$j] -ceq '\') { $j += 2; continue }
+                if ($s[$j] -ceq $q) { break }
+                $j++
+            }
+        } elseif ($ch -ceq '{') { $depth++ }
+        elseif ($ch -ceq '}') { $depth--; if ($depth -eq 0) { return $j } }
+        $j++
+    }
+    # 値の中に閉じていない引用符（例: Don't）がある場合は、引用符を特別扱いせず波括弧の深さだけで探す
+    $depth = 0
+    $j = $i + 1
+    while ($j -lt $n) {
+        $ch = $s[$j]
+        if ($ch -ceq '{') { $depth++ }
+        elseif ($ch -ceq '}') { $depth--; if ($depth -eq 0) { return $j } }
         $j++
     }
     return -1
@@ -4148,14 +7351,29 @@ function Plus-ToSpace([string]$s) {
 function Get-RequestArguments($pairs, [bool]$multipart = $false) {
     # 名前・値の組 → JMeter の引数 @(名前, 値, always_encode)。JMeter は名前と値を同じ設定でエンコードするため、
     # 名前か値に %XX がある組はエンコード済みとして残りの文字だけをエンコードし、JMeter のエンコードを使わない。
-    # multipart は %XX を戻した文字列をそのまま送る
+    # ただし名前だけに %XX があり値に ${変数} がある場合は、名前を復号できるなら復号して always_encode=true を保つ。
+    # multipart は @ファイルパス を除き %XX を戻した文字列をそのまま送る
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($x in $pairs) {
         $k = [string]$x[0]
         $v = [string]$x[1]
-        if ($multipart) { $out.Add(@((Pct-Decode $k), (Pct-Decode $v), $false)) }
-        elseif ([regex]::IsMatch($k + $v, $script:PctRe)) { $out.Add(@((Pct-Encode $k $script:QuerySafe $script:ContentEnc), (Pct-Encode $v $script:QuerySafe $script:ContentEnc), $false)) }
-        else { $out.Add(@($k, $v, $true)) }
+        if ($multipart) {
+            $dv = if ($v.StartsWith('@', $script:Ord) -and $v.Length -gt 1) { $v } else { Pct-Decode $v }
+            $out.Add(@((Pct-Decode $k), $dv, $false))
+        } elseif ([regex]::IsMatch($v, $script:PctRe)) {
+            $out.Add(@((Pct-Encode $k $script:QuerySafe $script:ContentEnc), (Pct-Encode $v $script:QuerySafe $script:ContentEnc), $false))
+        } elseif ([regex]::IsMatch($k, $script:PctRe)) {
+            if ($v.Contains('${')) {
+                $dk = Pct-Decode $k
+                if ($dk -cne $k -and -not [regex]::IsMatch($dk, $script:PctRe)) {
+                    $out.Add(@($dk, $v, $true))
+                    continue
+                }
+            }
+            $out.Add(@((Pct-Encode $k $script:QuerySafe $script:ContentEnc), (Pct-Encode $v $script:QuerySafe $script:ContentEnc), $false))
+        } else {
+            $out.Add(@($k, $v, $true))
+        }
     }
     return ,$out
 }
@@ -4168,16 +7386,14 @@ function Get-QueryString($pairs) {
     }
     return ($bits.ToArray() -join '&')
 }
-# 「名前=値」（改行または & 区切り。${...} の中の & では区切らない）→ （名前, 値）の一覧。= がないものは値を空にする
+# 「名前=値」（改行または & 区切り。${...} の中の改行と & では区切らない）→ （名前, 値）の一覧。= がないものは値を空にする
 function Split-Pairs([string]$text) {
     $out = New-Object System.Collections.Generic.List[object]
-    foreach ($line in (NormNl $text).Split([char]10)) {
-        foreach ($part in (Split-OutsideBraces $line '&')) {
-            $p = $part.Trim()
-            if (-not $p) { continue }
-            $eq = $p.IndexOf('=')
-            if ($eq -ge 0) { $out.Add(@($p.Substring(0, $eq).Trim(), $p.Substring($eq + 1).Trim())) } else { $out.Add(@($p, '')) }
-        }
+    foreach ($part in (Split-OutsideBraces (NormNl $text) '&' $false $true)) {
+        $p = $part.Trim()
+        if (-not $p) { continue }
+        $eq = $p.IndexOf('=')
+        if ($eq -ge 0) { $out.Add(@($p.Substring(0, $eq).Trim(), $p.Substring($eq + 1).Trim())) } else { $out.Add(@($p, '')) }
     }
     return ,$out
 }
@@ -4264,10 +7480,10 @@ function Parse-AddVars([string]$text, [string]$where) {
     }
     return ,$out
 }
-# ボディが「名前=値」の並び（フォーム）に見えるか（ボディ形式 auto の判定に使う）
+# ボディが「名前=値」の並び（フォーム）に見えるか（ボディ形式 auto の判定に使う。${...} の中の & では区切らない）
 function Is-Form([string]$body) {
     $segs = New-Object System.Collections.Generic.List[string]
-    foreach ($x in [regex]::Split($body, '[\n&]')) { if ($x.Trim()) { $segs.Add($x.Trim()) } }
+    foreach ($x in (Split-OutsideBraces (NormNl $body) '&' $false $true)) { if ($x.Trim()) { $segs.Add($x.Trim()) } }
     if ($segs.Count -eq 0) { return $false }
     foreach ($x in $segs) { if (-not [regex]::IsMatch($x, '^[^=\s]+=')) { return $false } }
     return $true
@@ -4310,45 +7526,78 @@ function Parse-Num([string]$v, [string]$label, [string]$where) {
 
 # ----------------------------------------------------------------------------- JMX writer
 function XEl([string]$tag, $attrs, $children, $text) {
-    # 要素の数だけ呼ばれるため、New-Object より速い ::new() を使う
-    $a = [System.Collections.Generic.List[object]]::new()
-    if ($null -ne $attrs) { foreach ($x in $attrs) { $a.Add($x) } }
-    $k = [System.Collections.Generic.List[object]]::new()
-    if ($null -ne $children) { foreach ($x in $children) { $k.Add($x) } }
-    return @{ tag = $tag; attrs = $a; kids = $k; text = $text }
+    $a = $null
+    if ($null -ne $attrs) {
+        $a = [System.Collections.Generic.List[string[]]]::new()
+        foreach ($x in $attrs) { $a.Add([string[]]@([string]$x[0], [string]$x[1])) }
+    }
+    $k = $null
+    if ($null -ne $children) {
+        $k = [System.Collections.Generic.List[ScrnJmxEl]]::new()
+        foreach ($x in $children) { $k.Add($x) }
+    }
+    $t = if ($null -eq $text) { $null } else { [string]$text }
+    return (New-Object ScrnJmxEl($tag, $a, $k, $t))
 }
 # JMX の stringProp
-function PStr([string]$name, [string]$value) { return (XEl 'stringProp' @(, @('name', $name)) $null $value) }
+function PStr([string]$name, [string]$value) {
+    $a = [System.Collections.Generic.List[string[]]]::new(1)
+    $a.Add([string[]]@('name', $name))
+    return (New-Object ScrnJmxEl('stringProp', $a, $null, $value))
+}
 # JMX の boolProp
-function PBool([string]$name, [bool]$value) { $t = 'false'; if ($value) { $t = 'true' }; return (XEl 'boolProp' @(, @('name', $name)) $null $t) }
+function PBool([string]$name, [bool]$value) {
+    $a = [System.Collections.Generic.List[string[]]]::new(1)
+    $a.Add([string[]]@('name', $name))
+    return (New-Object ScrnJmxEl('boolProp', $a, $null, $(if ($value) { 'true' } else { 'false' })))
+}
 # JMX の intProp
-function PInt([string]$name, $value) { return (XEl 'intProp' @(, @('name', $name)) $null ([string]$value)) }
+function PInt([string]$name, $value) {
+    $a = [System.Collections.Generic.List[string[]]]::new(1)
+    $a.Add([string[]]@('name', $name))
+    return (New-Object ScrnJmxEl('intProp', $a, $null, [string]$value))
+}
 # JMX の longProp
-function PLong([string]$name, $value) { return (XEl 'longProp' @(, @('name', $name)) $null ([string]$value)) }
+function PLong([string]$name, $value) {
+    $a = [System.Collections.Generic.List[string[]]]::new(1)
+    $a.Add([string[]]@('name', $name))
+    return (New-Object ScrnJmxEl('longProp', $a, $null, [string]$value))
+}
 # JMX の collectionProp
-function PColl([string]$name, $items) { return (XEl 'collectionProp' @(, @('name', $name)) $items $null) }
+function PColl([string]$name, $items) {
+    $a = [System.Collections.Generic.List[string[]]]::new(1)
+    $a.Add([string[]]@('name', $name))
+    $k = [System.Collections.Generic.List[ScrnJmxEl]]::new()
+    if ($null -ne $items) { foreach ($x in $items) { $k.Add($x) } }
+    return (New-Object ScrnJmxEl('collectionProp', $a, $k, $null))
+}
 # JMX の elementProp
 function PElem([string]$name, [string]$etype, $children, $extra) {
-    $attrs = [System.Collections.Generic.List[object]]::new()
-    $attrs.Add(@('name', $name))
-    $attrs.Add(@('elementType', $etype))
-    if ($null -ne $extra) { foreach ($x in $extra) { $attrs.Add($x) } }
-    return (XEl 'elementProp' $attrs $children $null)
+    $a = [System.Collections.Generic.List[string[]]]::new()
+    $a.Add([string[]]@('name', $name))
+    $a.Add([string[]]@('elementType', $etype))
+    if ($null -ne $extra) { foreach ($x in $extra) { $a.Add([string[]]@([string]$x[0], [string]$x[1])) } }
+    $k = [System.Collections.Generic.List[ScrnJmxEl]]::new()
+    if ($null -ne $children) { foreach ($x in $children) { $k.Add($x) } }
+    return (New-Object ScrnJmxEl('elementProp', $a, $k, $null))
 }
 # JMX のテスト要素（guiclass / testclass / testname / enabled の属性と、コメント・プロパティ）
 function JObj([string]$tag, [string]$gui, [string]$cls, [string]$name, [bool]$enabled, $props, [string]$comment) {
-    $kids = [System.Collections.Generic.List[object]]::new()
+    $kids = [System.Collections.Generic.List[ScrnJmxEl]]::new()
     if ($comment) { $kids.Add((PStr 'TestPlan.comments' $comment)) }
     foreach ($p in $props) { $kids.Add($p) }
-    $en = 'false'
-    if ($enabled) { $en = 'true' }
-    return (XEl $tag @(@('guiclass', $gui), @('testclass', $cls), @('testname', $name), @('enabled', $en)) $kids $null)
+    $a = [System.Collections.Generic.List[string[]]]::new(4)
+    $a.Add([string[]]@('guiclass', $gui))
+    $a.Add([string[]]@('testclass', $cls))
+    $a.Add([string[]]@('testname', $name))
+    $a.Add([string[]]@('enabled', $(if ($enabled) { 'true' } else { 'false' })))
+    return (New-Object ScrnJmxEl($tag, $a, $kids, $null))
 }
 # 木のノード（要素 + 子ノードの一覧。JMX の「要素 + hashTree」の組）
 function JNode($elem, $children) {
-    $k = [System.Collections.Generic.List[object]]::new()
+    $k = [System.Collections.Generic.List[ScrnJmxNode]]::new()
     if ($null -ne $children) { foreach ($x in $children) { $k.Add($x) } }
-    return @{ elem = $elem; kids = $k }
+    return (New-Object ScrnJmxNode($elem, $k))
 }
 # __P() の既定値に書けるようにエスケープする（\ → \\、, → \,）。
 # 対になっていない ( ) や、閉じていない ${ があると、JMeter が式を読み取れずテスト全体が始まらない（パスワードの記号など）。
@@ -4379,43 +7628,9 @@ function PEsc([string]$v) {
 }
 # プロパティ参照の式 ${__P(名前,既定値)}（実行時に -J名前=値 で変更できる）
 function PFun([string]$name, [string]$default) { return '${__P(' + $name + ',' + (PEsc $default) + ')}' }
-# 要素を XML の文字列にする（2 文字の字下げ）
-function Ser-Elem($e, [int]$ind, $out) {
-    $pad = '  ' * $ind
-    $a = ''
-    foreach ($kv in $e.attrs) { $a += ' ' + $kv[0] + '="' + (XEsc ([string]$kv[1])) + '"' }
-    if ($e.kids.Count -gt 0) {
-        [void]$out.Append($pad + '<' + $e.tag + $a + ">`n")
-        foreach ($c in $e.kids) { Ser-Elem $c ($ind + 1) $out }
-        [void]$out.Append($pad + '</' + $e.tag + ">`n")
-    } elseif ($null -eq $e.text) {
-        [void]$out.Append($pad + '<' + $e.tag + $a + "/>`n")
-    } else {
-        [void]$out.Append($pad + '<' + $e.tag + $a + '>' + (XEsc ([string]$e.text)) + '</' + $e.tag + ">`n")
-    }
-}
-# ノードの並びを「要素 + hashTree」の形で書く
-function Ser-Nodes($nodes, [int]$ind, $out) {
-    foreach ($nd in $nodes) {
-        Ser-Elem $nd.elem $ind $out
-        if ($nd.kids.Count -gt 0) {
-            [void]$out.Append(('  ' * $ind) + "<hashTree>`n")
-            Ser-Nodes $nd.kids ($ind + 1) $out
-            [void]$out.Append(('  ' * $ind) + "</hashTree>`n")
-        } else {
-            [void]$out.Append(('  ' * $ind) + "<hashTree/>`n")
-        }
-    }
-}
 # テストプランの木から JMX（XML）全体の文字列を作る
 function Jmx-Text($plan) {
-    $out = New-Object System.Text.StringBuilder
-    [void]$out.Append("<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n")
-    [void]$out.Append('<jmeterTestPlan version="1.2" properties="5.0" jmeter="' + $script:Tool.jmeter + "`">`n")
-    [void]$out.Append("  <hashTree>`n")
-    Ser-Nodes @(, $plan) 2 $out
-    [void]$out.Append("  </hashTree>`n</jmeterTestPlan>`n")
-    return $out.ToString()
+    return [ScrnToolFast]::SerializeJmx($plan, [string]$script:Tool.jmeter)
 }
 # JSR223 の要素（Sampler / PreProcessor / PostProcessor / Listener。言語は Groovy、コンパイル結果をキャッシュ）
 function Jsr223([string]$tag, [string]$name, [bool]$enabled, [string]$params, [string]$script, [string]$comment) {
@@ -4516,7 +7731,7 @@ function Replace-File([string]$path, [byte[]]$data, [string]$label) {
 }
 # JMX を書き出す（既存のファイルは「.日時.bak」に退避）
 function Write-Jmx([string]$path, [string]$text) {
-    [void](Replace-File $path ((New-Object System.Text.UTF8Encoding($false)).GetBytes($text)) '既存の JMX ')
+    [void](Replace-File $path ($script:Utf8NoBom.GetBytes($text)) '既存の JMX ')
 }
 # ファイルが無いとき（または -Force のとき）だけ作成する
 function Write-IfAbsent([string]$path, [bool]$force, [scriptblock]$builder) {
@@ -4585,8 +7800,12 @@ function Get-JavaVersion([string]$java) {
     $psi.RedirectStandardOutput = $true
     $psi.CreateNoWindow = $true
     $p = [System.Diagnostics.Process]::Start($psi)
-    $text = $p.StandardError.ReadToEnd() + $p.StandardOutput.ReadToEnd()
-    $p.WaitForExit()
+    try {
+        $text = $p.StandardError.ReadToEnd() + $p.StandardOutput.ReadToEnd()
+        $p.WaitForExit()
+    } finally {
+        $p.Dispose()
+    }
     $m = [regex]::Match($text, 'version "([^"]+)"')
     if ($m.Success) { return $m.Groups[1].Value }
     return ''
@@ -4621,9 +7840,6 @@ function Pad-Disp([string]$s, [int]$width) { return $s + (' ' * [Math]::Max(0, $
 # =============================================================================
 #  ここから画面テスト用の処理
 # =============================================================================
-$script:N = $script:Spec.names
-$script:CM = $script:Spec.comments
-$script:SC = $script:Spec.scripts
 $script:StepLabels = @{ login = 'ログイン'; business = '業務'; logout = 'ログアウト' }
 $script:TypeLabels = @{ page = '画面'; ajax = 'Ajax' }
 $script:AjaxAccept = 'application/json, text/javascript, */*; q=0.01'
@@ -4679,13 +7895,25 @@ function Load-RowTable($rows, [string]$source) {
         if ($found.ContainsKey('url')) { $headerAt = $idx; $colmap = $found; break }
     }
     if ($headerAt -lt 0) { throw (New-ToolError ($source + ': 見出し行（「URL」列を含む行）が見つかりません')) }
+    $noCol = -1
+    if ($colmap.ContainsKey('no')) { $noCol = $colmap['no'] }
     $records = New-Object System.Collections.Generic.List[object]
     for ($idx = $headerAt + 1; $idx -lt $rows.Count; $idx++) {
         $rn = $rows[$idx][0]
         $cells = $rows[$idx][1]
-        $first = ''
-        foreach ($v in $cells) { if ($v.Trim()) { $first = $v.Trim(); break } }
-        if ($first -ceq '' -or $first.StartsWith('#', $script:Ord)) { continue }
+        if ($noCol -ge 0 -and $noCol -lt $cells.Length) {
+            $noVal = $cells[$noCol].Trim()
+            if ($noVal.StartsWith('#', $script:Ord)) { continue }
+            if ($noVal -ceq '') {
+                $first = ''
+                foreach ($v in $cells) { if ($v.Trim()) { $first = $v.Trim(); break } }
+                if ($first -ceq '' -or $first.StartsWith('#', $script:Ord)) { continue }
+            }
+        } else {
+            $first = ''
+            foreach ($v in $cells) { if ($v.Trim()) { $first = $v.Trim(); break } }
+            if ($first -ceq '' -or $first.StartsWith('#', $script:Ord)) { continue }
+        }
         $rec = @{ _row = $rn }
         foreach ($c in $script:Spec.columns) {
             $ci = -1
@@ -4731,7 +7959,7 @@ function Read-SettingsFile([string]$settingsPath) {
     $sext = [System.IO.Path]::GetExtension($settingsPath).ToLowerInvariant()
     $name = [System.IO.Path]::GetFileName($settingsPath)
     if ($sext -ceq '.xlsx' -or $sext -ceq '.xlsm') {
-        $sheets = Read-Xlsx $settingsPath
+        $sheets = Read-Xlsx $settingsPath $null @($script:Tpl.settings_sheet, 'settings')
         $sf = Find-Sheet $sheets @($script:Tpl.settings_sheet, 'settings')
         if ($null -eq $sf) { throw (New-ToolError ('「' + $script:Tpl.settings_sheet + '」シートが見つかりません: ' + $settingsPath)) }
         Assert-XlsxSheet $settingsPath $sf[0]
@@ -4746,7 +7974,7 @@ function Read-ElementsFile([string]$path) {
     $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
     $name = [System.IO.Path]::GetFileName($path)
     if ($ext -ceq '.xlsx' -or $ext -ceq '.xlsm') {
-        $sheets = Read-Xlsx $path
+        $sheets = Read-Xlsx $path $null @($script:Tpl.elements_sheet, 'elements', '差込要素')
         $sf = Find-Sheet $sheets @($script:Tpl.elements_sheet, 'elements', '差込要素')
         if ($null -eq $sf) { throw (New-ToolError ('「' + $script:Tpl.elements_sheet + '」シートが見つかりません: ' + $path)) }
         Assert-XlsxSheet $path $sf[0]
@@ -4788,13 +8016,21 @@ function Load-ControllersTable($rows, [string]$source) {
         if ($found.ContainsKey('id') -and $found.ContainsKey('type')) { $headerAt = $idx; $colmap = $found; break }
     }
     if ($headerAt -lt 0) { throw (New-ToolError ($source + ': 見出し行（「コントローラID」「コントローラ種別」）が見つかりません')) }
+    $noCol = -1
+    if ($colmap.ContainsKey('no')) { $noCol = $colmap['no'] }
+    $idCol = $colmap['id']
     $records = New-Object System.Collections.Generic.List[object]
     for ($idx = $headerAt + 1; $idx -lt $rows.Count; $idx++) {
         $rn = $rows[$idx][0]
         $cells = $rows[$idx][1]
-        $first = ''
-        foreach ($v in $cells) { if ($v.Trim()) { $first = $v.Trim(); break } }
-        if ($first -ceq '' -or $first.StartsWith('#', $script:Ord)) { continue }
+        if ($noCol -ge 0 -and $noCol -lt $cells.Length -and $cells[$noCol].Trim().StartsWith('#', $script:Ord)) { continue }
+        $idVal = if ($idCol -lt $cells.Length) { $cells[$idCol].Trim() } else { '' }
+        if ($idVal.StartsWith('#', $script:Ord)) { continue }
+        if ($idVal -ceq '') {
+            $first = ''
+            foreach ($v in $cells) { if ($v.Trim()) { $first = $v.Trim(); break } }
+            if ($first -ceq '' -or $first.StartsWith('#', $script:Ord)) { continue }
+        }
         $rec = @{ _row = $rn; _source = $source }
         foreach ($c in $script:Spec.controller_columns) {
             $ci = -1
@@ -4811,7 +8047,7 @@ function Read-ControllersFile([string]$path) {
     $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
     $name = [System.IO.Path]::GetFileName($path)
     if ($ext -ceq '.xlsx' -or $ext -ceq '.xlsm') {
-        $sheets = Read-Xlsx $path
+        $sheets = Read-Xlsx $path $null @($script:Tpl.controllers_sheet, 'コントローラ', 'controllers', 'logic_controllers', 'controller')
         $sf = Find-Sheet $sheets @($script:Tpl.controllers_sheet, 'コントローラ', 'controllers', 'logic_controllers', 'controller')
         if ($null -eq $sf) { throw (New-ToolError ('「' + $script:Tpl.controllers_sheet + '」シートが見つかりません: ' + $path)) }
         Assert-XlsxSheet $path $sf[0]
@@ -4828,9 +8064,15 @@ function Load-Input([string]$inputPath, [string]$settingsPath, [string]$elements
     $rawCtrl = $null
     $base = [System.IO.Path]::GetFileName($inputPath)
     if ($ext -ceq '.xlsx' -or $ext -ceq '.xlsm') {
-        $sheets = Read-Xlsx $inputPath
+        $sheets = Read-Xlsx $inputPath @($script:Tpl.guide_sheet, 'guide')
         $found = Find-Sheet $sheets @($script:Tpl.rows_sheet, '画面', 'screens', 'scrn', '画面定義')
         if ($null -eq $found) {
+            foreach ($s in $sheets) {
+                try { [void](Load-RowTable $s[1] $s[0]); $found = $s; break } catch [System.InvalidOperationException] { continue }
+            }
+        }
+        if ($null -eq $found) {
+            $sheets = Read-Xlsx $inputPath
             foreach ($s in $sheets) {
                 try { [void](Load-RowTable $s[1] $s[0]); $found = $s; break } catch [System.InvalidOperationException] { continue }
             }
@@ -4916,6 +8158,7 @@ $script:IntRanges = @{
     counter_start = @([long]::MinValue, [long]::MaxValue); counter_increment = @([long]::MinValue, [long]::MaxValue)
     random_min = @([long]::MinValue, [long]::MaxValue); random_max = @([long]::MinValue, [long]::MaxValue)
     embedded_parallel = @(1L, 64L); think_time_rate = @(0L, 10000L)
+    async_poll_interval_ms = @(0L, 3600000L); async_poll_max_count = @(1L, 10000L)
 }
 # 設定の値を型（数値・真偽・選択肢）ごとに確かめて既定値を補い、ヘッダ・共通変数・クッキーなどを解析する
 function Resolve-Settings($raw) {
@@ -4937,8 +8180,9 @@ function Resolve-Settings($raw) {
         $t = [string]$s.type
         $def = [string]$s.default
         $v = ''
-        if ($raw.ContainsKey($k)) { $v = [string]$raw[$k] }
-        if ($v -ceq '') { $v = $def }
+        $hasKey = $raw.ContainsKey($k)
+        if ($hasKey) { $v = [string]$raw[$k] }
+        if ($v -ceq '' -and -not ($hasKey -and [bool](Get-Prop $s 'allow_empty' $false))) { $v = $def }
         if ($t -ceq 'int') {
             if ($v -cne '' -and -not [regex]::IsMatch($v, '^-?[0-9]+$')) {
                 Write-Warn ('設定 ' + $k + ': 「' + $v + '」は数値ではないため既定値「' + $def + '」を使用します')
@@ -4996,7 +8240,8 @@ function Resolve-Settings($raw) {
         $rv = [string]$cfg[$rk2]
         if (-not $rv) { continue }
         if ($rk2 -ceq 'session_login_url') { $isPattern = -not (Test-LoginLiteralPath $rv) }
-        else { $isPattern = ($rv -cne '*' -and -not $rv.StartsWith('/', $script:Ord)) }
+        elseif ($rk2 -ceq 'embedded_include') { $isPattern = ($rv -cne '*') }
+        else { $isPattern = $true }
         if ($isPattern) {
             try { [void][regex]::new($rv) } catch { Write-Warn ('設定 ' + $rk2 + ': 「' + $rv + '」は正規表現として正しくない可能性があります（JMeter の実行時にエラーになる場合は直してください）') }
         }
@@ -5062,6 +8307,7 @@ $script:ControllerTypeMap = @{
     'loop' = 'loop'; 'loopcontroller' = 'loop'; 'ループ' = 'loop'; 'ループコントローラ' = 'loop'; '繰り返し' = 'loop'
     'if' = 'if'; 'ifcontroller' = 'if'; '条件' = 'if'; '条件分岐' = 'if'; 'ifコントローラ' = 'if'
     'while' = 'while'; 'whilecontroller' = 'while'; '条件繰り返し' = 'while'; 'whileコントローラ' = 'while'
+    'poll' = 'poll'; 'polling' = 'poll'; 'async_poll' = 'poll'; 'asyncpoll' = 'poll'; 'ポーリング' = 'poll'; '非同期ポーリング' = 'poll'; '完了待ち' = 'poll'
     'foreach' = 'foreach'; 'foreachcontroller' = 'foreach'; 'foreachコントローラ' = 'foreach'; '繰り返し各要素' = 'foreach'; '全件繰り返し' = 'foreach'; '各要素' = 'foreach'
     'once' = 'once'; 'onceonly' = 'once'; 'once_only' = 'once'; 'onceonlycontroller' = 'once'; '一度だけ' = 'once'; '一度だけ実行' = 'once'; '一度だけ実行コントローラ' = 'once'; '初回のみ' = 'once'
     'simple' = 'simple'; 'simplecontroller' = 'simple'; 'generic' = 'simple'; 'genericcontroller' = 'simple'; 'シンプル' = 'simple'; 'シンプルコントローラ' = 'simple'; 'グループ' = 'simple'
@@ -5076,19 +8322,30 @@ $script:ControllerTypeMap = @{
     'include' = 'include'; 'includecontroller' = 'include'; 'インクルード' = 'include'; 'インクルードコントローラ' = 'include'; '外部読込' = 'include'
 }
 $script:ControllerTypeNames = @{
-    loop = 'Loop Controller'; if = 'If Controller'; while = 'While Controller'; foreach = 'ForEach Controller'
+    loop = 'Loop Controller'; if = 'If Controller'; while = 'While Controller'; poll = 'While Controller (Poll)'; foreach = 'ForEach Controller'
     once = 'Once Only Controller'; simple = 'Simple Controller'; throughput = 'Throughput Controller'
     switch = 'Switch Controller'; random = 'Random Controller'; random_order = 'Random Order Controller'
     interleave = 'Interleave Controller'; runtime = 'Runtime Controller'; critical = 'Critical Section Controller'
     transaction = 'Transaction Controller'; include = 'Include Controller'
 }
 $script:ControllerTypeJa = @{
-    loop = 'ループ'; if = 'If 条件'; while = 'While 条件反復'; foreach = 'ForEach 反復'
+    loop = 'ループ'; if = 'If 条件'; while = 'While 条件反復'; poll = '非同期ポーリング'; foreach = 'ForEach 反復'
     once = '一度だけ実行'; simple = 'シンプル'; throughput = 'スループット制御'
     switch = 'Switch 分岐'; random = 'ランダム'; random_order = 'ランダム順序'
     interleave = 'インターリーブ'; runtime = 'ランタイム'; critical = 'クリティカルセクション'
     transaction = 'トランザクション'; include = 'インクルード'
 }
+$script:KnownCtrlOptKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@(
+    'prop', 'var', 'variable', 'property', 'use_expression', 'expression', 'useexpression', 'expr',
+    'evaluate_all', 'evaluateall', 'all_children', 'all', 'interval_ms', 'interval', 'wait_ms',
+    'max', 'max_count', 'max_attempts', 'limit', 'fail_values', 'error_values', 'fail',
+    'fail_on_timeout', 'timeout_fail', 'fail_action', 'on_fail', 'count_var', 'counter', 'skip_first_wait', 'skip_first',
+    'input', 'input_val', 'inputval', 'prefix', 'output', 'return_val', 'returnval', 'out',
+    'start', 'start_index', 'startindex', 'end', 'end_index', 'endindex', 'separator', 'use_separator', 'useseparator', 'underscore',
+    'style', 'mode', 'per_thread', 'per_user', 'perthread', 'peruser',
+    'ignore_sub_controllers', 'ignore_sub', 'ignoresub', 'across_threads', 'accross_threads', 'across',
+    'parent', 'generate_parent', 'generate_parent_sample', 'include_timers', 'includetimers', 'timers'
+), [System.StringComparer]::Ordinal)
 function Parse-ControllerType([string]$v) {
     $k = NormalizeKey $v
     if ($script:ControllerTypeMap.ContainsKey($k)) { return [string]$script:ControllerTypeMap[$k] }
@@ -5101,7 +8358,8 @@ function Parse-ControllerScope([string]$v) {
     return $null
 }
 # ${...} の内側を無視して区切り文字で分割する（$skipArrow = $true のとき '->' は '>' として区切らない）
-function Split-OutsideBraces([string]$s, [char]$sep, [bool]$skipArrow = $false) {
+# $alsoNewline = $true のとき、改行も区切りにする（${...} の中の改行では区切らない）
+function Split-OutsideBraces([string]$s, [char]$sep, [bool]$skipArrow = $false, [bool]$alsoNewline = $false) {
     $out = New-Object System.Collections.Generic.List[string]
     $cur = New-Object System.Text.StringBuilder
     $i = 0
@@ -5115,7 +8373,7 @@ function Split-OutsideBraces([string]$s, [char]$sep, [bool]$skipArrow = $false) 
         if ($skipArrow -and $sep -ceq '>' -and $ch -ceq '-' -and ($i + 1) -lt $n -and $s[$i + 1] -ceq '>') {
             [void]$cur.Append('->'); $i += 2; continue
         }
-        if ($ch -ceq $sep) {
+        if ($ch -ceq $sep -or ($alsoNewline -and $ch -ceq "`n")) {
             $out.Add($cur.ToString()); [void]$cur.Clear()
         } else {
             [void]$cur.Append($ch)
@@ -5178,7 +8436,7 @@ function Get-OptBool($opts, [string[]]$keys, [bool]$default, [string]$where) {
     return $default
 }
 # コントローラ 1 件を検証して正規化オブジェクトにする
-function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [string]$type, [string]$name, [bool]$enabled, [string]$scope, [string]$val, $opts, [string]$comment, [string]$where, [bool]$isInline, $propList) {
+function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [string]$type, [string]$name, [bool]$enabled, [string]$scope, [string]$val, $opts, [string]$comment, [string]$where, [bool]$isInline, $propList, $cfg = $null) {
     $params = @{}
     $summary = ''
     $propVar = ''
@@ -5192,6 +8450,17 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
         }
         $propList.Add(@($pv, $defaultVal, $id, $script:ControllerTypeNames[$type], $paramLabel))
         return '${' + $pv + '}'
+    }
+    $parseInterval = {
+        param([long]$defaultMs)
+        $ivRaw = Get-OptVal $opts @('interval_ms', 'interval', 'wait_ms') ''
+        if (-not $ivRaw) { return $defaultMs }
+        $iv = 0L
+        if (-not [regex]::IsMatch($ivRaw, '^[0-9]+$') -or -not [long]::TryParse($ivRaw, [System.Globalization.NumberStyles]::None, $script:Inv, [ref]$iv) -or $iv -lt 0L -or $iv -gt 3600000L) {
+            Write-Warn ($where + ': オプション interval_ms「' + $ivRaw + '」は 0～3600000 の整数で記入してください（' + $defaultMs + ' として扱います）')
+            return $defaultMs
+        }
+        return $iv
     }
     switch -CaseSensitive ($type) {
         'loop' {
@@ -5210,8 +8479,11 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
             if ($eff -cne $lv) { $propVar = Get-OptVal $opts @('prop', 'var', 'variable', 'property') '' }
             $params['loops'] = $eff
             $params['continue_forever'] = $true  # 子 LoopController は true 必須（false だと ThreadGroup 2 周目以降に setDone(true) で実行されない）
+            $iv = & $parseInterval 0L
+            $params['interval_ms'] = $iv
             if ($lv -ceq '-1') { $summary = '無限' } else { $summary = $lv + '回' }
             if ($propVar) { $summary += ' (' + $propVar + ')' }
+            if ($iv -gt 0L) { $summary += ' / 待機' + $iv + 'ms' }
         }
         'if' {
             if (-not $val) { Write-Warn ($where + ': If コントローラの条件式（設定値）が空です（JMeter では偽となり配下が実行されません）') }
@@ -5222,7 +8494,93 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
         }
         'while' {
             $params['condition'] = $val
+            $iv = & $parseInterval 0L
+            $params['interval_ms'] = $iv
             if ($val) { $summary = $val } else { $summary = '失敗まで反復' }
+            if ($iv -gt 0L -and -not $summary.Contains('${')) { $summary += ' / 待機' + $iv + 'ms' }
+        }
+        'poll' {
+            $sv = ''
+            $invert = $false
+            $doneVals = New-Object System.Collections.Generic.List[string]
+            $pv = $val.Trim()
+            $pmNe = [regex]::Match($pv, '^([A-Za-z_][A-Za-z0-9_]*)\s*!=\s*(.+)$')
+            $pmEq = [regex]::Match($pv, '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$')
+            if ($pmNe.Success) {
+                $sv = $pmNe.Groups[1].Value
+                $invert = $true
+                foreach ($x in $pmNe.Groups[2].Value.Split(',')) { $t = $x.Trim(); if ($t -and -not $doneVals.Contains($t)) { $doneVals.Add($t) } }
+            } elseif ($pmEq.Success) {
+                $sv = $pmEq.Groups[1].Value
+                $invert = $false
+                foreach ($x in $pmEq.Groups[2].Value.Split(',')) { $t = $x.Trim(); if ($t -and -not $doneVals.Contains($t)) { $doneVals.Add($t) } }
+            }
+            if (-not $sv -or $doneVals.Count -eq 0) {
+                Write-Warn ($where + ': poll コントローラの設定値は「変数名=完了値」（例: STATUS=DONE）または「変数名!=待機値」（例: STATUS!=PENDING）で記入してください')
+            }
+            $defIv = if ($null -ne $cfg -and $cfg.ContainsKey('async_poll_interval_ms')) { [long]$cfg['async_poll_interval_ms'] } else { 1000L }
+            $defMax = if ($null -ne $cfg -and $cfg.ContainsKey('async_poll_max_count')) { [int]$cfg['async_poll_max_count'] } else { 10 }
+            $defAct = if ($null -ne $cfg -and $cfg.ContainsKey('required_extract_failure_action')) { [string]$cfg['required_extract_failure_action'] } else { 'next_iteration' }
+            $iv = & $parseInterval $defIv
+            $maxRaw = Get-OptVal $opts @('max', 'max_count', 'max_attempts', 'limit') ''
+            $maxCnt = $defMax
+            if ($maxRaw) {
+                $mn = 0
+                if (-not [regex]::IsMatch($maxRaw, '^[0-9]+$') -or -not [int]::TryParse($maxRaw, [System.Globalization.NumberStyles]::None, $script:Inv, [ref]$mn) -or $mn -lt 1 -or $mn -gt 10000) {
+                    Write-Warn ($where + ': poll のオプション max「' + $maxRaw + '」は 1～10000 の整数で記入してください（' + $defMax + ' として扱います）')
+                } else { $maxCnt = $mn }
+            }
+            $failVals = New-Object System.Collections.Generic.List[string]
+            $fvRaw = Get-OptVal $opts @('fail_values', 'error_values', 'fail') ''
+            if ($fvRaw) {
+                foreach ($x in $fvRaw.Split(',')) { $t = $x.Trim(); if ($t -and -not $failVals.Contains($t)) { $failVals.Add($t) } }
+            }
+            $failOnTimeout = Get-OptBool $opts @('fail_on_timeout', 'timeout_fail') $true $where
+            $skipFirstWait = Get-OptBool $opts @('skip_first_wait', 'skip_first') $true $where
+            $failAct = (Get-OptVal $opts @('fail_action', 'on_fail') $defAct).ToLowerInvariant()
+            if (-not (@('next_iteration', 'continue', 'stop_thread') -ccontains $failAct)) {
+                Write-Warn ($where + ': poll のオプション fail_action「' + $failAct + '」は next_iteration / continue / stop_thread のいずれかで記入してください（' + $defAct + ' として扱います）')
+                $failAct = $defAct
+            }
+            $cvRaw = Get-OptVal $opts @('count_var', 'counter') ''
+            if ($cvRaw -and -not [regex]::IsMatch($cvRaw, $script:VarRe)) {
+                Write-Warn ($where + ': poll のオプション count_var「' + $cvRaw + '」は英数字と _ の変数名で記入してください（自動生成名を使用します）')
+                $cvRaw = ''
+            }
+            $cv = if ($cvRaw) { $cvRaw } else {
+                $seed = if ($id) { $id } else { $sv + '_' + [string][Math]::Abs((JavaHash $uid)) }
+                'SCRN_POLL_CNT_' + ([regex]::Replace($seed, '[^A-Za-z0-9_]', '_'))
+            }
+            $gEsc = { param([string]$s) $s.Replace('\', '\\').Replace("'", "\'").Replace(',', '\u002C') }
+            if ($sv -and $doneVals.Count -gt 0) {
+                if (-not $invert) {
+                    $stopSet = New-Object System.Collections.Generic.List[string]
+                    foreach ($x in $doneVals) { $stopSet.Add($x) }
+                    foreach ($x in $failVals) { if (-not $stopSet.Contains($x)) { $stopSet.Add($x) } }
+                    $clauses = ($stopSet | ForEach-Object { "s!='" + (& $gEsc $_) + "'" }) -join '&&'
+                    $cond = '${__groovy(def cs=vars.get(''' + $cv + ''');int c=(cs&&cs.isInteger())?cs.toInteger():0;def s=vars.get(''' + $sv + ''');c<' + $maxCnt + '&&(s==null||(' + $clauses + ')))}'
+                } else {
+                    $waitClauses = ($doneVals | ForEach-Object { "s=='" + (& $gEsc $_) + "'" }) -join '||'
+                    $failGuard = ''
+                    if ($failVals.Count -gt 0) { $failGuard = '&&' + (($failVals | ForEach-Object { "s!='" + (& $gEsc $_) + "'" }) -join '&&') }
+                    $cond = '${__groovy(def cs=vars.get(''' + $cv + ''');int c=(cs&&cs.isInteger())?cs.toInteger():0;def s=vars.get(''' + $sv + ''');c<' + $maxCnt + '&&(s==null||s.isBlank()||s==''NOT_FOUND''||' + $waitClauses + ')' + $failGuard + ')}'
+                }
+            } else {
+                $cond = '${__groovy(false)}'
+            }
+            $params['state_var'] = $sv
+            $params['count_var'] = $cv
+            $params['done_values'] = ($doneVals.ToArray() -join ',')
+            $params['fail_values'] = ($failVals.ToArray() -join ',')
+            $params['interval_ms'] = $iv
+            $params['max_count'] = $maxCnt
+            $params['fail_on_timeout'] = $failOnTimeout
+            $params['fail_action'] = $failAct
+            $params['skip_first_wait'] = $skipFirstWait
+            $params['invert'] = $invert
+            $params['condition'] = $cond
+            $op = if ($invert) { '!=' } else { '=' }
+            $summary = $sv + $op + ($doneVals.ToArray() -join ',') + ' (最大' + $maxCnt + '回/' + $iv + 'ms)'
         }
         'foreach' {
             $inVal = ''
@@ -5257,12 +8615,15 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
                 }
             }
             $sep = Get-OptBool $opts @('separator', 'use_separator', 'useseparator', 'underscore') $true $where
+            $iv = & $parseInterval 0L
             $params['input_val'] = $inVal
             $params['return_val'] = $outVal
             $params['start_index'] = $startIdx
             $params['end_index'] = $endIdx
             $params['use_separator'] = $sep
+            $params['interval_ms'] = $iv
             $summary = $inVal + ' -> ' + $outVal
+            if ($iv -gt 0L) { $summary += ' / 待機' + $iv + 'ms' }
         }
         'once' {
             $summary = '初回反復のみ'
@@ -5376,11 +8737,9 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
         $prefix = '[任意] '
         if ($id) { $prefix += $id + ' ' }
         $shortSum = $summary
-        if ($shortSum.Length -gt 32) {
-            # JMeter は表示名の関数も解析する。途中で切れる式は条件欄とコメントだけに残す。
-            if ($shortSum.Contains('${')) { $shortSum = '' }
-            else { $shortSum = $shortSum.Substring(0, 32) + '…' }
-        }
+        # JMeter は表示名の関数も評価するため、${ を含む要約は長さに関わらず条件欄とコメントだけに残す。
+        if ($shortSum.Contains('${')) { $shortSum = '' }
+        elseif ($shortSum.Length -gt 32) { $shortSum = $shortSum.Substring(0, 32) + '…' }
         $dispName = $prefix + $script:ControllerTypeJa[$type]
         if ($shortSum -and $type -notin @('once', 'simple', 'random', 'random_order', 'interleave', 'transaction')) { $dispName += ' ' + $shortSum }
         $dispName += ' (' + $script:ControllerTypeNames[$type] + ')'
@@ -5391,8 +8750,8 @@ function New-ValidatedController([string]$uid, [string]$id, [string]$parentId, [
         summary = $summary; prop_var = $propVar; used = $false
     }
 }
-# ロジックコントローラ定義の一覧を検証・解決する。戻り値: @{ map = Dictionary[id -> spec]; order = List[spec]; props = List[propDef] }
-function Resolve-Controllers($rawCtrl) {
+# ロジックコントローラ定義の一覧を検証・解決する。戻り値: @{ map = Dictionary[id -> spec]; order = List[spec]; props = List[propDef]; cfg = $cfg }
+function Resolve-Controllers($rawCtrl, $cfg = $null) {
     $map = New-Object 'System.Collections.Generic.Dictionary[string,object]'
     $order = New-Object System.Collections.Generic.List[object]
     $props = New-Object System.Collections.Generic.List[object]
@@ -5403,7 +8762,7 @@ function Resolve-Controllers($rawCtrl) {
         $where += '（' + $id + '）'
         $type = Parse-ControllerType ([string]$rec['type'])
         if ($null -eq $type) {
-            Write-Warn ($where + ': コントローラ種別「' + $rec['type'] + '」は未対応のためスキップします（loop / if / while / foreach / once / simple / throughput / switch / random / random_order / interleave / runtime / critical / transaction / include）')
+            Write-Warn ($where + ': コントローラ種別「' + $rec['type'] + '」は未対応のためスキップします（loop / if / while / poll / foreach / once / simple / throughput / switch / random / random_order / interleave / runtime / critical / transaction / include）')
             continue
         }
         $enabled = $true
@@ -5423,7 +8782,7 @@ function Resolve-Controllers($rawCtrl) {
             [void]$order.Remove($map[$id])
             for ($k = $props.Count - 1; $k -ge 0; $k--) { if ($props[$k][2] -ceq $id) { $props.RemoveAt($k) } }
         }
-        $spec = New-ValidatedController ('id:' + $id) $id ([string]$rec['parent_id']) $type ([string]$rec['name']) $enabled $scope ([string]$rec['value']) $opts ([string]$rec['comment']) $where $false $props
+        $spec = New-ValidatedController ('id:' + $id) $id ([string]$rec['parent_id']) $type ([string]$rec['name']) $enabled $scope ([string]$rec['value']) $opts ([string]$rec['comment']) $where $false $props $cfg
         $order.Add($spec)
         $map[$id] = $spec
     }
@@ -5458,9 +8817,9 @@ function Resolve-Controllers($rawCtrl) {
             $c.scope = 'request'
         }
     }
-    return @{ map = $map; order = $order; props = $props; inline_cache = (New-Object 'System.Collections.Generic.Dictionary[string,object]') }
+    return @{ map = $map; order = $order; props = $props; cfg = $cfg; inline_cache = (New-Object 'System.Collections.Generic.Dictionary[string,object]') }
 }
-# インライン指定（例: loop:3 / loop:3|検索ループ / if:${__jexl3(...)} / req:while:${COND} / once）を解析する
+# インライン指定（例: loop:3 / loop:3|検索ループ / if:${__jexl3(...)} / req:poll:STATUS=DONE;interval_ms=1000;max=10 / req:while:${COND};interval_ms=500 / once）を解析する
 function Parse-InlineController([string]$token, [string]$where, $ctrlCtx) {
     $raw = $token.Trim()
     if ($ctrlCtx.inline_cache.ContainsKey($raw)) { return $ctrlCtx.inline_cache[$raw] }
@@ -5492,6 +8851,7 @@ function Parse-InlineController([string]$token, [string]$where, $ctrlCtx) {
     }
     $type = $null
     $val = ''
+    $inlineOpts = @{}
     if ($colonIdx -lt 0) {
         $type = Parse-ControllerType $s
         if ($null -eq $type -or -not (@('once', 'simple', 'random', 'random_order', 'interleave', 'transaction') -ccontains $type)) { return $null }
@@ -5500,13 +8860,37 @@ function Parse-InlineController([string]$token, [string]$where, $ctrlCtx) {
         $type = Parse-ControllerType $head
         if ($null -eq $type) { return $null }
         $val = $s.Substring($colonIdx + 1).Trim()
-        if (-not $dispName -and (@('loop', 'runtime', 'throughput', 'critical', 'switch') -ccontains $type) -and ($val -match '^([^:${}]+):(.+)$')) {
+        # 末尾に連なる既知の ;キー=値 オプション（${...} の外側）を切り出す
+        $semiParts = Split-OutsideBraces $val ([char]';') $false
+        if ($semiParts.Count -ge 2) {
+            $cut = $semiParts.Count
+            while ($cut -gt 1) {
+                $seg = $semiParts[$cut - 1].Trim()
+                $eq = $seg.IndexOf('=')
+                if ($eq -le 0) { break }
+                $ok = $seg.Substring(0, $eq).Trim().ToLowerInvariant().Replace('-', '_')
+                if (-not $script:KnownCtrlOptKeys.Contains($ok)) { break }
+                $cut--
+            }
+            if ($cut -lt $semiParts.Count) {
+                for ($oi = $cut; $oi -lt $semiParts.Count; $oi++) {
+                    $seg = $semiParts[$oi].Trim()
+                    $eq = $seg.IndexOf('=')
+                    $ok = $seg.Substring(0, $eq).Trim().ToLowerInvariant().Replace('-', '_')
+                    $inlineOpts[$ok] = $seg.Substring($eq + 1).Trim()
+                }
+                $kept = New-Object System.Collections.Generic.List[string]
+                for ($oi = 0; $oi -lt $cut; $oi++) { $kept.Add($semiParts[$oi]) }
+                $val = ($kept.ToArray() -join ';').Trim()
+            }
+        }
+        if (-not $dispName -and (@('loop', 'runtime', 'throughput') -ccontains $type) -and ($val -match '^([^:${}]+):(.+)$')) {
             $val = $Matches[1].Trim()
             $dispName = $Matches[2].Trim()
         }
     }
     $uid = 'inline:' + $raw
-    $spec = New-ValidatedController $uid '' '' $type $dispName $true $scope $val @{} '' $where $true $ctrlCtx.props
+    $spec = New-ValidatedController $uid '' '' $type $dispName $true $scope $val $inlineOpts '' $where $true $ctrlCtx.props $ctrlCtx.cfg
     $spec.used = $true
     $ctrlCtx.inline_cache[$raw] = $spec
     return $spec
@@ -5661,6 +9045,25 @@ function Get-ThinkSpec([string]$v, [string]$where, $cfg) {
     Write-Warn ($where + ': 思考時間「' + $v + '」は 3000 / 2000-5000 / 0 の形で記入してください（既定値を使います）')
     return $null
 }
+# リクエスト前待機(ms)の列（空欄・0 → $null / 数値 → @(ms, 0) / 最小-最大 → @(最小, 幅)）
+function Get-PreWaitSpec([string]$v, [string]$where) {
+    $t = $v.Trim()
+    if ($t -ceq '') { return $null }
+    $m = [regex]::Match($t, '^([0-9]{1,9})\s*[-～〜~－–—]\s*([0-9]{1,9})$')
+    if ($m.Success) {
+        $a = [long]$m.Groups[1].Value; $b = [long]$m.Groups[2].Value
+        if ($b -lt $a) { Write-Warn ($where + ': リクエスト前待機「' + $v + '」は 最小-最大 の順に記入してください（入れ替えて使います）'); $x = $a; $a = $b; $b = $x }
+        if ($a -eq 0L -and $b -eq 0L) { return $null }
+        return @($a, ($b - $a))
+    }
+    if ([regex]::IsMatch($t, '^[0-9]{1,9}$')) {
+        $a = [long]$t
+        if ($a -eq 0L) { return $null }
+        return @($a, 0L)
+    }
+    Write-Warn ($where + ': リクエスト前待機「' + $v + '」は 1000 / 500-1500 / 0 の形で記入してください（無視します）')
+    return $null
+}
 # 画面一覧の 1 行を確かめて、JMX の生成に使う形にする。使えない行は $null
 function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
     $where = [string]$rec._row + '行目'
@@ -5689,15 +9092,20 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
             $stepInc = Get-StepType ([string]$rec['step_type'])
             if ($null -eq $stepInc) { Write-Warn ($where + ': 処理区分「' + $rec['step_type'] + '」は ログイン / 業務 / ログアウト のいずれかで記入してください（業務として扱います）'); $stepInc = 'business' }
             $enInc = $true
-            if ($rec['enabled']) { $eb = Parse-Bool $rec['enabled']; if ($null -ne $eb) { $enInc = [bool]$eb } }
+            if ($rec['enabled']) {
+                $eb = Parse-Bool $rec['enabled']
+                if ($null -eq $eb) { Write-Warn ($where + ': 有効「' + $rec['enabled'] + '」は Y / N で記入してください（Y として扱います）') }
+                else { $enInc = [bool]$eb }
+            }
             return @{
                 row = $rec._row; no = $no; where = $where; enabled = $enInc; step = $stepInc; type = 'page'
                 screen_id = ''; screen_name = ''; action = ''; name = 'Include'; method = ''; url = ''; scheme = ''; host = ''; port = ''; path = ''; rawpath = ''
                 args = (New-Object System.Collections.Generic.List[object]); files = (New-Object System.Collections.Generic.List[object])
-                body = ''; kind = ''; headers = (New-Object System.Collections.Generic.List[object]); embedded = $false; think = @(0L, 0L)
+                body = ''; kind = ''; headers = (New-Object System.Collections.Generic.List[object]); embedded = $false; think = @(0L, 0L); pre_wait = $null
                 max_ms = -1; statuses = (New-Object System.Collections.Generic.List[string]); texts = (New-Object System.Collections.Generic.List[string])
                 error_texts = (New-Object System.Collections.Generic.List[string]); regex = (New-Object System.Collections.Generic.List[object])
                 css = (New-Object System.Collections.Generic.List[object]); json = (New-Object System.Collections.Generic.List[object])
+                adds = (New-Object System.Collections.Generic.List[object]); required = ''
                 pre = ''; post = ''; comment = [string]$rec['comment']; hostref = $null; id = ''; label = ''
                 screen_ctrls = $screenCtrls; req_ctrls = $reqCtrls; is_include = $true; is_debug = $false; debug_sampler = $null
                 step_blank = (-not ([string]$rec['step_type']).Trim())
@@ -5730,10 +9138,11 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
                 row = $rec._row; no = $no; where = $where; enabled = ($enDbg -and [bool]$debugSpec.enabled); step = $stepDbg; type = 'debug'
                 screen_id = $scId; screen_name = $scNm; action = $scAc; name = $dbgLabel; method = ''; url = ''; scheme = ''; host = ''; port = ''; path = ''; rawpath = ''
                 args = (New-Object System.Collections.Generic.List[object]); files = (New-Object System.Collections.Generic.List[object])
-                body = ''; kind = ''; headers = (New-Object System.Collections.Generic.List[object]); embedded = $false; think = @(0L, 0L)
+                body = ''; kind = ''; headers = (New-Object System.Collections.Generic.List[object]); embedded = $false; think = @(0L, 0L); pre_wait = $null
                 max_ms = -1; statuses = (New-Object System.Collections.Generic.List[string]); texts = (New-Object System.Collections.Generic.List[string])
                 error_texts = (New-Object System.Collections.Generic.List[string]); regex = (New-Object System.Collections.Generic.List[object])
                 css = (New-Object System.Collections.Generic.List[object]); json = (New-Object System.Collections.Generic.List[object])
+                adds = (New-Object System.Collections.Generic.List[object]); required = ''
                 pre = ''; post = ''; comment = [string]$rec['comment']; hostref = $null; id = ''; label = ''
                 screen_ctrls = $screenCtrls; req_ctrls = $reqCtrls; is_include = $false; is_debug = $true; debug_sampler = $debugSpec
                 step_blank = (-not ([string]$rec['step_type']).Trim())
@@ -5741,6 +9150,9 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
         }
         Write-Warn ($where + ': URL が空のためスキップします')
         return $null
+    }
+    if ($hasInclude) {
+        Write-Warn ($where + ': Include コントローラは URL 空欄の単独行に指定してください（URL のある行では外部 JMX 読み込みに子要素を置かないでください）')
     }
     $enabled = $true
     if ($rec['enabled']) {
@@ -5815,7 +9227,19 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
             else { $kind = 'raw' }
         } else { $kind = $bt }
     }
-    if ($kind -ceq 'form' -or $kind -ceq 'multipart') { $args2 = Get-RequestArguments (Split-Pairs $body) ($kind -ceq 'multipart') }
+    if ($kind -ceq 'form') {
+        $args2 = Get-RequestArguments (Split-Pairs $body) $false
+    } elseif ($kind -ceq 'multipart') {
+        # multipart は改行区切りのみ（値に & を含むファイル名・入力値を誤分割しない）
+        $mpPairs = New-Object System.Collections.Generic.List[object]
+        foreach ($line in (NormNl $body).Split([char]10)) {
+            $p2 = $line.Trim()
+            if (-not $p2) { continue }
+            $eq = $p2.IndexOf('=')
+            if ($eq -ge 0) { $mpPairs.Add(@($p2.Substring(0, $eq).Trim(), $p2.Substring($eq + 1).Trim())) } else { $mpPairs.Add(@($p2, '')) }
+        }
+        $args2 = Get-RequestArguments $mpPairs $true
+    }
     # multipart の「名前=@ファイルのパス」（;type=MIME 可）は添付ファイル（HTTPsampler.Files）にする
     $files = New-Object System.Collections.Generic.List[object]
     if ($kind -ceq 'multipart') {
@@ -5836,18 +9260,22 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
     }
     if ($kind -ceq 'json') { $body = [regex]::Replace($body, '("(?:[^"\\]|\\.)*")|\u3000', { param($m) if ($m.Groups[1].Success) { $m.Value } else { ' ' } }) }
     $hasHeader = { param($name) foreach ($h in $headers) { if (([string]$h[0]).ToLowerInvariant() -ceq $name.ToLowerInvariant()) { return $true } }; return $false }
+    $hasHeaderOrCommon = {
+        param($name)
+        if (& $hasHeader $name) { return $true }
+        $ln = $name.ToLowerInvariant()
+        foreach ($h in $cfg['_common_headers']) { if (([string]$h[0]).ToLowerInvariant() -ceq $ln) { return $true } }
+        return $false
+    }
     $ctype = ''
     if ($kind -ceq 'json') { $ctype = 'application/json' } elseif ($kind -ceq 'xml') { $ctype = 'application/xml' }
-    if ($ctype -and -not (& $hasHeader 'Content-Type')) {
-        $inCommon = $false
-        foreach ($h in $cfg['_common_headers']) { if (([string]$h[0]).ToLowerInvariant() -ceq 'content-type') { $inCommon = $true } }
-        if (-not $inCommon) { $headers.Add(@('Content-Type', $ctype)) }
-    }
+    if ($ctype -and -not (& $hasHeaderOrCommon 'Content-Type')) { $headers.Add(@('Content-Type', $ctype)) }
     if ($rtype -ceq 'ajax') {
-        if (-not (& $hasHeader 'X-Requested-With')) { $headers.Add(@('X-Requested-With', 'XMLHttpRequest')) }
-        if (-not (& $hasHeader 'Accept')) { $headers.Add(@('Accept', $script:AjaxAccept)) }
+        if ([bool]$cfg['ajax_requested_with'] -and -not (& $hasHeaderOrCommon 'X-Requested-With')) { $headers.Add(@('X-Requested-With', 'XMLHttpRequest')) }
+        $ajaxAcc = [string]$cfg['ajax_accept']
+        if ($ajaxAcc -and -not (& $hasHeaderOrCommon 'Accept')) { $headers.Add(@('Accept', $ajaxAcc)) }
         $th = [string]$cfg['token_header_name']
-        if ($th -and $el['token_carry'].on -and (@('POST', 'PUT', 'PATCH', 'DELETE') -ccontains $method) -and -not (& $hasHeader $th)) { $headers.Add(@($th, '${CSRF_TOKEN}')) }
+        if ($th -and $el['token_carry'].on -and (@('POST', 'PUT', 'PATCH', 'DELETE') -ccontains $method) -and -not (& $hasHeaderOrCommon $th)) { $headers.Add(@($th, '${CSRF_TOKEN}')) }
     }
     $embedded = $false
     if ($el['embedded_resources'].on) {
@@ -5910,6 +9338,7 @@ function Normalize-Row($rec, [int]$index, $cfg, $el, $ctrlCtx = $null) {
         name = $name; method = $method; url = $full; scheme = $p.scheme; host = $p.host; port = $p.port; path = $path; rawpath = $p.path
         args = $args2; files = $files; body = $rawBody; kind = $kind; headers = $headers; embedded = $embedded
         think = (Get-ThinkSpec ([string]$rec['think_ms']) $where $cfg)
+        pre_wait = (Get-PreWaitSpec ([string](Get-Prop $rec 'pre_wait_ms' $(if ($rec.ContainsKey('pre_wait_ms')) { $rec['pre_wait_ms'] } else { '' }))) $where)
         max_ms = $maxMs; statuses = $statuses; texts = $texts; error_texts = $errTexts
         regex = $regex; css = $css; json = $json; adds = $adds; required = ($required -join ' ')
         pre = [string]$rec['pre_script']; post = [string]$rec['post_script']; comment = [string]$rec['comment']
@@ -5968,7 +9397,10 @@ function Group-Rows($rows, $cfg, $el) {
         if ($null -ne $cur -and -not $cur.is_include -and -not $cur.is_debug -and $hasKey -and $cur.key -ceq $key) {
             if ($cur.ctrl_key -ceq $ckey) {
                 $cur.rows.Add($r)
-                if ($r.step -cne $cur.step) { Write-Warn ($r.where + ': 同じ画面操作（' + $cur.label + '）の中で処理区分が違います（最初の行の「' + $script:StepLabels[$cur.step] + '」として扱います）') }
+                if ($r.step -cne $cur.step) {
+                    Write-Warn ($r.where + ': 同じ画面操作（' + $cur.label + '）の中で処理区分が違います（最初の行の「' + $script:StepLabels[$cur.step] + '」として扱います）')
+                    $r.step = $cur.step
+                }
                 continue
             } else {
                 Write-Warn ($r.where + ': 同じ画面操作（' + $cur.label + '）の中で画面操作単位のコントローラ指定が異なるため、別の画面操作として分けます（同じコントローラにまとめる場合は同じコントローラIDを記入してください）')
@@ -5988,15 +9420,20 @@ function Group-Rows($rows, $cfg, $el) {
     foreach ($g in $groups) {
         if ($g.is_include -or $g.is_debug) { continue }
         $k = 1
-        $think = $null
+        $enabledThink = $null
+        $anyThink = $null
         $anyOn = $false
         foreach ($r in $g.rows) {
             $r.id = $g.gid + '-' + $k
             $r.label = $r.id + '_' + $r.name
-            if ($null -ne $r.think) { $think = $r.think }
+            if ($null -ne $r.think) {
+                $anyThink = $r.think
+                if ($r.enabled) { $enabledThink = $r.think }
+            }
             if ($r.enabled) { $anyOn = $true }
             $k++
         }
+        $think = if ($null -ne $enabledThink) { $enabledThink } else { $anyThink }
         if ($null -eq $think) { $think = @([long]$cfg['think_time_ms'], [long]$cfg['think_time_random_ms']) }
         $g.think = $think
         $g.enabled = $anyOn
@@ -6159,15 +9596,26 @@ function Request-Node($r, $cfg, $el, $ctx) {
     $kids = New-Object System.Collections.Generic.List[object]
     $ids = @{ ID = $r.id }
     if ($r.headers.Count -gt 0) { $kids.Add((JNode (Header-Manager (Nm 'req_headers' '' $el $ids) $r.headers $script:CM.req_headers) $null)) }
+    if ($r.ContainsKey('pre_wait') -and $null -ne $r.pre_wait) {
+        $pwText = Get-ThinkText $r.pre_wait
+        if ([long]$r.pre_wait[1] -le 0L) {
+            $msStr = [string]$r.pre_wait[0]
+            $kids.Add((JNode (JObj 'ConstantTimer' 'ConstantTimerGui' 'ConstantTimer' (Nm 'req_pre_wait' '' $el @{ ID = $r.id; TEXT = $pwText }) $true @(, (PStr 'ConstantTimer.delay' $msStr)) (Fill $script:CM.req_pre_wait @{ TEXT = $pwText })) $null))
+        } else {
+            $kids.Add((JNode (JObj 'UniformRandomTimer' 'UniformRandomTimerGui' 'UniformRandomTimer' (Nm 'req_pre_wait_rand' '' $el @{ ID = $r.id; TEXT = $pwText }) $true @(
+                            (PStr 'ConstantTimer.delay' ([string]$r.pre_wait[0])),
+                            (PStr 'RandomTimer.range' ([string]$r.pre_wait[1]))) (Fill $script:CM.req_pre_wait @{ TEXT = $pwText })) $null))
+        }
+    }
     if ($r.pre) { $kids.Add((JNode (Jsr223 'JSR223PreProcessor' (Nm 'req_pre' '' $el $ids) $true '' $r.pre $script:CM.req_pre) $null)) }
     if ($r.required) {
         $kids.Add((JNode (Jsr223 'JSR223PostProcessor' (Nm 'req_reset' '' $el $ids) $true $r.required $script:SC.reset_required $script:CM.req_reset) $null))
     }
     foreach ($x in $r.regex) {
         $template = '$0$'
-        # 取り出す範囲の ( があれば、その部分を使う（\( と [(] は文字の「(」なので除いて調べる）
+        # 取り出す範囲の ( があれば、その部分を使う（\( と [(] は文字の「(」なので除いて調べる。名前付きキャプチャ (?<name>...) も有効）
         $bare = [regex]::Replace([string]$x[1], '(?s)\\.|\[\^?\]?(?:\\.|[^\]\\])*\]', '')
-        if ([regex]::IsMatch($bare, '\((?!\?)')) { $template = '$1$' }
+        if ([regex]::IsMatch($bare, '\((?!\?(?!<[A-Za-z]))')) { $template = '$1$' }
         $mn = '1'
         if ($x.Length -ge 3 -and [string]$x[2]) { $mn = [string]$x[2] }
         $rcmt = Fill $script:CM.req_regex @{ VAR = $x[0] }
@@ -6204,14 +9652,16 @@ function Request-Node($r, $cfg, $el, $ctx) {
     }
     if ($r.post) { $kids.Add((JNode (Jsr223 'JSR223PostProcessor' (Nm 'req_post' '' $el $ids) $true '' $r.post $script:CM.req_post) $null)) }
     Add-Assertions $kids $r $el
+    $reqAct = [string]$cfg['required_extract_failure_action']
     if ($r.required) {
-        $kids.Add((JNode (Jsr223 'JSR223Assertion' (Nm 'req_required' '' $el $ids) $true $r.required $script:SC.check_required $script:CM.req_required) $null))
+        $reqParam = if ($reqAct -ceq 'next_iteration') { $r.required } else { $reqAct + '|' + $r.required }
+        $kids.Add((JNode (Jsr223 'JSR223Assertion' (Nm 'req_required' '' $el $ids) $true $reqParam $script:SC.check_required $script:CM.req_required) $null))
     }
     if ($r.ContainsKey('judge') -and $r.judge) {
         $act = [string]$cfg['login_failure_action']
         # 必須抽出で反復が終わるとログイン区間の最終行まで進まないため、この行で失敗を数える。
         $onError = $cfg['on_sample_error']
-        if ($r.required -and $onError -ceq 'continue') { $onError = 'startnextloop' }
+        if ($r.required -and $reqAct -ceq 'next_iteration' -and $onError -ceq 'continue') { $onError = 'startnextloop' }
         $kids.Add((JNode (Jsr223 'JSR223Assertion' (Nm 'login_judge' 'login_control' $el @{ ID = $r.id }) $el['login_control'].enabled ($act + '|' + $r.judge + '|' + $onError) $script:SC.login_judge (Cm 'login_judge' 'login_control' $el @{ ACTION = $act })) $null))
     }
     return (JNode (JObj 'HTTPSamplerProxy' 'HttpTestSampleGui' 'HTTPSamplerProxy' $r.label ([bool]$r.enabled) $props $comment) $kids)
@@ -6251,7 +9701,7 @@ function Request-Nodes($r, $cfg, $el, $ctx) {
     if ($null -ne $ds -and ($ds.pos -ceq 'after' -or $ds.pos -ceq 'both')) { $out.Add((& $mkDbg 'after')) }
     return ,$out
 }
-# ロジックコントローラ 1 個の JMX ノードを作る（JMeter 5.6.3 準拠）
+# ロジックコントローラ 1 個の JMX ノードを作る（JMeter 5.6.3 準拠）。戻り値: @{ node = 外側ノード; body = 子要素を追加する List }
 function Build-ControllerNode($c, $el, $cfg) {
     $p = $c.params
     $en = [bool]$c.enabled
@@ -6260,6 +9710,28 @@ function Build-ControllerNode($c, $el, $cfg) {
     if ($c.id) { $idPart = '（ID: ' + $c.id + '）' }
     $cmt = $el['logic_controller'].prefix + ' ロジックコントローラ' + $idPart + ': ' + $script:ControllerTypeNames[$c.type] + ' / ' + $scopeLabel + ' / ' + $c.summary
     if ($c.comment) { $cmt += "`n" + $c.comment }
+    if ($c.type -ceq 'poll') {
+        $tagId = if ($c.id) { $c.id } else { [string]$p['state_var'] }
+        $initParams = [string]$p['count_var'] + '|' + [string]$p['state_var']
+        $initNode = JNode (Jsr223 'JSR223Sampler' (Nm 'poll_init' '' $el @{ NAME = $tagId }) $true $initParams $script:SC.poll_init (Fill $script:CM.poll_init @{ VAR = [string]$p['state_var']; CVAR = [string]$p['count_var'] })) $null
+        $whileKids = New-Object System.Collections.Generic.List[object]
+        $iv = [long]$p['interval_ms']
+        if ($iv -gt 0L) {
+            if ([bool]$p['skip_first_wait']) {
+                $whileKids.Add((JNode (Jsr223 'JSR223Timer' (Nm 'poll_timer' '' $el @{ NAME = $tagId; MS = [string]$iv }) $true ([string]$p['count_var'] + '|' + [string]$iv) $script:SC.poll_timer (Fill $script:CM.poll_timer @{ MS = [string]$iv })) $null))
+            } else {
+                $whileKids.Add((JNode (JObj 'ConstantTimer' 'ConstantTimerGui' 'ConstantTimer' (Nm 'poll_ctimer' '' $el @{ NAME = $tagId; MS = [string]$iv }) $true @(, (PStr 'ConstantTimer.delay' ([string]$iv))) (Fill $script:CM.poll_ctimer @{ MS = [string]$iv })) $null))
+            }
+        }
+        $chkParams = [string]$p['count_var'] + '|' + [string]$p['max_count'] + '|' + [string]$p['state_var'] + '|' +
+            [string]$p['done_values'] + '|' + [string]$p['fail_values'] + '|' +
+            $(if ([bool]$p['fail_on_timeout']) { 'true' } else { 'false' }) + '|' + [string]$p['fail_action'] + '|' +
+            $(if ([bool]$p['invert']) { 'true' } else { 'false' })
+        $whileKids.Add((JNode (Jsr223 'JSR223Assertion' (Nm 'poll_check' '' $el @{ NAME = $tagId }) $true $chkParams $script:SC.poll_check (Fill $script:CM.poll_check @{ MAX = [string]$p['max_count']; VAR = [string]$p['state_var'] })) $null))
+        $whileNode = JNode (JObj 'WhileController' 'WhileControllerGui' 'WhileController' (Nm 'poll_while' '' $el @{ NAME = $tagId }) $true @(, (PStr 'WhileController.condition' ([string]$p['condition']))) $cmt) $whileKids
+        $wrapNode = JNode (JObj 'GenericController' 'LogicControllerGui' 'GenericController' $c.name $en @() $cmt) @($initNode, $whileNode)
+        return @{ node = $wrapNode; body = $whileNode.kids }
+    }
     $obj = $null
     switch -CaseSensitive ($c.type) {
         'loop' {
@@ -6333,7 +9805,13 @@ function Build-ControllerNode($c, $el, $cfg) {
                 , (PStr 'IncludeController.includepath' ([string]$p['include_path']))) $cmt
         }
     }
-    return (JNode $obj $null)
+    $nd = JNode $obj $null
+    if ($p.ContainsKey('interval_ms') -and [long]$p['interval_ms'] -gt 0L) {
+        $msStr = [string]$p['interval_ms']
+        $tagId = if ($c.id) { $c.id } else { $c.type }
+        $nd.kids.Add((JNode (JObj 'ConstantTimer' 'ConstantTimerGui' 'ConstantTimer' (Nm 'ctrl_timer' '' $el @{ NAME = $tagId; MS = $msStr }) $true @(, (PStr 'ConstantTimer.delay' $msStr)) (Fill $script:CM.ctrl_timer @{ MS = $msStr })) $null))
+    }
+    return @{ node = $nd; body = $nd.kids }
 }
 # 要素の並びをコントローラ鎖で入れ子に組み立てる（画面操作単位・リクエスト単位で共通）
 # $wrapMultiChild = $true のとき、random / random_order / interleave / switch 直下の複数ノード（画面操作＋思考時間）を Simple Controller で 1 枝にまとめる
@@ -6344,20 +9822,20 @@ function Build-ControllerTree($items, [scriptblock]$getChain, [scriptblock]$getN
         $chain = @(& $getChain $item)
         $chainLen = $chain.Count
         $common = 0
-        while ($common -lt $stack.Count -and $common -lt $chainLen -and $stack[$common].uid -ceq $chain[$common].uid) { $common++ }
+        while ($common -lt $stack.Count -and $common -lt $chainLen -and $stack[$common].uid -ceq $chain[$common].uid -and $chain[$common].type -cne 'include') { $common++ }
         while ($stack.Count -gt $common) { $stack.RemoveAt($stack.Count - 1) }
         for ($k = $common; $k -lt $chainLen; $k++) {
             $c = $chain[$k]
-            $cn = Build-ControllerNode $c $el $cfg
-            if ($stack.Count -gt 0) { $target = $stack[$stack.Count - 1].node.kids } else { $target = $root }
-            $target.Add($cn)
-            $stack.Add(@{ uid = $c.uid; type = $c.type; node = $cn })
+            $built = Build-ControllerNode $c $el $cfg
+            if ($stack.Count -gt 0) { $target = $stack[$stack.Count - 1].body } else { $target = $root }
+            $target.Add($built.node)
+            $stack.Add(@{ uid = $c.uid; type = $c.type; node = $built.node; body = $built.body })
         }
         # Include の単独行は、行の「有効」= N を Include Controller に反映する（要素の有効・無効は attrs の 4 番目）
         if ($item.is_include -and -not $item.enabled -and $common -lt $chainLen -and $chain[$chainLen - 1].type -ceq 'include') { $stack[$stack.Count - 1].node.elem.attrs[3][1] = 'false' }
         $itemNodes = @(& $getNodes $item)
         if ($itemNodes.Count -gt 0) {
-            if ($stack.Count -gt 0) { $target = $stack[$stack.Count - 1].node.kids } else { $target = $root }
+            if ($stack.Count -gt 0) { $target = $stack[$stack.Count - 1].body } else { $target = $root }
             if ($wrapMultiChild -and $stack.Count -gt 0 -and (@('random', 'random_order', 'interleave', 'switch') -ccontains $stack[$stack.Count - 1].type) -and $itemNodes.Count -gt 1) {
                 $bname = [string]$item.label
                 if ($item.ContainsKey('gid') -and $item.gid) {
@@ -6466,8 +9944,9 @@ function Build-ScrnJmx($cfg, $rows, $groups, $el, $ctx, $ctrlCtx = $null) {
     $args2 = New-Object System.Collections.Generic.List[object]
     $udvSeen = New-Object 'System.Collections.Generic.HashSet[string]'
     $addUdv = {
-        param([string]$uName, [string]$uVal, [string]$uDesc)
+        param([string]$uName, [string]$uVal, [string]$uDesc, [string]$uSrc = '')
         if ($udvSeen.Add($uName)) { $args2.Add((Udv-Arg $uName $uVal $uDesc)) }
+        elseif ($uSrc) { Write-Warn ($uSrc + ': 共通変数「' + $uName + '」は既存の共通変数と重複しているため無視します') }
     }
     foreach ($h in $hosts) {
         & $addUdv $h.pv (PFun $h.pv $h.scheme) (Fill $script:CM.udv_protocol @{ VAR = $h.pv })
@@ -6489,16 +9968,17 @@ function Build-ScrnJmx($cfg, $rows, $groups, $el, $ctx, $ctrlCtx = $null) {
     }
     if ($null -ne $ctrlCtx -and $el['logic_controller'].on) {
         foreach ($cp in $ctrlCtx.props) {
-            $idLabel = [string]$cp[2]
-            if (-not $idLabel) { $idLabel = 'インライン' }
+            $cid = [string]$cp[2]
+            if ($cid -and $ctrlCtx.map.ContainsKey($cid) -and -not $ctrlCtx.map[$cid].used) { continue }
+            $idLabel = if ($cid) { $cid } else { 'インライン' }
             $desc = Fill $script:CM.udv_ctrl_prop @{ ID = $idLabel; TYPE = [string]$cp[3]; PARAM = [string]$cp[4]; VAR = [string]$cp[0] }
-            & $addUdv ([string]$cp[0]) (PFun ([string]$cp[0]) ([string]$cp[1])) $desc
+            & $addUdv ([string]$cp[0]) (PFun ([string]$cp[0]) ([string]$cp[1])) $desc ('ロジックコントローラ（' + $idLabel + '）')
         }
     }
     foreach ($uv in $cfg['_user_vars']) {
         $v = $uv[1]
         if (-not $v.Contains('${')) { $v = PFun $uv[0] $uv[1] }    # 変数・関数を含む値は、式のまま書く
-        & $addUdv $uv[0] $v (Fill $script:CM.udv_user @{ VAR = $uv[0] })
+        & $addUdv $uv[0] $v (Fill $script:CM.udv_user @{ VAR = $uv[0] }) '設定 user_variables'
     }
     $top.Add((JNode (JObj 'Arguments' 'ArgumentsPanel' 'Arguments' $script:N.udv $true @(, (PColl 'Arguments.arguments' $args2)) $script:CM.udv) $null))
     # ---- HTTP リクエスト初期値・ブラウザ共通ヘッダ・クッキー・キャッシュ・認証
@@ -6771,9 +10251,10 @@ function Get-CsvVariables($cfg, $el, [string]$outDir) {
     $full = Resolve-Data $cfg['csv_file'] $outDir
     $first = $null
     if (Test-DataPath $full 'Leaf') {
-        # 通常は先頭行だけで判定できる。BOM 付き UTF-16 も StreamReader で判別する。
-        # CP932 の可能性がある場合や、引用符の中に改行がある場合は従来の読み方を使う。
-        $reader = [System.IO.StreamReader]::new((FullPath $full), [System.Text.Encoding]::UTF8, $true)
+        # 設定 csv_encoding を優先して先頭行を読む（BOM があれば BOM の文字コードを優先）。
+        # 変換できない文字や引用符内の改行がある場合は自動判別にフォールバックする。
+        $csvEnc = Get-ContentEncoding ([string]$cfg['csv_encoding'])
+        $reader = [System.IO.StreamReader]::new((FullPath $full), $csvEnc, $true)
         try { $head = $reader.ReadLine() } finally { $reader.Dispose() }
         if ($null -ne $head -and ($head.Contains([char]0xFFFD) -or ($head.Split([char]'"').Length % 2 -eq 0))) {
             $head = (Read-TextAuto $full)[0]
@@ -6810,7 +10291,6 @@ function Get-CsvVariables($cfg, $el, [string]$outDir) {
 }
 
 # ----------------------------------------------------------------------------- ウォームアップ（warmup\。Windows 用のスクリプトと JMX の接続先）
-$script:Wup = $script:Spec.warmup
 $script:WuBlock = New-Object System.Text.RegularExpressions.Regex('<(HTTPSamplerProxy|ConfigTestElement)\b([^>]*?)(?<!/)>(.*?)</\1>',
     [System.Text.RegularExpressions.RegexOptions]::Singleline)
 $script:WuArg = New-Object System.Text.RegularExpressions.Regex('<elementProp\b[^>]*?\belementType="Argument"[^>]*?(?<!/)>(.*?)</elementProp>',
@@ -6856,27 +10336,87 @@ function Get-WuResolved([string]$v, $uv) {
     }
     return $v.Trim()
 }
-# JMX の HTTP リクエスト（空欄は HTTP リクエストの既定値）の接続先 → ウォームアップの対象（無効な HTTP リクエストは除く）。
+# JMX の HTTP リクエスト（空欄は HTTP リクエストの既定値）の接続先 → ウォームアップの対象（無効な要素および無効な親コントローラ配下は除く）。
 # 戻り値: @(対象の一覧 @(ホスト:ポート, JMX の書き方), 接続先を決められなかったものの JMX の書き方の一覧)。どちらも重複なし・出現順
 function Get-WuTargets([string]$text) {
     $uv = New-Object 'System.Collections.Generic.Dictionary[string,string]'
-    $enabledText = [regex]::Replace($text, '<Arguments\b[^>]*\benabled="false"[^>]*>.*?</Arguments>', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-    foreach ($m in $script:WuArg.Matches($enabledText)) {
-        $name = Get-WuProp $m.Groups[1].Value 'Argument.name'
-        if ($name -and -not $uv.ContainsKey($name)) { $uv[$name] = Get-WuProp $m.Groups[1].Value 'Argument.value' }
-    }
     $keys = @('domain', 'port', 'protocol')
     $dflt = @{ domain = ''; port = ''; protocol = '' }
     $reqs = New-Object System.Collections.Generic.List[object]
-    foreach ($m in $script:WuBlock.Matches($text)) {
-        $body = $m.Groups[3].Value
-        if (-not $body.Contains('HTTPSampler.domain') -or $m.Groups[2].Value -cmatch '\benabled="false"') { continue }
-        $vals = @{}
-        foreach ($k in $keys) { $vals[$k] = (Get-WuProp $body ('HTTPSampler.' + $k)).Trim() }
-        if ($m.Groups[1].Value -ceq 'ConfigTestElement') {
-            foreach ($k in $keys) { if (-not $dflt[$k]) { $dflt[$k] = $vals[$k] } }
-        } else {
-            $reqs.Add($vals)
+    $parsedXml = $false
+    try {
+        $rs = New-Object System.Xml.XmlReaderSettings
+        $rs.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $rs.XmlResolver = $null
+        $sr = New-Object System.IO.StringReader($text)
+        $xr = [System.Xml.XmlReader]::Create($sr, $rs)
+        $doc = New-Object System.Xml.XmlDocument
+        try { $doc.Load($xr) } finally { $xr.Dispose(); $sr.Dispose() }
+        $walkTree = {
+            param($treeNode)
+            if ($null -eq $treeNode) { return }
+            $kids = @($treeNode.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element })
+            $ki = 0
+            while ($ki -lt $kids.Count) {
+                $elNode = $kids[$ki]
+                $subTree = $null
+                if ($ki + 1 -lt $kids.Count -and $kids[$ki + 1].LocalName -ceq 'hashTree') {
+                    $subTree = $kids[$ki + 1]
+                    $ki += 2
+                } else { $ki++ }
+                if ($elNode.GetAttribute('enabled') -ceq 'false') { continue }
+                $ln = $elNode.LocalName
+                if ($ln -ceq 'Arguments') {
+                    foreach ($ep in $elNode.SelectNodes(".//elementProp[@elementType='Argument']")) {
+                        $an = ''; $av = ''
+                        foreach ($sp in $ep.ChildNodes) {
+                            if ($sp.NodeType -ne [System.Xml.XmlNodeType]::Element -or $sp.LocalName -cne 'stringProp') { continue }
+                            $pn = $sp.GetAttribute('name')
+                            if ($pn -ceq 'Argument.name') { $an = $sp.InnerText }
+                            elseif ($pn -ceq 'Argument.value') { $av = $sp.InnerText }
+                        }
+                        if ($an -and -not $uv.ContainsKey($an)) { $uv[$an] = $av }
+                    }
+                } elseif ($ln -ceq 'ConfigTestElement' -or $ln -ceq 'HTTPSamplerProxy') {
+                    $vals = @{ domain = ''; port = ''; protocol = '' }
+                    $hasDomProp = $false
+                    foreach ($sp in $elNode.ChildNodes) {
+                        if ($sp.NodeType -ne [System.Xml.XmlNodeType]::Element -or $sp.LocalName -cne 'stringProp') { continue }
+                        $pn = $sp.GetAttribute('name')
+                        if ($pn -ceq 'HTTPSampler.domain') { $vals.domain = $sp.InnerText.Trim(); $hasDomProp = $true }
+                        elseif ($pn -ceq 'HTTPSampler.port') { $vals.port = $sp.InnerText.Trim() }
+                        elseif ($pn -ceq 'HTTPSampler.protocol') { $vals.protocol = $sp.InnerText.Trim() }
+                    }
+                    if ($hasDomProp) {
+                        if ($ln -ceq 'ConfigTestElement') {
+                            foreach ($k in $keys) { if (-not $dflt[$k]) { $dflt[$k] = $vals[$k] } }
+                        } else {
+                            $reqs.Add($vals)
+                        }
+                    }
+                }
+                if ($null -ne $subTree) { & $walkTree $subTree }
+            }
+        }
+        $rootHt = $doc.DocumentElement.SelectSingleNode('hashTree')
+        if ($null -ne $rootHt) { & $walkTree $rootHt; $parsedXml = $true }
+    } catch { }
+    if (-not $parsedXml) {
+        $enabledText = [regex]::Replace($text, '<Arguments\b[^>]*\benabled="false"[^>]*>.*?</Arguments>', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+        foreach ($m in $script:WuArg.Matches($enabledText)) {
+            $name = Get-WuProp $m.Groups[1].Value 'Argument.name'
+            if ($name -and -not $uv.ContainsKey($name)) { $uv[$name] = Get-WuProp $m.Groups[1].Value 'Argument.value' }
+        }
+        foreach ($m in $script:WuBlock.Matches($text)) {
+            $body = $m.Groups[3].Value
+            if (-not $body.Contains('HTTPSampler.domain') -or $m.Groups[2].Value -cmatch '\benabled="false"') { continue }
+            $vals = @{}
+            foreach ($k in $keys) { $vals[$k] = (Get-WuProp $body ('HTTPSampler.' + $k)).Trim() }
+            if ($m.Groups[1].Value -ceq 'ConfigTestElement') {
+                foreach ($k in $keys) { if (-not $dflt[$k]) { $dflt[$k] = $vals[$k] } }
+            } else {
+                $reqs.Add($vals)
+            }
         }
     }
     $targets = New-Object System.Collections.Generic.List[object]
@@ -6939,13 +10479,13 @@ function Get-WuTargetsText([string]$jmxPath, [string]$text) {
 function Write-Warmup([string]$jmxPath, [bool]$force = $false) {
     $dir = [System.IO.Path]::GetDirectoryName((FullPath $jmxPath))
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($jmxPath)
-    $text = (New-Object System.Text.UTF8Encoding($false)).GetString([System.IO.File]::ReadAllBytes((FullPath $jmxPath)))
+    $text = $script:Utf8NoBom.GetString([System.IO.File]::ReadAllBytes((FullPath $jmxPath)))
     $wd = [string]$script:Wup.dir
     $sfx = [string]$script:Wup.targets_suffix
     $msg = $script:Wup.msg
     $files = New-Object System.Collections.Generic.List[object]
-    $files.Add(@('warmup.bat', ([string]$script:Wup.bat).Replace("`n", "`r`n")))
-    $files.Add(@('warmup.ps1', ([string]$script:Wup.ps1).Replace("`n", "`r`n")))
+    $files.Add(@('warmup.bat', (NormNl $script:WarmupBatText).Replace("`n", "`r`n")))
+    $files.Add(@('warmup.ps1', (NormNl $script:WarmupPs1Text).Replace("`n", "`r`n")))
     $files.Add(@(($stem + $sfx), (Get-WuTargetsText $jmxPath $text)))
     $created = New-Object System.Collections.Generic.List[string]
     $kept = New-Object System.Collections.Generic.List[string]
@@ -6971,10 +10511,10 @@ function Write-Warmup([string]$jmxPath, [bool]$force = $false) {
 }
 
 # ----------------------------------------------------------------------------- GUI 起動用のバッチと手順書
-# バッチの中に書く値（" と % を使えないため、使っている場合は空欄にして警告する）
+# バッチの中に書く値（" % & | < > ^ や改行を使えないため、使っている場合は空欄にして警告する）
 function Get-BatValue([string]$v, [string]$key) {
-    if ($v.Contains('"') -or $v.Contains('%') -or $v.Contains("`n")) {
-        Write-Warn ('設定 ' + $key + ' の値に " % または改行が含まれるため、GUI 起動用のバッチには書きません')
+    if ($v -match '["%&|<>^\r\n]') {
+        Write-Warn ('設定 ' + $key + ' の値に "、%、&、|、<、>、^ または改行が含まれるため、GUI 起動用のバッチには書きません')
         return ''
     }
     return $v
@@ -6983,7 +10523,7 @@ function Get-BatValue([string]$v, [string]$key) {
 function Write-GuiBat([string]$jmxPath, $cfg) {
     $jmx = [System.IO.Path]::GetFileName($jmxPath)
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($jmxPath)
-    $text = Fill $script:Spec.gui_bat @{ JMX = $jmx; STEM = $stem; VERSION = $script:ToolVersion
+    $text = Fill (NormNl $script:GuiBatText) @{ JMX = $jmx; STEM = $stem; VERSION = $script:ToolVersion
         JMETER_HOME = (Get-BatValue ([string]$cfg['jmeter_home']) 'jmeter_home'); JAVA_HOME = (Get-BatValue ([string]$cfg['java_home']) 'java_home')
         HEAP = (Get-BatValue ([string]$cfg['heap']) 'heap') }
     $text = $text.Replace("`r`n", "`n").Replace("`n", "`r`n")
@@ -7070,7 +10610,7 @@ function Write-GuiGuide([string]$jmxPath, $cfg, $el, $groups, $hosts, $ctx) {
     } else {
         $viewTree = '  ・結果ツリー（View Results Tree）: 差し込み要素 view_results_tree = OFF のため未生成'
     }
-    $text = Fill $script:Spec.gui_guide @{ GRAPHS = $graphs; VIEW_TREE = $viewTree; JMX = $jmx; STEM = $stem; VERSION = $script:ToolVersion; DATE = $ctx.date; INPUT = $ctx.input
+    $text = Fill (NormNl $script:GuiGuideText) @{ GRAPHS = $graphs; VIEW_TREE = $viewTree; JMX = $jmx; STEM = $stem; VERSION = $script:ToolVersion; DATE = $ctx.date; INPUT = $ctx.input
         THREADS = [string]$cfg['threads']; RAMP = [string]$cfg['ramp_up']; LOOPS = [string]$cfg['loops']; DURATION = $dur
         THINK = [string]$cfg['think_time_rate']; RESULT = ([string]$cfg['result_dir']).Replace('/', '\'); LOGIN = $loginText
         SCREENS = ($lines.ToArray() -join "`n"); HOSTS = ($hostLines.ToArray() -join "`n"); ELEMENTS = ($elLines.ToArray() -join "`n") }
@@ -7179,9 +10719,10 @@ function Build-TemplateXlsx([string]$path) {
     $r = 5
     foreach ($s in $script:Spec.sample_rows) {
         $lines = 1
+        $rowStyle = if ((Get-RowValue $s 'no').StartsWith('#', $script:Ord)) { 'hint' } else { 'cell' }
         for ($j = 0; $j -lt $n; $j++) {
             $v = Get-RowValue $s $cols[$j].key
-            Put-Cell $sh $r ($j + 1) $v 'cell'
+            Put-Cell $sh $r ($j + 1) $v $rowStyle
             $l = WrapLines $v ([int]$cols[$j].width)
             if ($l -gt $lines) { $lines = $l }
         }
@@ -7256,7 +10797,7 @@ function Build-TemplateXlsx([string]$path) {
     $sc.FitWidth = 1
     $ckeys = New-Object System.Collections.Generic.List[string]
     foreach ($c in $ccols) { $ckeys.Add($c.key) }
-    $ctrlTypes = 'loop,if,while,foreach,once,simple,throughput,switch,random,random_order,interleave,runtime,critical,transaction,include'
+    $ctrlTypes = 'loop,if,while,poll,foreach,once,simple,throughput,switch,random,random_order,interleave,runtime,critical,transaction,include'
     foreach ($pair in @(@('enabled', 'Y,N'), @('type', $ctrlTypes), @('scope', '画面操作,リクエスト'))) {
         $cl = ColLetter ($ckeys.IndexOf($pair[0]) + 1)
         $sc.Validations.Add(@(($cl + '5:' + $cl + $last), $pair[1]))
@@ -7327,7 +10868,7 @@ function Build-TemplateXlsx([string]$path) {
     }
     $se.FreezeRows = 3
     $se.FreezeCols = 3
-    $gdoc = Md-Parse (Expand-Md $script:Spec.template_guide_md)
+    $gdoc = Md-Parse (Expand-Md (NormNl $script:TemplateGuideMd))
     $sec = $gdoc.sections[0]
     $guide = Render-Section $script:Tpl.guide_sheet $sec.title $sec.blocks
     Save-Book @($sh, $sc, $st, $se, $guide) $path $script:Tpl.rows_title
@@ -7345,10 +10886,10 @@ function Write-Base64Of([string]$xlsxPath) {
 # 両方のガイドから同じ記入例を参照できるよう、章番号だけを切り替える。
 $script:AsyncDomMd = @'
 ## @@CHAPTER@@.非同期DOMと後続GET
-<!-- summary: ボタン押下後の通信から値を取り出し、JavaScript が作る GET を再現する手順 -->
+<!-- summary: ボタン押下後の通信から値を取り出し、JavaScript が作る GET や非同期ポーリングを Excel 定義で再現する手順 -->
 
 ### まず、GET に渡す値がどこで決まるかを調べる
-JMeter の HTTP リクエストはページ内の JavaScript を実行しません。結果ツリーで見えるのはサーバーが返した本文です。実行後に追加される iframe の src やリンクの href は、待ち時間を延ばしても元の応答には現れません。正規表現も CSS 抽出も、対象は受信した内容です。
+JMeter の HTTP リクエストはページ内の JavaScript を実行しません。結果ツリーで見えるのはサーバが返した本文です。実行後に追加される iframe の src やリンクの href は、待ち時間を延ばしても元の応答には現れません。正規表現も CSS 抽出も、対象は受信した内容です。
 
 1. ブラウザの開発者ツールで「ネットワーク」を開き、ログを保持して記録を消去します。ボタンを 1 回押し、書き換え後に発生する GET を「すべて」から探します。iframe は「ドキュメント」に出ることもあります。
 2. GET の「ヘッダー」「ペイロード」でパスとクエリ名・値を控えます。「開始元（Initiator）」をたどり、手前の POST や Fetch/XHR の「レスポンス」で値を探します。「要素（Elements）」には書き換え後の DOM が表示されます。
@@ -7360,27 +10901,40 @@ JMeter の HTTP リクエストはページ内の JavaScript を実行しませ�
 | POST や Ajax の JSON | JSON抽出 | 値を返す通信を 1 行にし、必要な項目を JSONPath で取り出します。下の例が基本です。 |
 | 応答に含まれる HTML 断片 | CSS抽出 | その断片を返す行で属性値を抽出します。URL 全体が届く場合は後述の後処理で分解します。 |
 | 入力値や JavaScript の計算 | 変数の組み合わせ | 固定部分と変数は GET のクエリ欄で連結します。加工が必要なら Groovy で計算します。 |
-| サーバーの処理完了後 | 回数を制限したポーリング | ブラウザと同じ状態確認 API を While で呼び、完了時だけ GET に進みます。 |
+| サーバの処理完了後 | 回数を制限したポーリング（`poll` / `while`） | 「ロジックコントローラ」シートで種別 `poll`（例: `STATUS=DONE`）を指定し、完了時だけ後続 GET に進みます。 |
 | ブラウザ内の状態だけで決まる | 実ブラウザでの確認 | 再現できる入力や通信がなければ、Selenium などで更新後の属性や実際の送信内容を確認します。 |
 
-### 基本例　ボタン押下、Ajax、プレビューの 3 行
+### Excel（scrn_definition.xlsx）での非同期設定一覧
+非同期通信（Fetch / XHR）、必須抽出の失敗時動作、リクエスト前待機、非同期完了ポーリングは、すべて `scrn_definition.xlsx` 上で設定できます（生成後の JMX を手動編集する必要はありません）。
+
+<!-- cols: 24,30,64 -->
+| シートと場所 | 設定・書き方 | 用途 |
+|---|---|---|
+| 画面一覧（`種別` 列） | `Ajax` | 画面から呼ぶ非同期通信として扱い、Ajax 向けヘッダ（設定で制御可）を付与し、埋め込みリソースは既定で取得しません |
+| 画面一覧（`正規表現抽出` / `CSS抽出` / `JSON抽出`） | `!変数名=式`（例: `!ITEM_ID=$.item.id`） | 必須抽出を指定します。取得できない場合、後続の誤った GET を防ぐためリクエストを失敗させ、既定で次の反復へ進みます |
+| 画面一覧（`リクエスト前待機(ms)` 列） | `1000` / `500-1500` | そのリクエスト送信直前の待機時間（ms）を定数タイマーまたは一様乱数タイマーとして自動配置します |
+| ロジックコントローラ（`種別` = `poll`） | 設定値 `STATUS=DONE`<br>オプション `interval_ms=1000`<br>`max=10`<br>`fail_values=ERROR` | 非同期処理の完了待ちポーリングを自動生成します（回数初期化・2回目以降の待機タイマー・最大回数超過やエラー状態の失敗判定を自動配置）。簡易書式 `req:poll:STATUS=DONE;interval_ms=1000;max=10` も使用可 |
+| ロジックコントローラ（`while` / `loop` / `foreach`） | オプション `interval_ms=1000` | 手動条件の `while` 等にも、各反復の前に待つ定数タイマーを Excel 定義から自動配置できます |
+| 設定（`■ 非同期・Ajax`） | `ajax_requested_with` / `ajax_accept` / `required_extract_failure_action` / `async_poll_interval_ms` / `async_poll_max_count` | Fetch API 向けに `X-Requested-With` 自動付与を無効化、Ajax の `Accept` ヘッダ変更、必須抽出失敗時の動作（`next_iteration` / `continue` / `stop_thread`）、`poll` の既定待機間隔・最大回数を変更します |
+
+### 基本例: ボタン押下、Ajax、プレビューの 3 行
 ボタンの応答は <div id="slot" data-ticket="T1"></div> です。Ajax が {"item":{"id":"007","label":"A+B"}} を返すと、JavaScript は商品番号に ITEM- を付けて iframe を追加します。ブラウザが送る GET は /preview?key=ITEM-007&label=A%2BB です。
 
 <!-- cols: 25,37,56 -->
 | 順番と種別 | メソッドと URL | 記入する列と内容 |
 |---|---|---|
-| 1　画面 | POST /prepare | CSS抽出<br>!TICKET=#slot@data-ticket |
-| 2　Ajax | GET /api/selection | クエリパラメータ<br>ticket=${TICKET}<br>JSON抽出（セル内で改行）<br>!ITEM_ID=$.item.id<br>!LABEL=$.item.label |
-| 3　画面 | GET /preview | クエリパラメータ<br>key=ITEM-${ITEM_ID}&label=${LABEL}<br>画面検証文字列<br>プレビュー完了 |
+| 1（画面） | POST /prepare | CSS抽出<br>!TICKET=#slot@data-ticket |
+| 2（Ajax） | GET /api/selection | クエリパラメータ<br>ticket=${TICKET}<br>JSON抽出（セル内で改行）<br>!ITEM_ID=$.item.id<br>!LABEL=$.item.label |
+| 3（画面） | GET /preview | クエリパラメータ<br>key=ITEM-${ITEM_ID}&label=${LABEL}<br>画面検証文字列<br>プレビュー完了 |
 
-- この例は input\async_dom.csv にあります。同じスレッドで上から順に実行し、cookie_manager を ON にします。自動表示までをまとめて測るため、3 行の画面ID・画面名・操作をそろえます。利用者が後でリンクを押す場合は、GET を別の操作にします。
-- POST が直接 JSON を返す場合は、その POST 行に JSON抽出を書き、中間の Ajax 行を省きます。通信のない DOM 操作に HTTP リクエストを追加する必要はありません。Ajax のヘッダ、送信データ、CSRF の渡し方は記録と照合します。
+- この例は `scrn_definition.xlsx` の「画面一覧」シート末尾にコメント行（`#非同期1`～`#非同期3`）として収録しており、先頭の `#` を外すだけで利用できます（CSV 版 `input\async_dom.csv` にも同じ例があります）。同じスレッドで上から順に実行し、`cookie_manager` を ON にします。自動表示までをまとめて測るため、3 行の画面ID・画面名・操作をそろえます。利用者が後でリンクを押す場合は、GET を別の操作にします。
+- POST が直接 JSON を返す場合は、その POST 行に JSON抽出を書き、中間の Ajax 行を省きます。通信のない DOM 操作に HTTP リクエストを追加する必要はありません。Ajax のヘッダ（Fetch API で `X-Requested-With` を送らない場合は設定 `ajax_requested_with=false`）、送信データ、CSRF の渡し方は記録と照合します。
 - GET の URL はパスだけにし、クエリパラメータ欄には変換前の値を変数で渡します。JMeter が送信時にエンコードします。${__urlencode(...)} を重ねたり、同じキーを URL にも書いたりしないでください。値に & が入る場合も変数で渡せます。
 
 ### 必須の値が取れないときに誤った GET を防ぐ
 - 正規表現抽出・CSS抽出・JSON抽出の変数名の先頭に ! を付けます。! は参照時には付けません。例として !ITEM_ID=$.item.id を ${ITEM_ID} で参照します。! のない従来の指定は、見つからなければ NOT_FOUND になります。
 - 必須変数は応答受信後、抽出直前に初期化します。抽出・変数加算・後処理後に未設定、空、空白だけ、NOT_FOUND のいずれかなら、そのリクエストを失敗にします。結果ツリーの「アサーション結果」で変数名を確認できます。0 は有効です。
-- 必須抽出を指定した行が失敗すると、on_sample_error が continue でも、そのスレッドはこの反復の残りを飛ばします。ログアウトも飛ぶため注意してください。停止設定は引き続き有効です。画面検証の差し込みを OFF にしても必須抽出は有効です。
+- 必須抽出を指定した行が失敗した場合の動作は、設定 `required_extract_failure_action` で選べます（既定 `next_iteration` = `on_sample_error` が `continue` でもこの反復の残りを飛ばす / `continue` = 失敗記録のみで続行 / `stop_thread` = スレッドを停止）。`next_iteration` ではログアウトも飛ぶため注意してください。画面検証の差し込みを OFF にしても必須抽出は有効です。
 - !ID[2]=式 のような 1 件指定に使えます。全件指定の [-1] や [*] とは併用できません。別の抽出や後処理で同じ変数を上書きしないでください。If 等で抽出元の行を飛ばす場合は後続 GET も同じ条件の内側に置きます。
 
 ### HTML 断片や URL 全体が返る場合
@@ -7404,30 +10958,42 @@ try {
 
 ### JavaScript がパラメータを計算する場合
 - 入力値をそのまま送る場合は、ボタンの送信データと GET のクエリで同じテストデータ変数を使います。例は keyword=${KEYWORD} です。時刻や UUID は、実際にブラウザがその形式で発行する場合だけ使います。
-- 連結には key=${SHOP}-${ITEM_ID}、次の番号には抽出行の「変数加算」で NEXT_ID=ITEM_ID+1 を指定して GET に id=${NEXT_ID} を使います。サーバー発行値は毎回その応答から取り出します。
+- 連結には key=${SHOP}-${ITEM_ID}、次の番号には抽出行の「変数加算」で NEXT_ID=ITEM_ID+1 を指定して GET に id=${NEXT_ID} を使います。サーバ発行値は毎回その応答から取り出します。
 - 例として小文字の商品コードを大文字に直す場合は、!ITEM_ID=$.item.id を抽出する行の「後処理スクリプト」に下記を記入し、GET に key=${KEY} を指定します。値はスレッドごとに vars に保存します。Groovy のコード内に応答値を直接展開しないでください。
 ```
 def id = vars.get('ITEM_ID')
 vars.put('KEY', 'ITEM-' + (id ?: '').toUpperCase(Locale.ROOT))
 ```
 
-### サーバーの完了を待つ場合
-ブラウザが状態確認を繰り返す場合だけ使います。以下は PENDING の間、最大 10 回確認する例です。logic_controller を ON、on_sample_error を startnextloop にします。
+### サーバの完了を待つ場合（方法 1: Excel の `poll` コントローラを使う・推奨）
+ブラウザが状態確認 API を繰り返す場合は、Excel の「ロジックコントローラ」シートの種別 `poll`（または画面一覧の簡易書式 `req:poll:...`）を使うと、Groovy スクリプトを書かずにポーリング・待機間隔・最大回数上限・エラー状態検出を自動生成できます。
+
+1. 「ロジックコントローラ」シートに以下を 1 行記入します（`logic_controller` を ON にします。テンプレートの `#例5` がひな形です）。
+   - コントローラID: `LC05` ／ コントローラ種別: `poll` ／ 適用単位: `リクエスト` ／ 設定値: `STATUS=DONE`
+   - オプション: `interval_ms=1000;max=10;fail_values=ERROR,FAILED`（省略時は設定 `async_poll_interval_ms` / `async_poll_max_count` を使用）
+2. 「画面一覧」シートに 3 行を記入します（同じ画面ID・画面名・操作にそろえると、完了後のプレビュー表示までを 1 つの画面操作として計測できます）。
+   - 1 行目（Ajax / POST `/api/job/start`）: JSON抽出に `!JOB_ID=$.jobId`
+   - 2 行目（Ajax / GET `/api/job/status`）: コントローラに `LC05`（または簡易書式 `req:poll:STATUS=DONE;interval_ms=1000;max=10;fail_values=ERROR`）、クエリパラメータに `job=${JOB_ID}`、JSON抽出に `STATUS=$.status` と `RESULT_ID=$.id`（完了まで返らない `RESULT_ID` には `!` を付けない）
+   - 3 行目（画面 / GET `/preview`）: コントローラ空欄、クエリパラメータに `id=${RESULT_ID}`
+3. 生成される JMX では、`poll` の直前に状態変数・回数の初期化（JTL 非記録）、ループ内に 2 回目以降の待機タイマー、各回の完了 / エラー / 最大回数超過の自動判定が配置されます。再生成してもタイマーや判定は維持されます。
+
+### サーバの完了を待つ場合（方法 2: `while` で独自条件を書く）
+複数変数の組み合わせなど複雑な継続条件が必要な場合は、`while` コントローラと後処理スクリプトを組み合わせます。以下は PENDING の間、最大 10 回確認する例です。logic_controller を ON、on_sample_error を startnextloop にします。
 1. 開始 POST の JSON抽出を !JOB_ID=$.jobId にし、後処理スクリプトで回数と状態を毎回初期化します。
 ```
 vars.put('COUNT', '0')
 vars.put('STATE', 'PENDING')
 ```
 2. 状態確認の Ajax 行を GET /status、クエリを job=${JOB_ID}、JSON抽出を !STATE=$.status と RESULT_ID=$.id の 2 行、変数加算を COUNT=COUNT+1 とします。完了まで返らない RESULT_ID に ! は付けません。
-3. その行の「コントローラ」に下記を記入し、生成後は状態確認の HTTP リクエスト直下に定数タイマー（例 1000 ms）を置きます。間隔は実際の通信に合わせます。JMX を再生成すると手動で追加したタイマーは消えます。
+3. その行の「コントローラ」に下記を記入します（`;interval_ms=1000` を付けると定数タイマーも自動生成されるため、JMX 再生成後に手動で追加する必要はありません）。間隔は実際の通信に合わせます。
 ```
-req:while:${__groovy(vars.get('STATE') == 'PENDING' && vars.get('COUNT').toInteger() < 10)}
+req:while:${__groovy(vars.get('STATE') == 'PENDING' && ((vars.get('COUNT') ?: '0') as int) < 10)};interval_ms=1000
 ```
 4. 状態確認の「後処理スクリプト」に下記を記入します。エラーや回数超過、完了時の ID 欠落は失敗です。While の外側に GET /preview を置き、クエリを id=${RESULT_ID} とします。
 ```
 def state = vars.get('STATE')
 def id = vars.get('RESULT_ID')
-def waiting = state == 'PENDING' && vars.get('COUNT').toInteger() < 10
+def waiting = state == 'PENDING' && ((vars.get('COUNT') ?: '0') as int) < 10
 def ready = state == 'DONE' && id?.trim() && id != 'NOT_FOUND'
 if (!waiting && !ready) {
     prev.setSuccessful(false)
@@ -7437,7 +11003,7 @@ if (!waiting && !ready) {
 
 ### ブラウザでしか決まらない場合
 ブラウザのストレージや複雑な描画処理に依存し、通信や計算から値を再現できない場合は、Selenium WebDriver などで少数のブラウザを操作します。ログイン、ボタン押下の順に進め、対象要素の src や href が前回と異なる有効な値になるまで上限時間を設けて待ちます。
-iframe が自動で GET を送る場合はブラウザでその通信を確認し、同じ GET を二重に送らないでください。ブラウザと JMeter の Cookie は自動共有されません。画面描画の確認と HTTP の負荷測定は分けて行います。
+iframe が自動で GET を送る場合はブラウザでその通信を確認し、同じ GET を二重に送らないでください。ブラウザと JMeter のクッキーは自動共有されません。画面描画の確認と HTTP の負荷測定は分けて行います。
 
 ### JMeter の画面で手動設定する場合
 1. HTTP クッキーマネージャをスレッドグループに置き、同じスレッドに POST、Ajax、GET の HTTP リクエストを実行順に置きます。抽出器は値を返した HTTP リクエストの子に置きます。
@@ -7450,8 +11016,8 @@ ${__groovy('ITEM_ID LABEL'.split(' ').every { vars.get(it)?.trim() && vars.get(i
 ### 1 スレッドで照合する
 - THREADS=1、LOOPS=1 で開始します。抽出する行の「デバッグサンプラー」を「後」にし、結果ツリーで変数、GET の送信 URL、戻った画面の内容を順に確認します。抽出に失敗して次の反復へ進んだ場合は、抽出元のアサーション結果を見ます。
 - 値が変わる入力で繰り返し、前回の値や %252B などの二重エンコードがないか調べます。動作確認後はデバッグサンプラーを外します。結果ツリーやログには認証情報が含まれる場合があるため、共有前に確認してください。
-- 参照資料　https://jmeter.apache.org/index.html　https://jmeter.apache.org/usermanual/component_reference.html
-- ブラウザの待機条件　https://www.selenium.dev/documentation/webdriver/waits/
+- 参照資料: https://jmeter.apache.org/index.html ／ https://jmeter.apache.org/usermanual/component_reference.html
+- ブラウザの待機条件: https://www.selenium.dev/documentation/webdriver/waits/
 '@
 
 # 設定項目の一覧を Markdown の表にする
@@ -7540,13 +11106,13 @@ function Build-MdWorkbook([string]$mdText, [string]$basePath) {
 # 利用方法（JMeter_Scrn_Usage_Guide.xlsx）と、同じ内容の Base64 文字列（_base64.txt）を出力する
 function Build-Manual([string]$outDir) {
     $base = Join-Path $outDir $script:Xl.manual_file
-    $md = $script:Spec.manual_md.TrimEnd() + "`n`n" + $script:AsyncDomMd.Replace('@@CHAPTER@@', '18')
+    $md = (NormNl $script:ManualMd).TrimEnd() + "`n`n" + (NormNl $script:AsyncDomMd).Replace('@@CHAPTER@@', '18')
     return ,(Build-MdWorkbook $md $base)
 }
 # 自動生成 JMX への独自コントローラ手動追加手順書（JMeter_Manual_Controller_Guide.xlsx + _base64.txt）を出力する
 function Build-ControllerGuide([string]$outDir) {
     $base = Join-Path $outDir $script:Xl.controller_guide_file
-    $md = $script:Spec.controller_guide_md.TrimEnd() + "`n`n" + $script:AsyncDomMd.Replace('@@CHAPTER@@', '11')
+    $md = (NormNl $script:ControllerGuideMd).TrimEnd() + "`n`n" + (NormNl $script:AsyncDomMd).Replace('@@CHAPTER@@', '11')
     return ,(Build-MdWorkbook $md $base)
 }
 
@@ -7562,7 +11128,7 @@ function Invoke-Generate {
     $cfg = Resolve-Settings $loaded[0]
     $script:ContentEnc = Get-ContentEncoding ([string]$cfg['content_encoding'])
     $el = Resolve-Elements $loaded[2] $cfg['gui_live_graphs']
-    $ctrlCtx = Resolve-Controllers $loaded[3]
+    $ctrlCtx = Resolve-Controllers $loaded[3] $cfg
     if ($JmxName) { $cfg['output_file'] = $JmxName }
     $rows = New-Object System.Collections.Generic.List[object]
     $i = 0
@@ -7828,11 +11394,11 @@ $exitCode = 0
 try {
     if ($DryRun -and $Command -notin @('gui')) { throw (New-ToolError ($Command + ' では -DryRun を指定できません')) }
     switch ($Command.ToLowerInvariant()) {
-        'init' { $exitCode = Invoke-Init }
-        'generate' { $exitCode = Invoke-Generate }
-        'gui' { $exitCode = Invoke-Gui }
-        'manual' { $exitCode = Invoke-Manual }
-        'controller-guide' { $exitCode = Invoke-ControllerGuide }
+        'init' { Initialize-Spec; $exitCode = Invoke-Init }
+        'generate' { Initialize-Spec; $exitCode = Invoke-Generate }
+        'gui' { Initialize-Spec; $exitCode = Invoke-Gui }
+        'manual' { Initialize-Spec; $exitCode = Invoke-Manual }
+        'controller-guide' { Initialize-Spec; $exitCode = Invoke-ControllerGuide }
         'help' { Show-Usage }
         '-h' { Show-Usage }
         '--help' { Show-Usage }

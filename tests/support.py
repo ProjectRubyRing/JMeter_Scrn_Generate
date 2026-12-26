@@ -234,12 +234,82 @@ def sheet_rows(path, sheet):
     for row in root.findall('.//{*}row'):
         values = []
         for cell in row.findall('{*}c'):
+            t = cell.get('t')
+            if t == 'inlineStr':
+                values.append(''.join(cell.itertext()))
+                continue
             value = cell.findtext('{*}v')
             if value is not None:
-                values.append(strings[int(value)] if cell.get('t') == 's' else float(value))
+                values.append(strings[int(value)] if t == 's' else float(value))
         if values:
             rows.append(values)
     return rows
+
+
+def col_letter(col_1based):
+    n = int(col_1based)
+    out = ''
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def col_index(ref):
+    m = re.match(r'^([A-Z]+)', ref)
+    n = 0
+    for ch in m.group(1):
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def edit_xlsx_cells(src, dst, updates_by_sheet):
+    """Copies an xlsx and replaces/adds cells (sheet_name -> {(row_1based, col_1based): str}) as inlineStr."""
+    NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    ET.register_namespace('', NS)
+    sheets = xlsx_sheets(src)
+    targets = {f'xl/worksheets/sheet{sheets.index(name) + 1}.xml': cells for name, cells in updates_by_sheet.items()}
+    with zipfile.ZipFile(str(src), 'r') as zin, zipfile.ZipFile(str(dst), 'w', compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename not in targets:
+                zout.writestr(item, raw)
+                continue
+            root = ET.fromstring(raw)
+            sd = root.find(f'{{{NS}}}sheetData')
+            row_map = {int(r.get('r')): r for r in sd.findall(f'{{{NS}}}row')}
+            by_row = {}
+            for (rn, cn), val in targets[item.filename].items():
+                by_row.setdefault(int(rn), {})[int(cn)] = '' if val is None else str(val)
+            for rn in sorted(by_row):
+                row_el = row_map.get(rn)
+                if row_el is None:
+                    row_el = ET.Element(f'{{{NS}}}row', {'r': str(rn)})
+                    ins = 0
+                    for idx, existing in enumerate(list(sd)):
+                        if int(existing.get('r', '0')) < rn:
+                            ins = idx + 1
+                    sd.insert(ins, row_el)
+                    row_map[rn] = row_el
+                cell_map = {col_index(c.get('r')): c for c in row_el.findall(f'{{{NS}}}c')}
+                for cn, val in sorted(by_row[rn].items()):
+                    ref = f'{col_letter(cn)}{rn}'
+                    c_el = cell_map.get(cn)
+                    if c_el is None:
+                        c_el = ET.Element(f'{{{NS}}}c', {'r': ref})
+                        ins = 0
+                        for idx, existing in enumerate(list(row_el)):
+                            if col_index(existing.get('r', 'A1')) < cn:
+                                ins = idx + 1
+                        row_el.insert(ins, c_el)
+                    else:
+                        for child in list(c_el):
+                            c_el.remove(child)
+                    c_el.set('t', 'inlineStr')
+                    is_el = ET.SubElement(c_el, f'{{{NS}}}is')
+                    t_el = ET.SubElement(is_el, f'{{{NS}}}t')
+                    t_el.text = val
+            zout.writestr(item, ET.tostring(root, encoding='utf-8', xml_declaration=True))
 
 
 def xlsx_text(path):

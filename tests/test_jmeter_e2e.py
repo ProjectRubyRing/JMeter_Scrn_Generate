@@ -12,10 +12,10 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from support import (IS_WINDOWS, REPORT, ROOT, MockWebApp, Workspace, add_rows_before, decode_output, find_jmeter,
-                     free_port, newest_result_dir, read_csv, read_run_info, run_jmeter, run_ps, set_elements, set_settings,
-                     sheet_rows, update_rows,
-                     write_controllers, write_csv, xlsx_sheets, xlsx_text)
+from support import (IS_WINDOWS, REPORT, ROOT, MockWebApp, Workspace, add_rows_before, decode_output,
+                     edit_xlsx_cells, find_jmeter, free_port, newest_result_dir, read_csv, read_run_info, run_jmeter,
+                     run_ps, set_elements, set_settings, sheet_rows, update_rows, write_controllers, write_csv,
+                     xlsx_sheets, xlsx_text)
 
 JMETER = find_jmeter()
 FAST = ['THINK_TIME_RATE=0', 'RAMP_UP=1']
@@ -373,27 +373,52 @@ assert run('B=A', [A: '1', B: 'old']) == 'old' && log.w[-1].contains('パラメ�
             prefix = ['cmd', '/c', str(JMETER)] if IS_WINDOWS else [str(JMETER)]
             # a port of its own: the default (4445) could belong to another JMeter on this machine
             port = free_port()
+            results_root = self.out / 'results'
+            before_dirs = set(results_root.iterdir()) if results_root.is_dir() else set()
+            stdout_log = self.ws.path('shutdown_stdout.log')
             args = prefix + ['-n', '-t', self.jmx.name, '-j', 'shutdown_run.log', '-JTHREADS=1', '-JLOOPS=-1',
                              '-JPORT=%d' % m.port, '-JTHINK_TIME_RATE=0',
                              '-Jjmeterengine.nongui.port=%d' % port, '-Jjmeterengine.nongui.maxport=%d' % port]
-            proc = subprocess.Popen(args, cwd=str(self.out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            try:
-                started = time.time()
-                d = None
-                while time.time() - started < 90:
-                    d = newest_result_dir(self.out, 'scrn_test_')
-                    jtl = d / 'result.jtl' if d else None
-                    if jtl and jtl.is_file() and jtl.stat().st_size > 3000 and m.stats().get('login_ok', 0) >= 2:
-                        break
-                    time.sleep(0.5)
-                shutdown = Path(JMETER).with_name('shutdown.cmd' if IS_WINDOWS else 'shutdown.sh')
-                sd_args = (['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]) + [str(port)]
-                subprocess.run(sd_args, capture_output=True, timeout=60)
-                out, _ = proc.communicate(timeout=120)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        text = decode_output(out)
+            with stdout_log.open('wb') as out_f:
+                proc = subprocess.Popen(args, cwd=str(self.out), stdout=out_f, stderr=subprocess.STDOUT)
+                try:
+                    started = time.time()
+                    d = None
+                    while time.time() - started < 90:
+                        if results_root.is_dir():
+                            new_dirs = sorted(
+                                (p for p in results_root.iterdir()
+                                 if p.is_dir() and p.name.startswith('scrn_test_') and p not in before_dirs),
+                                key=lambda p: p.name[-15:])
+                            if new_dirs:
+                                d = new_dirs[-1]
+                        jtl = d / 'result.jtl' if d else None
+                        so = decode_output(stdout_log.read_bytes()) if stdout_log.is_file() else ''
+                        if (jtl and jtl.is_file() and jtl.stat().st_size > 3000
+                                and m.stats().get('login_ok', 0) >= 2
+                                and 'Waiting for possible Shutdown' in so):
+                            break
+                        time.sleep(0.5)
+                    shutdown = Path(JMETER).with_name('shutdown.cmd' if IS_WINDOWS else 'shutdown.sh')
+                    sd_args = (['cmd', '/c', str(shutdown)] if IS_WINDOWS else ['bash', str(shutdown)]) + [str(port)]
+                    deadline = time.time() + 120
+                    while proc.poll() is None and time.time() < deadline:
+                        subprocess.run(sd_args, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                        try:
+                            proc.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if proc.poll() is None:
+                        raise subprocess.TimeoutExpired(args, 120)
+                finally:
+                    if proc.poll() is None:
+                        if IS_WINDOWS:
+                            subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)],
+                                           stdin=subprocess.DEVNULL, capture_output=True)
+                        else:
+                            proc.kill()
+                        proc.wait(timeout=15)
+        text = decode_output(stdout_log.read_bytes())
         self.assertIn('end of run', text)
         info = read_run_info(d)
         self.assertEqual(info['loops'], '-1')
@@ -577,6 +602,89 @@ assert run('B=A', [A: '1', B: 'old']) == 'old' && log.w[-1].contains('パラメ�
         text = xlsx_text(x)
         self.assertIn('HTTP 以外', text)
         self.assertIn('[任意] 検索後単独確認 (Debug Sampler)', text)
+
+    def test_10_excel_async_poll_pre_wait_and_ajax_settings_e2e(self):
+        """E2E: poll controller (done / fail_values / timeout), pre_wait_ms, ajax_requested_with=false, required_extract_failure_action=continue."""
+        base_set = self.ws.path('input', 'async_e2e_settings.csv')
+        base_set.write_bytes(self.ws.path('input', 'scrn_definition_settings.csv').read_bytes())
+        set_settings(base_set, {
+            'ajax_requested_with': 'false',
+            'required_extract_failure_action': 'continue',
+            'async_poll_interval_ms': '80',
+            'async_poll_max_count': '5',
+        })
+
+        # 1. Normal poll completion (3 polls -> DONE) + pre_wait_ms + forbid_xhr=1 (proves ajax_requested_with=false)
+        done_csv = self.ws.path('input', 'poll_done.csv')
+        write_csv(done_csv, [
+            ['No', '処理区分', 'コントローラ', '画面ID', '画面名', '操作', 'リクエスト名', '種別', 'メソッド', 'URL',
+             'クエリパラメータ', 'リクエスト前待機(ms)', 'JSON抽出', '期待ステータス'],
+            ['1', '業務', '', 'SC10', '非同期ジョブ', '開始', 'ジョブ開始', 'Ajax', 'POST', '/api/job/start',
+             'mode=done&polls=3', '', '!JOB_ID=$.jobId', '200'],
+            ['2', '業務', 'req:poll:JOB_STATUS=DONE;interval_ms=60;max=5;fail_values=ERROR;skip_first_wait=true',
+             'SC10', '非同期ジョブ', '開始', '状態確認', 'Ajax', 'GET', '/api/job/status',
+             'jobId=${JOB_ID}&forbid_xhr=1', '50', 'JOB_STATUS=$.status', '200'],
+        ])
+        code, out = self.ws.tool('generate', '-i', done_csv, '-s', base_set, '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'poll_done.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            t0 = time.time()
+            d, _ = self.run_test(self.out / 'poll_done.jmx', 'THREADS=1', 'LOOPS=1', 'PORT=%d' % m.port, *FAST)
+            elapsed_s = time.time() - t0
+            stats = m.stats()
+        self.assertEqual(stats.get('job_start_done', 0), 1)
+        self.assertEqual(stats.get('job_poll_done', 0), 3)
+        self.assertGreaterEqual(elapsed_s, 0.20)  # 3x50ms pre_wait + 2x60ms poll_timer
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('4', '0'))
+
+        # 2. Poll detects fail_values=ERROR on 2nd poll and exits loop cleanly
+        err_csv = self.ws.path('input', 'poll_err.csv')
+        write_csv(err_csv, [
+            ['No', '処理区分', 'コントローラ', '画面ID', '画面名', '操作', 'リクエスト名', '種別', 'メソッド', 'URL',
+             'クエリパラメータ', 'JSON抽出', '期待ステータス'],
+            ['1', '業務', '', 'SC11', '非同期エラー', '開始', 'ジョブ開始', 'Ajax', 'POST', '/api/job/start',
+             'mode=error&polls=2', '!JOB_ID=$.jobId', '200'],
+            ['2', '業務', 'req:poll:JOB_STATUS=DONE;interval_ms=30;max=5;fail_values=ERROR',
+             'SC11', '非同期エラー', '開始', '状態確認', 'Ajax', 'GET', '/api/job/status',
+             'jobId=${JOB_ID}', 'JOB_STATUS=$.status', '200'],
+        ])
+        code, out = self.ws.tool('generate', '-i', err_csv, '-s', base_set, '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'poll_err.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'poll_err.jmx', 'THREADS=1', 'LOOPS=1', 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        self.assertEqual(stats.get('job_poll_error', 0), 2)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('3', '1'))
+        self.assertIn('エラー状態を検出しました: JOB_STATUS=ERROR', (d / 'error_detail.xml').read_text(encoding='utf-8'))
+
+        # 3. Poll timeout after max=3 + required_extract_failure_action=continue allows next request to run
+        to_csv = self.ws.path('input', 'poll_to.csv')
+        write_csv(to_csv, [
+            ['No', '処理区分', 'コントローラ', '画面ID', '画面名', '操作', 'リクエスト名', '種別', 'メソッド', 'URL',
+             'クエリパラメータ', 'JSON抽出', '期待ステータス'],
+            ['1', '業務', '', 'SC12', 'タイムアウト', '開始', 'ジョブ開始', 'Ajax', 'POST', '/api/job/start',
+             'mode=timeout', '!JOB_ID=$.jobId\n!MISSING=$.no_such_field', '200'],
+            ['2', '業務', 'req:poll:JOB_STATUS=DONE;interval_ms=20;max=3;fail_action=continue',
+             'SC12', 'タイムアウト', '開始', '状態確認', 'Ajax', 'GET', '/api/job/status',
+             'jobId=${JOB_ID}', 'JOB_STATUS=$.status', '200'],
+        ])
+        code, out = self.ws.tool('generate', '-i', to_csv, '-s', base_set, '-e', 'input/scrn_definition_elements.csv',
+                                 '-o', 'output', '-n', 'poll_to.jmx')
+        self.assertEqual(code, 0, out)
+        with MockWebApp() as m:
+            d, _ = self.run_test(self.out / 'poll_to.jmx', 'THREADS=1', 'LOOPS=1', 'PORT=%d' % m.port, *FAST)
+            stats = m.stats()
+        # Because required_extract_failure_action=continue, poll STILL ran 3 times despite !MISSING failing on step 1
+        self.assertEqual(stats.get('job_poll_timeout', 0), 3)
+        info = read_run_info(d)
+        self.assertEqual((info['req_total'], info['req_ng']), ('4', '2'))
+        err_xml = (d / 'error_detail.xml').read_text(encoding='utf-8')
+        self.assertIn('必須抽出に失敗しました: MISSING', err_xml)
+        self.assertIn('最大回数（3 回）に達しても完了しませんでした', err_xml)
 
 
 if __name__ == '__main__':

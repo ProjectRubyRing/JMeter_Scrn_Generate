@@ -142,6 +142,41 @@ fetch('/api/selection?ticket=' + slot.dataset.ticket, {headers: {'X-Requested-Wi
             stat('preview_ok')
             self.send(200, 'プレビュー完了')
             return
+        if path == '/api/job/start':
+            hdr = []
+            if s is None:
+                sid, s = self.new_session()
+                hdr = [('Set-Cookie', 'JSESSIONID=%s; Path=/; HttpOnly' % sid)]
+            jid = 'J-' + secrets.token_hex(4)
+            jobs = s.setdefault('jobs', {})
+            polls = int(qs.get('polls', '3') or '3')
+            mode = qs.get('mode', 'done')
+            jobs[jid] = {'mode': mode, 'polls': polls, 'n': 0}
+            stat('job_start_' + mode)
+            self.send(200, json.dumps({'jobId': jid, 'status': 'PENDING'}), 'application/json', headers=hdr)
+            return
+        if path == '/api/job/status':
+            if qs.get('require_xhr') == '1' and self.headers.get('X-Requested-With') != 'XMLHttpRequest':
+                self.send(400, json.dumps({'error': 'missing xhr'}), 'application/json')
+                return
+            if qs.get('forbid_xhr') == '1' and self.headers.get('X-Requested-With'):
+                self.send(400, json.dumps({'error': 'unexpected xhr'}), 'application/json')
+                return
+            jid = qs.get('jobId', '')
+            job = s and s.get('jobs', {}).get(jid)
+            if not job:
+                self.send(404, json.dumps({'error': 'job not found'}), 'application/json')
+                return
+            job['n'] += 1
+            stat('job_poll_' + job['mode'])
+            if job['mode'] == 'done' and job['n'] >= job['polls']:
+                st = 'DONE'
+            elif job['mode'] == 'error' and job['n'] >= job['polls']:
+                st = 'ERROR'
+            else:
+                st = 'PENDING'
+            self.send(200, json.dumps({'jobId': jid, 'status': st, 'count': job['n']}), 'application/json')
+            return
         if s is not None and s['user']:
             s['n'] += 1
             if MAX_REQ and s['n'] > MAX_REQ:

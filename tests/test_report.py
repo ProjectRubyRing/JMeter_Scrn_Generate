@@ -411,3 +411,80 @@ class ReportTest(unittest.TestCase):
         self.assertIn('読み込めない行が 1 行', out)
         self.assertIn(['全体', 1, 1, 0, 0, 1], sheet_rows(self.book, '応答時間分布'))
         self.assertNotIn('集計に使った JTL', str(sheet_rows(self.book, 'サマリー')))
+
+    def test_ramp_up_ordering_and_oom_console_output(self):
+        write_csv(self.result / 'result.jtl', [
+            HEADER + ['threadName'],
+            [START, 50, 'S01-1_検索', 200, 'OK', 'true', '画面テスト 1-1'],
+        ])
+        (self.result / 'jmeter.log').write_text(
+            '2026-01-01 12:00:00,000 INFO o.a.j.t.ThreadGroup: Starting thread group... number=1 threads=10 ramp-up=30 delayedStart=false\n'
+            '2026-01-01 12:00:00,005 INFO o.a.j.t.ThreadGroup: Starting 10 threads for group 画面テスト.\n'
+            '2026-01-01 12:00:01,000 ERROR o.a.j.JMeter: java.lang.OutOfMemoryError: Java heap space\n',
+            encoding='utf-8')
+        out = self.report()
+        self.assertIn('OutOfMemoryError', out)
+        self.assertIn('総合判定: 不合格', out)
+        req_rows = sheet_rows(self.book, 'リクエスト別統計')
+        tg_row = next(r for r in req_rows if r and r[0] == '画面テスト')
+        self.assertIn(30.0, tg_row)
+
+    def test_xml_non_http_sample_preserves_connect_and_sent(self):
+        (self.result / 'result.jtl').write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">\n'
+            f'<httpSample t="120" lt="80" ct="25" ts="{START}" s="true" lb="S01-1_検索" rc="200" rm="OK" tn="T 1-1" by="500" sby="180" ng="1" na="1"><java.net.URL>http://h/search</java.net.URL></httpSample>\n'
+            f'<sample t="1" ts="{START + 200}" s="true" lb="[任意] 変数確認 (Debug Sampler)" rc="200" rm="OK" tn="T 1-1" by="200"/>\n'
+            '</testResults>\n', encoding='utf-8')
+        self.report()
+        req_rows = sheet_rows(self.book, 'リクエスト別統計')
+        search_row = next(r for r in req_rows if len(r) > 1 and r[1] == 'S01-1_検索')
+        self.assertIn(25.0, search_row)
+        self.assertNotIn('計測不可', str(sheet_rows(self.book, 'サマリー')))
+
+    def test_screen_only_error_analysis_and_missing_ts_in_error_xml(self):
+        write_csv(self.result / 'result.jtl', [
+            HEADER,
+            [START, 100, 'S01_検索', '500', TX + '1', 'false'],
+        ])
+        (self.result / 'error_detail.xml').write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n<testResults version="1.2">\n'
+            '<httpSample t="90" s="false" lb="S01-1_検索" rc="500" rm="Server Error" tn="T 1-1"/>\n'
+            '</testResults>\n', encoding='utf-8')
+        self.report()
+        err_text = str(sheet_rows(self.book, 'エラー分析'))
+        self.assertIn('S01_検索', err_text)
+        self.assertNotIn('1970/', err_text)
+
+    def test_bar_chart_orientation_merged_session_warning_and_guide_wording(self):
+        rows = [
+            HEADER + ['failureMessage'],
+            [START, 100, 'S01-1_検索', '200', 'OK', 'false', 'セッション切れ（ログイン画面にリダイレクト）'],
+            [START, 100, 'S01_検索', '200', TX + '1', 'false', ''],
+            [START + 1000, 100, 'S02-1_詳細', '200', 'OK', 'true', ''],
+            [START + 1000, 100, 'S02_詳細', '200', TX + '0', 'true', ''],
+        ]
+        write_csv(self.result / 'result.jtl', rows)
+        (self.result / 'run_info.txt').write_text('tx_total=2\ntx_ng=1\nreq_total=2\nreq_ng=1\nsession_expired=1\n', encoding='utf-8')
+        self.report()
+        # Merged session expiry warning appears only once in サマリー findings (combining JTL ESES + run_info.txt)
+        sum_rows = sheet_rows(self.book, 'サマリー')
+        sess_warns = [r for r in sum_rows if r and r[0] == '警告' and any('セッション切れ' in str(c) for c in r)]
+        self.assertEqual(len(sess_warns), 1, str(sess_warns))
+        self.assertIn('run_info.txt のセッション切れ検出: 1 回', str(sess_warns[0]))
+        # Bar chart has maxMin orientation and crosses=max so rank #1 is at top
+        with zipfile.ZipFile(self.book) as z:
+            bar_charts = [z.read(n).decode('utf-8') for n in z.namelist()
+                          if n.startswith('xl/charts/chart') and '<c:barDir val="bar"/>' in z.read(n).decode('utf-8')]
+        self.assertTrue(bar_charts)
+        for xml in bar_charts:
+            self.assertIn('<c:orientation val="maxMin"/>', xml)
+            self.assertIn('<c:crosses val="max"/>', xml)
+        # -Guide wording fixes
+        guide_xlsx = self.ws.path('guide.xlsx')
+        code, out = run_ps(REPORT, '-Guide', '-OutFile', guide_xlsx, sta=True)
+        self.assertEqual(code, 0, out)
+        gtext = xlsx_text(guide_xlsx)
+        for good in ['スティッキーセッションの無効', 'CookieManager の警告について、', '最大 5 種類', 'GC による一時停止（STW）']:
+            self.assertIn(good, gtext)
+        for bad in ['スティッキーセッションのの無効', 'CookieManager の警告、']:
+            self.assertNotIn(bad, gtext)
